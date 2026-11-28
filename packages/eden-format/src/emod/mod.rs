@@ -9,6 +9,8 @@
 //! - [`container`]: the byte layout — constants, record types, codecs, CRC, band split/join.
 //! - [`store`]: [`Store`], the reader / writer / compactor.
 //! - [`export`]: the own-format export `.emod` → `.eden` ([`export_own`]), sparse or not.
+//! - [`index`]: [`ColumnIndex`], an owned snapshot of the live state, and its pure `&self`
+//!   [`ColumnIndex::decode_sparse`] (VuencEdit's lazy native open).
 //!
 //! **Naming:** the extension is `.emod`, never `.eden` (the shipped game would run its 1.x
 //! conversion over the file and destroy it). Temps keep it: `x.emod.creating`, `x.emod.compact`.
@@ -16,15 +18,18 @@
 pub mod container;
 pub mod export;
 mod fsutil;
+pub mod index;
 pub mod store;
 
 pub use fsutil::{rename_with_retry, rename_with_retry_counted};
 pub use container::{
-    addressable, join_bands, split_bands, Codec, Codecs, RecordType, BAND, COMMIT_LEN, CREATURE_LEN,
+    addressable, decoded_max, join_bands, resync_budget, split_bands, Codec, Codecs, RecordType, BAND, COMMIT_LEN, CREATURE_LEN,
     EDEN_DIR_ROW, EDEN_HEADER_LEN, FILE_HEADER_LEN, FMT_VERSION, GENERATOR_LEN, SKY_CLOCK_LEN, WEATHER_LEN, MAGIC, MAX_CREATURE_SLOTS,
-    MAX_PAYLOAD, RECORD_HEADER_LEN, SUMMARY_LEN, TAG, TRAILER_MAX,
+    LIGHTING_LEN, MAX_PAYLOAD, MOD_DATA_MAX, RECORD_HEADER_LEN, SUMMARY_LEN, TAG, TRAILER_MAX,
 };
-pub use export::{export_own, preflight_own, ExportOptions, OwnExport, Preflight};
+pub use index::{ColumnIndex, Version};
+pub use export::{export_own, export_own_with, own_eager, preflight_own, ExportOptions, OwnEager, OwnExport, Preflight};
 pub use store::{
-    CommitRef, EncodedColumn, Error, OpenOptions, ReadStatus, Store, Summary, COMPACT_MIN_DEAD_BYTES,
+    parse_mod_data, CommitRef, EncodedColumn, Error, OpenOptions, ReadStatus, Store, Summary,
+    COMPACT_MIN_DEAD_BYTES,
 };

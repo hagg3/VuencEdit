@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { minRowWidth, rowWidth, solveLayout, TIER_ORDER, tierIndex, type GroupMetrics, type Tier } from "./layout";
 import {
   CMD_BAR_H, COMPACT_BODY_HEIGHT, GROUP_CONTENT_H, GROUP_LABEL_H, GROUP_PAD_BOTTOM, GROUP_PAD_TOP,
-  LARGE_H, OPT_BAR_H, RIBBON_BODY_HEIGHT, RIBBON_HEIGHT_COLLAPSED, ROW_GAP, SMALL_H, TOP_BAR_HEIGHT,
+  LARGE_H, OPT_BAR_H, RIBBON_BODY_HEIGHT, RIBBON_HEIGHT_COLLAPSED, ROW_GAP, SMALL_H, TAB_H_IDLE, TAB_H_SELECTED, TAB_IDLE_LIFT, TOPBAR_BTN_H, TOP_BAR_HEIGHT,
 } from "./tokens";
 
 /** Three equal groups, priority ascending so `c` demotes first, then `b`, then `a`. */
@@ -246,5 +246,12 @@ describe("compact ribbon geometry (Stage 14.10)", () => {
     expect(ribbonHeightTable(false, true)).toBe(TOP_BAR_HEIGHT + COMPACT_BODY_HEIGHT);
     expect(ribbonHeightTable(false, true)).toBeLessThan(ribbonHeightTable(false, false));
     expect(ribbonHeightTable(false, true)).toBeGreaterThan(RIBBON_HEIGHT_COLLAPSED);
+  });
+
+  it("top bar density guard (Stage 36.1): 28 px, buttons keep 3 px above and below, tabs fit", () => {
+    expect(TOP_BAR_HEIGHT).toBeLessThanOrEqual(28);
+    expect(TOPBAR_BTN_H + 6).toBeLessThanOrEqual(TOP_BAR_HEIGHT);
+    expect(TAB_H_SELECTED).toBeLessThanOrEqual(TOP_BAR_HEIGHT);
+    expect(TAB_H_IDLE + TAB_IDLE_LIFT).toBeLessThan(TOP_BAR_HEIGHT);
   });
 });

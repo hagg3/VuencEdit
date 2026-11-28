@@ -31,7 +31,39 @@ export interface WorldMeta {
   container: "eden" | "emod";
   /** An `.emod`'s damaged-record reports (empty when clean, and for a merely torn last save). */
   emod_damage: string[];
+  /** 37.N2c: opened by the native `.emod` reader (the default since 37.N6). Edits work
+   *  (37.N3); save and autosave are refused by the backend until 37.N4. Always false for staged `.emod`,
+   *  `.eden`, zip. */
+  native: boolean;
+  /** A one-time, non-blocking notice to show after opening (the native open's working-copy size). */
+  emod_notice: string | null;
+  /** 37.N4e: an autosave recovered as an unsaved copy (a pathless native world): ⌘S asks for a `.emod` name. */
+  unsaved_copy: boolean;
+  /** 38.2: what fills the world's unsaved land (Rust `worldgen::resolve::GeneratorInfo`). Read-only
+   *  information; nothing shows it yet (38.5). */
+  generator: GeneratorInfo;
 }
+
+/** Rust `GeneratorInfo`: seed 0 / 333333 → none; Classic from the `.emod` record, the `.eden` header's
+ *  `EMG1` mirror, or the legacy 1.x rule (`flags & 1` = caves detected); void = a record from a newer
+ *  Eden CE (or damaged), whose unsaved land Emod leaves empty. */
+export type GeneratorInfo =
+  | { kind: "none" }
+  | {
+      kind: "classic";
+      source: "record" | "mirror" | "legacy";
+      seed: number;
+      scale4: number;
+      hilliness: number;
+      caves: number;
+      trees: number;
+      flowers: number;
+      clouds: number;
+      size: number;
+      profile: number;
+      flags: number;
+    }
+  | { kind: "void"; generator: number | null; revision: number | null };
 
 export interface RecentWorld { path: string; name: string; timestamp: number; }
 
@@ -361,7 +393,7 @@ export interface ClipboardInfo {
 }
 
 export type ExtrudeAxis = "z+" | "z-" | "x+" | "x-" | "y+" | "y-";
-export type LongOpKind = "png" | "save" | "autosave";
+export type LongOpKind = "png" | "save" | "autosave" | "load";
 
 // ---- Signs (256z-format plan, Phase 4) ----
 
@@ -414,8 +446,9 @@ export interface AutosaveInfo {
   world_name: string;
   source_path: string | null;
   timestamp: number; // unix seconds
-  /** 1 = journaled base+journal sidecars; 2 = journal + `base` naming its base image (18.9). Both
-   *  recover via `load_autosave`. (Format 0, the legacy single file, is no longer offered.) */
+  /** 1 = journaled base+journal sidecars; 2 = journal + `base` naming its base image (18.9);
+   *  3 = a native Eden CE session's own working copy (`session`, Stage 37.N4b). All recover via
+   *  `load_autosave`. (Format 0, the legacy single file, is no longer offered.) */
   format: number;
   /** Journal's own base id, 16 bytes — only meaningful when `format >= 1`. */
   base_id: number[];
@@ -432,4 +465,12 @@ export interface AutosaveInfo {
    *  only: another program saved the `.emod` since, but the autosave can still be recovered as an
    *  unsaved copy. */
   base_status?: "ok" | "changed" | "missing" | "copy" | null;
+  /** Format 3: the working copy the autosave is, and the `.emod` it was opened from (`user`, `null`
+   *  for a world with no file). `base_status` describes `user`; for a session both `copy` and
+   *  `changed` recover as an unsaved copy (the working copy holds the whole world). */
+  session?: {
+    file: string;
+    len: number;
+    user: { file: { path: string }; committed_len: number; commit_offset: number; commit_crc: number; commit_seq: number } | null;
+  } | null;
 }

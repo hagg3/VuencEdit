@@ -24,6 +24,7 @@ import {
 import { Caption, Check, FieldLabel, NumField, Row, Segmented, SliderRow } from "./primitives";
 import { SCULPT_ALL, SCULPT_IGNORES_SOFTNESS, SCULPT_IGNORES_STRENGTH, SCULPT_TOOL_IDS } from "./sculptTools";
 import type { RibbonProps } from "./props";
+import { RADIAL_NS, symmetryLabel, type SymmetryConfig } from "../symmetry";
 import { ACCENT, BORDER, FONT, OPTIONS_BAR_H, SPACE, SURFACE, TEXT_DIM, TEXT_LABEL } from "./tokens";
 
 const AMBER = ACCENT.warm;
@@ -209,8 +210,50 @@ function drawItem(k: string, p: RibbonProps): ReactNode {
           ]} />
       </CmdSetting>
     );
+    case "symmetry": return <SymmetryItem p={p} />;
   }
   return null;
+}
+
+type SymMode = "x" | "y" | "xy" | "radial";
+const symModeOf = (c: SymmetryConfig): SymMode =>
+  c.mode === "radial" ? "radial" : c.mirrorX && c.mirrorY ? "xy" : c.mirrorY ? "y" : "x";
+
+/** Symmetry (42.6): a Mirror toggle plus a "Sym: …" popover for the mode, radial count and axis placement. */
+function SymmetryItem({ p }: { p: RibbonProps }) {
+  const c = p.symmetry;
+  const setMode = (m: SymMode) => p.setSymmetry({
+    ...c, on: true,
+    mode: m === "radial" ? "radial" : "mirror",
+    mirrorX: m === "x" || m === "xy", mirrorY: m === "y" || m === "xy",
+  });
+  return (
+    <>
+      <CmdSmall id="draw.symmetry.toggle" check />
+      <CmdSetting id="draw.symmetry.mode">
+        <BarPopover kind="symmetry" label={c.on ? symmetryLabel(c) : "Axes"} title="Symmetry mode and axis" icon="flipX" accent={ACCENT.primary}>
+          <BarCol>
+            <Segmented ariaLabel="Symmetry mode" label="Mode" accent={ACCENT.primary} value={symModeOf(c)} onChange={setMode}
+              options={[
+                { id: "x", label: "X", title: "Mirror left and right" },
+                { id: "y", label: "Y", title: "Mirror top and bottom" },
+                { id: "xy", label: "X+Y", title: "Mirror both ways (4 copies)" },
+                { id: "radial", label: "Radial", title: "Rotate copies around the centre" },
+              ]} />
+            {c.mode === "radial" && (<>
+              <Segmented ariaLabel="Radial copies" label="Copies" accent={ACCENT.primary} value={String(c.n)}
+                onChange={v => p.setSymmetry({ ...c, on: true, n: Number(v) as SymmetryConfig["n"] })}
+                options={RADIAL_NS.map(n => ({ id: String(n), label: String(n), title: `${n} rotated copies` }))} />
+              <Check checked={c.radialMirror} onChange={v => p.setSymmetry({ ...c, radialMirror: v })} label="Mirror too"
+                title="Also reflect each rotated copy (twice as many copies)" />
+            </>)}
+            <CmdSmall id="draw.symmetry.centreSelection" full />
+            <CmdSmall id="draw.symmetry.centreView" full />
+          </BarCol>
+        </BarPopover>
+      </CmdSetting>
+    </>
+  );
 }
 
 function selectionItem(k: string, p: RibbonProps): ReactNode {

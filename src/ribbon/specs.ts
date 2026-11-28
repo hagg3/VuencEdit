@@ -76,7 +76,9 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
       g("prefab", "Prefab", 213, 239, "popup", 1),
       g("nature", "Nature", 338, 346, "popup", 0),
       g("fluids", "Fluids", 446, 446, "popup", 3),
-      g("extent", "World Extent", 185, 185, "medium", 4),
+      // 40.3: + Reset Land as a large button beside the Materialize/Expand column (185 + COL_GAP 2 +
+      // LargeButton's 54 min-width, a little slack). Declared, not measured: re-harvest in the GUI.
+      g("extent", "World Extent", 243, 243, "medium", 4),
     ],
   },
   view: {
@@ -89,12 +91,14 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
       g("mapview", "Map View", 201, 263, "medium", 0),
       g("render", "Render", 79, 79, "full", 3),
       g("zoom", "Zoom", 98, 91, "popup", 4),
+      // Guides (42.1): Block Grid + Chunk Grid as stacked checks; Crosshair joined in 42.2. Declared — re-harvest.
+      g("guides", "Guides", 105, 105, "popup", 7),
       g("layout", "Layout", 135, 150, "popup", 1),
       // layout (16.4: Swap + Reset only, Quad gone) and windows (Tools/Signs share one column)
       // were re-measured in headless Chromium/macOS at 16.4/16.6; layout's medium is a
       // safe over-estimate (wider than full, so the solver skips it straight to popup).
       g("windows", "Windows", 178, 178, "popup", 2),
-      g("template", "Template", 89, 89, "popup", 5),
+      g("template", "Template", 100, 100, "popup", 5),
       g("textures", "Textures", 111, 111, "popup", 6),
     ],
   },

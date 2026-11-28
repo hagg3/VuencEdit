@@ -14,7 +14,7 @@ import {
   Copy, CopyPlus, Crosshair, Cuboid, Dices, Download, Droplet, Droplets, Expand, Eye, Feather, FileInput,
   FileOutput, FilePlus, Filter, Flag, Flame, FlipHorizontal2, FlipVertical2, FolderOpen, Frame, Gauge,
   Globe2, Grid2x2, Grid3x3, Hammer, Hand, History, House, Image, Info, Lasso, LayoutGrid, Layers,
-  Layers2, LibraryBig, Link2, Link2Off, Map, Maximize, Maximize2, Minimize2, Minus, Moon, Mountain, Move,
+  Layers2, LibraryBig, Link2, Link2Off, Map, Maximize, Maximize2, Minimize2, Minus, Moon, Mountain, MountainSnow, Move,
   MoveHorizontal, Package, PaintBucket, PanelLeft, PanelRight, Pencil, Pentagon, Pickaxe, Pipette, Repeat,
   Replace, RotateCcw, RotateCw, Rows3, Save, SaveAll, Scissors, Search, Settings, Shuffle, Slash, Snowflake,
   Signpost, Sparkles, SprayCan, Square, SquareDashed, SquareSplitVertical, Stamp, Sun, Target, TriangleAlert,
@@ -49,10 +49,10 @@ const MAP = {
   carve: Pickaxe, sculpt: Mountain,
   // Insert
   prefab: Package, prefabLibrary: LibraryBig, savePrefab: Save, importFile: FileInput,
-  trees: TreePine, water: Droplet, lava: Flame, materialize: Grid3x3, expandWorld: Layers2,
+  trees: TreePine, water: Droplet, lava: Flame, materialize: Grid3x3, expandWorld: Layers2, resetLand: MountainSnow,
   // View
   topdown: Map, zslice: Layers, cutaway: SquareSplitVertical, tiled: Grid3x3, fullmap: Image,
-  relief: Mountain, fit: Maximize, zoomIn: ZoomIn, zoomOut: ZoomOut, zoomSel: Crosshair,
+  relief: Mountain, fit: Maximize, zoomIn: ZoomIn, zoomOut: ZoomOut, zoomSel: Crosshair, crosshair: Crosshair,
   quad: LayoutGrid, pane3d: Cuboid, sidebar: PanelRight, toolbar: PanelLeft, quickActions: Rows3, signs: Signpost,
   template: Map, textures: Image,
   // 3D

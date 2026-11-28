@@ -6,7 +6,7 @@ use super::*;
 /// the in-game radius — the ¼ ring at distance 3 does not spread a 4th step.
 #[test]
 pub(crate) fn test_fluid_field_spread_radius_3() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
 
     // Floor: solid stone across the whole 16×16 chunk at z=0 so nothing falls through.
     for x in 0..16 { for y in 0..16 { set_block_abs(&mut world, x, y, 0, 2, 0); } }
@@ -30,7 +30,7 @@ pub(crate) fn test_fluid_field_spread_radius_3() {
 /// seed-rect / flood-rect split).
 #[test]
 pub(crate) fn test_simulate_flow_spills_past_tight_selection() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
     for x in 0..16 { for y in 0..16 { set_block_abs(&mut world, x, y, 0, 2, 0); } }
     // Place a single source; the "selection" is the 1×1 cell around it, the flood rect is padded ±3.
     set_block_abs(&mut world, 8, 8, 1, 20, 0);
@@ -46,7 +46,7 @@ pub(crate) fn test_simulate_flow_spills_past_tight_selection() {
 /// leaks through solid walls even though open ground sits just outside them within the selection.
 #[test]
 pub(crate) fn test_pool_fill_respects_walls() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
 
     // Floor across the whole chunk.
     for x in 0..16 { for y in 0..16 { set_block_abs(&mut world, x, y, 0, 2, 0); } }
@@ -82,7 +82,7 @@ pub(crate) fn test_pool_fill_respects_walls() {
 /// keeps the fill down.
 #[test]
 pub(crate) fn test_flood_fill_never_climbs_and_stops_at_limit() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
 
     // Floor at z=0, walls at z=1..=3 around a 3×3 interior (x=6..=8,y=6..=8), open roof at z=4+
     // (so upward leakage is physically possible — only the neighbour rule prevents it).
@@ -124,7 +124,7 @@ pub(crate) fn test_flood_fill_never_climbs_and_stops_at_limit() {
 /// paint filter and the cap, and reports seedless columns as errors.
 #[test]
 pub(crate) fn test_surface_region_bfs_paint_filter_cap_and_seed_errors() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
     let mut world = world;
     for x in 0..16 { for y in 0..16 { set_block_abs(&mut world, x, y, 0, 2, 0); } }
     // A 3x3 patch with a different paint.
@@ -473,15 +473,14 @@ pub(crate) fn test_undo_round_trip_pherbos() {
     assert!(diffs.is_empty(), "undo must restore byte-identical state; differences at {:?}", diffs);
 }
 
-/// `materialize_flat_chunks_inner` must add exactly the requested new chunks (whether an
+/// Materialize (`worldgen::rebuild::materialize`, flat fill) must add exactly the requested new chunks (whether an
 /// in-bounds hole or a coord beyond the source world's current bbox — the writer treats both
 /// identically, per the plan), never touch the bytes of chunks the user already had, and leave
 /// no partial output file behind when cancelled mid-write.
 #[test]
 pub(crate) fn test_materialize_flat_chunks_adds_only_missing_and_preserves_existing() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
     let chunk_size = world.chunk_size;
-    let header = world.bytes[..192.min(world.bytes.len())].to_vec();
 
     let mut user_chunk_list: Vec<(i32, i32, usize)> = world.chunk_map.iter()
         .map(|(&(cx, cy), &off)| (cx, cy, off))
@@ -496,7 +495,6 @@ pub(crate) fn test_materialize_flat_chunks_adds_only_missing_and_preserves_exist
         })
         .collect();
     assert_eq!(user_chunk_bytes.len(), 1, "fixture has exactly one existing chunk, (0,0)");
-    let (coords, src) = materialize_src(&world);
 
     let params = FlatChunkParams { chunk_size, stone_depth: 1, dirt_depth: 2, surface_z: 4 };
     // (1, 0): an "in-bounds hole" relative to a hypothetical wider selection; (50, 50): well
@@ -505,15 +503,14 @@ pub(crate) fn test_materialize_flat_chunks_adds_only_missing_and_preserves_exist
 
     let out_path = std::env::temp_dir()
         .join(format!("vuencedit_materialize_test_{}.eden", std::process::id()));
-    let result = materialize_flat_chunks_inner(
-        out_path.to_str().unwrap(), chunk_size, &header, &coords, &src, &to_add, &params, &[], &[],
-        || false, |_, _| {},
+    let result = crate::worldgen::rebuild::materialize(
+        out_path.to_str().unwrap(), &world, &to_add, &params, || false, |_, _, _| {},
     ).expect("materialize must succeed");
     assert_eq!(result.chunks_added, 2);
     assert_eq!(result.total_chunks, 3);
 
     let out_bytes = fs::read(&out_path).expect("read output file");
-    let reloaded = parse_world_inner(mmap_from_bytes(out_bytes)).expect("output must parse");
+    let reloaded = world_from(out_bytes);
     assert_eq!(reloaded.chunk_map.len(), 3, "directory must contain existing ∪ to_add");
     for &(cx, cy) in &[(0i32, 0i32), (1, 0), (50, 50)] {
         assert!(reloaded.chunk_map.contains_key(&(cx, cy)), "missing chunk {:?}", (cx, cy));
@@ -535,9 +532,8 @@ pub(crate) fn test_materialize_flat_chunks_adds_only_missing_and_preserves_exist
     let cancel_path = std::env::temp_dir()
         .join(format!("vuencedit_materialize_cancel_test_{}.eden", std::process::id()));
     let mut calls = 0;
-    let cancel_result = materialize_flat_chunks_inner(
-        cancel_path.to_str().unwrap(), chunk_size, &header, &coords, &src, &to_add, &params, &[], &[],
-        || { calls += 1; calls >= 1 }, |_, _| {},
+    let cancel_result = crate::worldgen::rebuild::materialize(
+        cancel_path.to_str().unwrap(), &world, &to_add, &params, || { calls += 1; calls >= 1 }, |_, _, _| {},
     );
     assert!(cancel_result.is_err(), "cancellation must return an error");
     assert!(!cancel_path.exists(), "cancellation must not leave a partial output file");
@@ -545,10 +541,7 @@ pub(crate) fn test_materialize_flat_chunks_adds_only_missing_and_preserves_exist
     // C-01 / 29.1: cancelling over an EXISTING destination (e.g. the open world) leaves it
     // byte-intact, and no `.savetmp` behind.
     fs::write(&cancel_path, b"original world").unwrap();
-    let r = materialize_flat_chunks_inner(
-        cancel_path.to_str().unwrap(), chunk_size, &header, &coords, &src, &to_add, &params, &[], &[],
-        || true, |_, _| {},
-    );
+    let r = crate::worldgen::rebuild::materialize(cancel_path.to_str().unwrap(), &world, &to_add, &params, || true, |_, _, _| {});
     assert!(r.is_err());
     assert_eq!(fs::read(&cancel_path).unwrap(), b"original world", "cancel must not touch the destination");
     assert!(!cancel_path.with_extension("eden.savetmp").exists(), "no stray .savetmp");
@@ -597,12 +590,14 @@ pub(crate) fn test_rock_output_golden() {
     ];
     let mut got = [0u64; 6];
     for (i, (_, surf, params, seed, _)) in cases.iter().enumerate() {
-        let mut ws = ws_with(make_bumpy_world_grid(6, 8, surf));
+        // Mapped by nature: the golden hash covers the whole `.eden` image (header, directory and all),
+        // whose layout an arena's export layout doesn't share.
+        let mut ws = ws_with_mapped(make_bumpy_world_grid(6, 8, surf));
         let mut w = ws.world.take().unwrap();
         rock_stamp(&mut w, 48, 48, 6, params, *seed, None, None, None, None);
         // A second, offset stamp so overlap/union paths are covered too.
         rock_stamp(&mut w, 54, 46, 5, params, seed ^ 0x55, None, None, None, None);
-        got[i] = fnv1a64(&w.bytes);
+        got[i] = fnv1a64(&w.bytes[..]);
     }
     let want: Vec<u64> = cases.iter().map(|c| c.4).collect();
     assert_eq!(got.to_vec(), want, "Rock output changed — new hashes: {got:#018x?}");
@@ -991,7 +986,7 @@ fn stamp_k(p: &RockParams, r: i32) -> f64 {
     (p.meld.clamp(0.0, 3.0) * 0.3 * r_xy.min(r_z)).clamp(1.0, 14.0)
 }
 
-fn world_from(chunks: i32, bt: u8, h: impl Fn(i32, i32) -> i32) -> LoadedWorld {
+fn bumpy_world_from(chunks: i32, bt: u8, h: impl Fn(i32, i32) -> i32) -> LoadedWorld {
     let mut ws = ws_with(make_bumpy_world_grid(chunks, bt, h));
     ws.world.take().unwrap()
 }
@@ -1002,8 +997,8 @@ fn world_from(chunks: i32, bt: u8, h: impl Fn(i32, i32) -> i32) -> LoadedWorld {
 pub(crate) fn test_carve_no_square_footprint() {
     let (cx, cy, r) = (48, 48, 6);
     let p = RockParams::default();
-    let before = world_from(6, 2, |_, _| 20);
-    let mut w = world_from(6, 2, |_, _| 20);
+    let before = bumpy_world_from(6, 2, |_, _| 20);
+    let mut w = bumpy_world_from(6, 2, |_, _| 20);
     carve_stamp(&mut w, cx, cy, r, &p, 55, None, Some(3), &mut HashMap::new());
 
     let cut = cut_columns(&before, &w, 8..=88);
@@ -1035,8 +1030,8 @@ pub(crate) fn test_carve_keeps_surface_material() {
     };
 
     // Stone world, dirt armed → stone floor.
-    let before = world_from(6, 2, |_, _| 20);
-    let mut w = world_from(6, 2, |_, _| 20);
+    let before = bumpy_world_from(6, 2, |_, _| 20);
+    let mut w = bumpy_world_from(6, 2, |_, _| 20);
     run(&mut w, Some(3));
     let cut = cut_columns(&before, &w, 30..=66);
     assert!(cut.len() > 10);
@@ -1046,7 +1041,7 @@ pub(crate) fn test_carve_keeps_surface_material() {
 
     // Grass over dirt → grass floor.
     let mk_grass = || {
-        let mut w = world_from(6, 3, |_, _| 20);
+        let mut w = bumpy_world_from(6, 3, |_, _| 20);
         for y in 0..96 { for x in 0..96 { set_block_abs(&mut w, x, y, 20, 8, 0); } }
         w
     };
@@ -1061,7 +1056,7 @@ pub(crate) fn test_carve_keeps_surface_material() {
 
     // Painted top → same paint on the floor.
     let mk_painted = || {
-        let mut w = world_from(6, 2, |_, _| 20);
+        let mut w = bumpy_world_from(6, 2, |_, _| 20);
         for y in 0..96 { for x in 0..96 { set_block_abs(&mut w, x, y, 20, 2, 5); } }
         w
     };
@@ -1093,7 +1088,7 @@ pub(crate) fn test_carve_keeps_surface_material() {
 }
 
 fn cone_world() -> LoadedWorld {
-    world_from(6, 2, |x, y| {
+    bumpy_world_from(6, 2, |x, y| {
         let d = (((x - 48).pow(2) + (y - 48).pow(2)) as f64).sqrt();
         (34.0 - d).max(14.0) as i32
     })
@@ -1129,7 +1124,7 @@ pub(crate) fn test_carve_cuts_hilltop() {
 /// stops deepening.
 #[test]
 pub(crate) fn test_carve_idempotent() {
-    for mk in [(|| world_from(6, 8, |_, _| 20)) as fn() -> LoadedWorld, cone_world] {
+    for mk in [(|| bumpy_world_from(6, 8, |_, _| 20)) as fn() -> LoadedWorld, cone_world] {
         let mut w = mk();
         let p = RockParams::default();
         let mut cref = HashMap::new();
@@ -1146,7 +1141,7 @@ pub(crate) fn test_carve_idempotent() {
 #[test]
 pub(crate) fn test_carve_new_stroke_digs_deeper() {
     let p = RockParams::default();
-    let mut w = world_from(6, 8, |_, _| 20);
+    let mut w = bumpy_world_from(6, 8, |_, _| 20);
     carve_stamp(&mut w, 48, 48, 6, &p, 321, None, None, &mut HashMap::new());
     let first = top_z(&w, 48, 48);
     carve_stamp(&mut w, 48, 48, 6, &p, 321, None, None, &mut HashMap::new());
@@ -1167,7 +1162,7 @@ pub(crate) fn test_carve_new_stroke_digs_deeper() {
 #[test]
 pub(crate) fn test_carve_drag_uniform_depth() {
     let p = RockParams::default();
-    let mut w = world_from(6, 2, |_, _| 20);
+    let mut w = bumpy_world_from(6, 2, |_, _| 20);
     let mut cref = HashMap::new();
     for i in 0..6 { carve_stamp(&mut w, 30 + i * 4, 48, 6, &p, 55, None, None, &mut cref); }
     // Away from both ends (first/last stamp centres at x = 30 and 50).
@@ -1182,7 +1177,7 @@ pub(crate) fn test_carve_drag_uniform_depth() {
 pub(crate) fn test_carve_respects_cap() {
     let p = RockParams::default();
     let mk = || {
-        let mut w = world_from(6, 2, |_, _| 20);
+        let mut w = bumpy_world_from(6, 2, |_, _| 20);
         for y in 0..96 { for x in 0..96 { for z in 22..=24 { set_block_abs(&mut w, x, y, z, 2, 0); } } }
         w
     };

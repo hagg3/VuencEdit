@@ -270,6 +270,7 @@ describe("macOS menu bar (34.1)", () => {
       "home.selection.clear": "CmdOrCtrl+D",
       "app.goto": "CmdOrCtrl+G",
       "app.commandSearch": "CmdOrCtrl+K",
+      "view.guides.blockGrid": "CmdOrCtrl+'",
       "view.zoom.fit": "CmdOrCtrl+0",
       "view.zoom.selection": "CmdOrCtrl+Shift+0",
       "view.zoom.in": "CmdOrCtrl+=",

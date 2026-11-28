@@ -1,17 +1,20 @@
 import { useEffect, useRef, useCallback, forwardRef, useImperativeHandle } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { brushFootprint, bresenhamLine, linePixels, polygonPixels, rectPixels, ellipsePixels, rectRects, ellipseFillRuns, cellKey, cellKeyX, cellKeyY, isDwellIdempotent, type WP, type BrushShape, type FillMode } from "./drawTools";
+import { constrainShape, shapePixels, shapeSizeLabel, type ShapeMods, brushFootprint, bresenhamLine, polygonPixels, rectRects, ellipseFillRuns, cellKey, straightStrokeCells, cellKeyX, cellKeyY, isDwellIdempotent, type WP, type BrushShape, type FillMode } from "./drawTools";
 import { type WorldMeta, type PixelPatch, decodePixelPatch } from "./types";
-import { zoomAtPoint, resizeCanvasToContainer, makeSeqGuard, putPatchPixels, beginFrame, cssWidth, cssHeight, isTypingTarget, shouldPasteOnPointerUp, chunkToWorld, worldToChunk, CHUNK_SIZE_BLOCKS, tileWindowFits } from "./viewportUtils";
+import { zoomAtPoint, resizeCanvasToContainer, makeSeqGuard, putPatchPixels, beginFrame, canvasDpr, cssWidth, cssHeight, isTypingTarget, shouldPasteOnPointerUp, chunkToWorld, worldToChunk, CHUNK_SIZE_BLOCKS, tileWindowFits } from "./viewportUtils";
 import { maskOutline, type OutlinePt } from "./maskUtils";
 import { attachWheelGestures } from "./input/wheel";
 import { IS_MAC } from "./ribbon/tokens";
 import { isMacCtrlMenuPress } from "./input/macCtrlClick";
 import { recordTileFetchMs, recordMapDrawMs, bumpPerf, perfCounters } from "./perfCounters";
 import { MAP, rgba } from "./theme/theme";
+import { symmetryCopies, symKey, symmetryActive, symmetryPoints, symmetryTuples, symmetryBoxes, axisGuide, hitAxisHandle, snapAxis, GHOST_CELL_LIMIT, DEFAULT_SYMMETRY, type SymmetryConfig } from "./symmetry";
+import { gridLines, gridLineOffset, hoverCellRect, crosshairBands, type GridLines } from "./mapGrid";
 import { sfx, type HoldHandle } from "./sound/sfx";
 import type { IconName } from "./ribbon/icons";
 import { previewCanvas } from "./previewCanvas";
+import { ghostTileWindow } from "./ghostTiles";
 
 export type { PixelPatch } from "./types";
 
@@ -172,8 +175,9 @@ const MAX_LOD = 32;
  *  more than the visible window is the point: pan-back and zoom-back hit the cache instead of
  *  re-fetching tiles that were discarded a frame earlier. `ensureTiles` raises the live limit to
  *  `2 × the visible window` when that's larger (a 4K viewport can need ~100 tiles on its own, and
- *  a limit below the visible count would evict tiles the very frame they're fetched). */
-const TILE_CACHE_LIMIT = 96;
+ *  a limit below the visible count would evict tiles the very frame they're fetched). Was 96 until
+ *  37.P5d: P5b measured 96 tiles = 87 MB of canvases (the IOSurface floor), so the floor dropped to 40. */
+const TILE_CACHE_LIMIT = 40;
 const TEMPLATE_CACHE_LIMIT = 48;
 
 /** Bytes per cached tile canvas (RGBA, TILE×TILE). */
@@ -260,7 +264,6 @@ function evictOldestEntries<K, V>(cache: Map<K, V>, limit: number): void {
 }
 
 /** Zoom (px per block) at which the 16-block chunk grid starts to draw. */
-const CHUNK_GRID_MIN_SCALE = 4;
 
 /** Zoom bounds, shared by the wheel handler and the keyboard zoom (zoomBy/zoomToBox). */
 const MIN_SCALE = 0.25;
@@ -365,6 +368,7 @@ type DragOp =
   | { kind: "draw-shape"; tool: "rect" | "ellipse" | "line"; start: WP; end: WP }
   | { kind: "lasso"; pts: WP[] }
   | { kind: "cam3d-drag" }
+  | { kind: "sym-axis" }
   | { kind: "materialize-select"; start: WorldPoint; end: WorldPoint }
   | null;
 
@@ -385,6 +389,8 @@ const GRIP_W   = 6;
 /** Draw-stroke tools that freehand-stamp a footprint along the pointer path. */
 const FREEHAND_TOOLS: readonly Tool[] = ["pen", "brush", "spray"];
 const isFreehand = (t: Tool): boolean => FREEHAND_TOOLS.includes(t);
+/** Tools symmetry applies to (and whose axis handle can be grabbed): freehand, shapes and polygon. Not fill / sculpt. */
+const SYMMETRY_TOOLS: readonly Tool[] = ["pen", "brush", "spray", "line", "rect", "ellipse", "polygon"];
 /** Two-click drag shapes committed on pointer-up. */
 const isShapeTool = (t: Tool): boolean => t === "line" || t === "rect" || t === "ellipse";
 
@@ -521,9 +527,23 @@ interface Props {
   onSetCamera3d?: (wx: number, wy: number) => void;
   /** When true, fetches and draws the Eden.eden template terrain at 35% opacity behind user chunks. */
   showTemplateOverlay?: boolean;
+  /** Stage 40.2: draw the generated-land ghost (ring of missing land) at 50 % under the world's tiles. */
+  showGhost?: boolean;
+  /** 42.1: block grid (default off) and chunk grid (default on) — View ▸ Guides. */
+  showBlockGrid?: boolean;
+  showChunkGrid?: boolean;
+  showCrosshair?: boolean;
+  /** Symmetry drawing (42.6): applied to freehand / shape / polygon cells just before `onDrawStroke`. Fill and sculpt ignore it. */
+  symmetry?: SymmetryConfig;
+  /** The axis handle was dragged to a new half-block centre (reported once, on pointer-up). */
+  onSymmetryAxisChange?: (cx2: number, cy2: number) => void;
+  /** Bumped by App when the ghost's source changes (a seed picked in a dialog, a template load): drops its tiles. */
+  ghostEpoch?: number;
   /** Right-click context menu callback — receives world coords + screen coords. */
   onMapContextMenu?: (wx: number, wy: number, screenX: number, screenY: number) => void;
   /** Called on every pointer-move during a select-tool drag with the live (unnormalized) rect; null when the drag ends/cancels. Used for a live W×H status bar readout. */
+  /** Live size label of an in-progress line/rect/ellipse drag (Stage 42.4); null when none. Deduped, so it only fires on change. */
+  onShapeSizeUpdate?: (label: string | null) => void;
   onSelectDragUpdate?: (rect: { x1: number; y1: number; x2: number; y2: number } | null) => void;
   /** A marquee drag just committed a real (non-click) selection rect, for the commit flash (19.6). */
   onSelectionCommitted?: (rect: { x1: number; y1: number; x2: number; y2: number }) => void;
@@ -552,7 +572,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     spawnPos = null, playerPos = null, signs = [], cmds = [],
     pasteElevationOffset = 0, onEyedropper, onPoolFillPick,
     cameraPos3d = null, onSetCamera3d,
-    showTemplateOverlay = false, onMapContextMenu, onSelectDragUpdate, onSelectionCommitted, onMoveSelection, moveWithContents = false,
+    showTemplateOverlay = false, showGhost = false, showBlockGrid = false, showChunkGrid = true, showCrosshair = false, symmetry = DEFAULT_SYMMETRY, onSymmetryAxisChange, ghostEpoch = 0, onMapContextMenu, onSelectDragUpdate, onShapeSizeUpdate, onSelectionCommitted, onMoveSelection, moveWithContents = false,
     committedMaterializeSelection = null, onMaterializeSelectionChange,
     tileBudgetBytes = DEFAULT_TILE_BUDGET_BYTES }: Props,
   ref,
@@ -565,6 +585,12 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   // Tile state (used in "tiled" mode)
   const tileCacheRef  = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const templateTileCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  // Ghost layer (40.2): its own cache; a tile's patch may start off the tile grid (the backend clamps
+  // each request to the ring box, and x/y are signed), so the origin rides in a WeakMap.
+  const ghostTileCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const ghostOriginRef = useRef<WeakMap<HTMLCanvasElement, { x: number; y: number }>>(new WeakMap());
+  const ghostPendingRef = useRef<Set<string>>(new Set());
+  const ghostGenRef = useRef(0);
   const pendingRef    = useRef<Set<string>>(new Set());
   // 23.16: keys whose cached tile is out of date but still drawn until its replacement lands
   // (`ensureTiles`/`drain` treat them as missing; `loadTile` swaps and unmarks them).
@@ -629,6 +655,10 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   const smearLastPosRef = useRef<WP | null>(null);
   // Polygon tool: click-accumulated vertices (committed on click-near-start / double-click).
   const polyVertsRef = useRef<WP[]>([]);
+  /** Shift/Alt held during a shape drag or polygon (42.3); read by the ghost and the commit. */
+  const modsRef = useRef<ShapeMods>({ shift: false, alt: false });
+  /** End point of the last freehand stroke; Shift-click draws a straight line from it (42.5). */
+  const lastStrokeEndRef = useRef<WP | null>(null);
   // Stroke stabilizer: fractional low-passed pointer position that the freehand stamp follows.
   const smoothPosRef = useRef<{ x: number; y: number } | null>(null);
   useEffect(() => () => { if (accumTimerRef.current !== null) clearInterval(accumTimerRef.current); }, []);
@@ -701,6 +731,8 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   const cameraPos3dRef      = useRef<{ x: number; y: number; yaw?: number; hfov?: number } | null>(cameraPos3d ?? null);
   const onSetCamera3dRef    = useRef(onSetCamera3d);
   const onSelectDragUpdateRef = useRef(onSelectDragUpdate);
+  const onShapeSizeUpdateRef = useRef(onShapeSizeUpdate);
+  const shapeSizeSentRef = useRef<string | null>(null);
   const onSelectionCommittedRef = useRef(onSelectionCommitted);
   const onMoveSelectionRef = useRef(onMoveSelection);
   const moveWithContentsRef = useRef(moveWithContents);
@@ -761,6 +793,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       strokeCancelledRef.current = true;
       pendingStampsRef.current = [];
     }
+    lastStrokeEndRef.current = null; // Shift-line anchor resets on tool change (42.5)
     // Leaving the polygon/polyselect tool abandons an unclosed polygon.
     if (tool !== "polygon" && tool !== "polyselect") polyVertsRef.current = [];
   }, [tool]);
@@ -790,6 +823,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   useEffect(() => { cameraPos3dRef.current     = cameraPos3d ?? null; }, [cameraPos3d]);
   useEffect(() => { onSetCamera3dRef.current   = onSetCamera3d;       }, [onSetCamera3d]);
   useEffect(() => { onSelectDragUpdateRef.current = onSelectDragUpdate; }, [onSelectDragUpdate]);
+  useEffect(() => { onShapeSizeUpdateRef.current = onShapeSizeUpdate; }, [onShapeSizeUpdate]);
   useEffect(() => { onSelectionCommittedRef.current = onSelectionCommitted; }, [onSelectionCommitted]);
   useEffect(() => { onMoveSelectionRef.current = onMoveSelection; }, [onMoveSelection]);
   useEffect(() => { moveWithContentsRef.current = moveWithContents; }, [moveWithContents]);
@@ -798,13 +832,36 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   const showTemplateOverlayRef = useRef(showTemplateOverlay);
   // Keep ref in sync; cache clear + redraw happen in the post-draw effect below
   useEffect(() => { showTemplateOverlayRef.current = showTemplateOverlay; }, [showTemplateOverlay]);
+  const showGhostRef = useRef(showGhost);
+  useEffect(() => { showGhostRef.current = showGhost; }, [showGhost]);
+  const showBlockGridRef = useRef(showBlockGrid);
+  const showChunkGridRef = useRef(showChunkGrid);
+  showBlockGridRef.current = showBlockGrid;
+  showChunkGridRef.current = showChunkGrid;
+  const showCrosshairRef = useRef(showCrosshair);
+  showCrosshairRef.current = showCrosshair;
+  // Symmetry (42.6). `symAxisLiveRef` holds the axis centre while its handle is being dragged
+  // (pointer-rate, so a ref; App hears about it once on release). `symGhostRef` memoises the mirrored ghost.
+  const symmetryRef = useRef(symmetry);
+  symmetryRef.current = symmetry;
+  const onSymmetryAxisChangeRef = useRef(onSymmetryAxisChange);
+  onSymmetryAxisChangeRef.current = onSymmetryAxisChange;
+  const symAxisLiveRef = useRef<{ cx2: number; cy2: number } | null>(null);
+  const symGhostRef = useRef<{ key: string; cells: WP[] | null; boxes: { x1: number; y1: number; x2: number; y2: number }[] } | null>(null);
+  /** The config the overlay and ghost use: the committed one, with the axis overridden mid-drag. */
+  const effectiveSym = (): SymmetryConfig => {
+    const live = symAxisLiveRef.current;
+    return live ? { ...symmetryRef.current, ...live } : symmetryRef.current;
+  };
+  /** Cells → `onDrawStroke` tuples, mirrored/rotated per the symmetry config (identity when off). */
+  const symTuples = (pts: WP[]): [number, number][] => symmetryTuples(pts, symmetryRef.current, mapWRef.current, mapHRef.current);
 
   const mapW = chunkToWorld(world.width_chunks);
   const mapH = chunkToWorld(world.height_chunks);
   // Refs so draw/ensureTiles (stable callbacks with [] deps) can read current dimensions
   const mapWRef = useRef(mapW);
   const mapHRef = useRef(mapH);
-  useEffect(() => { mapWRef.current = mapW; mapHRef.current = mapH; }, [mapW, mapH]);
+  useEffect(() => { mapWRef.current = mapW; mapHRef.current = mapH; lastStrokeEndRef.current = null; }, [mapW, mapH]);
 
   // Absolute chunk coordinate of world pixel (0,0). Every chunk index `worldToChunk()` derives from
   // a world-pixel coordinate is *local* — relative to the world's bbox origin — but the backend's
@@ -902,10 +959,13 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     const visX1 = -vx / scale, visY1 = -vy / scale;
     const visX2 = (cw - vx) / scale, visY2 = (ch - vy) / scale;
     const lodCounts: Record<number, number> = {};
-    const drawLayer = (cache: Map<string, HTMLCanvasElement>) => {
+    const drawLayer = (cache: Map<string, HTMLCanvasElement>, origins?: WeakMap<HTMLCanvasElement, { x: number; y: number }>) => {
       const entries: { tile: HTMLCanvasElement; wx: number; wy: number; lod: number; order: number }[] = [];
       for (const [key, tile] of cache) {
-        const { lod, wx, wy } = parseTileKey(key);
+        const parsed = parseTileKey(key);
+        const lod = parsed.lod;
+        const o = origins?.get(tile);
+        const wx = o ? o.x : parsed.wx, wy = o ? o.y : parsed.wy;
         const w = tile.width * lod, h = tile.height * lod;
         if (wx >= visX2 || wy >= visY2 || wx + w <= visX1 || wy + h <= visY1) continue;
         entries.push({ tile, wx, wy, lod, order: lod === curLod ? Infinity : -lod });
@@ -923,6 +983,12 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       drawLayer(templateTileCacheRef.current);
       ctx.globalAlpha = 1.0;
     }
+    // Generated-land ghost (40.2): 50 %, above the template, under the world's own tiles.
+    if (showGhostRef.current && ghostTileCacheRef.current.size > 0) {
+      ctx.globalAlpha = 0.5;
+      drawLayer(ghostTileCacheRef.current, ghostOriginRef.current);
+      ctx.globalAlpha = 1.0;
+    }
     drawLayer(tileCacheRef.current);
     perfCounters.tilesByLod = lodCounts;
     bumpPerf("mapDraws");
@@ -931,29 +997,36 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
 
     ctx.restore();
 
-    // Chunk grid — a faint line every 16 blocks once zoomed in far enough (≥ 4 px/block, so the
-    // lines sit ≥ 64 px apart) to tell where chunk borders fall for chunk-aligned work (paste
-    // alignment, materialize, expand). Map x=0 is a chunk edge, so the lines are plain multiples.
-    if (scale >= CHUNK_GRID_MIN_SCALE) {
-      const step = 16 * scale;
-      const gx1 = Math.max(0, Math.ceil(visX1 / 16)), gx2 = Math.min(Math.floor(mapWRef.current / 16), Math.floor(visX2 / 16));
-      const gy1 = Math.max(0, Math.ceil(visY1 / 16)), gy2 = Math.min(Math.floor(mapHRef.current / 16), Math.floor(visY2 / 16));
-      if (gx2 >= gx1 && gy2 >= gy1) {
-        const left = Math.max(0, vx), top = Math.max(0, vy);
-        const right = Math.min(cw, mapWRef.current * scale + vx), bottom = Math.min(ch, mapHRef.current * scale + vy);
+    // Block + chunk grids (42.1): two-tone lines (dark then light, a device pixel apart) from `mapGrid.ts`,
+    // block lines first and chunk lines (~2× alpha) on top. Map x=0 is a chunk edge.
+    {
+      const dpr = canvasDpr(canvas);
+      const g = gridLines({ x: vx, y: vy, scale, dpr, cw, ch }, mapWRef.current, mapHRef.current,
+        { block: showBlockGridRef.current, chunk: showChunkGridRef.current });
+      const strokePass = (l: GridLines | null, a: { dark: number; light: number }) => {
+        if (!l) return;
+        const off = gridLineOffset(dpr);
+        for (const [color, alpha, d] of [[MAP.gridDark, a.dark, 0], [MAP.gridLight, a.light, off]] as const) {
+          ctx.globalAlpha = alpha * l.alpha;
+          ctx.strokeStyle = color;
+          ctx.beginPath();
+          for (const x of l.xs) { ctx.moveTo(x + d, g.clip.top); ctx.lineTo(x + d, g.clip.bottom); }
+          for (const y of l.ys) { ctx.moveTo(g.clip.left, y + d); ctx.lineTo(g.clip.right, y + d); }
+          ctx.stroke();
+        }
+      };
+      if (g.block || g.chunk) {
         ctx.save();
-        ctx.strokeStyle = "rgba(255,255,255,0.13)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let gx = gx1; gx <= gx2; gx++) { const x = Math.round(gx * step + vx) + 0.5; ctx.moveTo(x, top); ctx.lineTo(x, bottom); }
-        for (let gy = gy1; gy <= gy2; gy++) { const y = Math.round(gy * step + vy) + 0.5; ctx.moveTo(left, y); ctx.lineTo(right, y); }
-        ctx.stroke();
+        ctx.lineWidth = 1 / dpr;
+        strokePass(g.block, MAP.gridBlockAlpha);
+        strokePass(g.chunk, MAP.gridChunkAlpha);
         ctx.restore();
       }
     }
 
     // Selection overlay
     const drag = dragRef.current;
+    let shapeSize: string | null = null;
     let wx1 = 0, wy1 = 0, wx2 = 0, wy2 = 0, hasSel = false;
     if (drag?.kind === "select") {
       wx1 = Math.min(drag.start.x, drag.end.x); wy1 = Math.min(drag.start.y, drag.end.y);
@@ -1486,7 +1559,19 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       };
       if (drag?.kind === "draw-stroke" && !drag.live) {
         ctx.fillStyle = "rgba(56,189,248,0.55)";
-        for (const key of drag.pts) paintPt(cellKeyX(key), cellKeyY(key));
+        const sym = effectiveSym();
+        if (isFreehand(drawTool) && symmetryActive(sym)) {
+          // Mirrored ghost: recomputed only when the stroke grows or the axis/config changes, never per frame.
+          const key = `s${strokeIdRef.current}|${drag.pts.size}|${symKey(sym)}`;
+          if (symGhostRef.current?.key !== key) {
+            const raw: WP[] = [];
+            for (const k of drag.pts) raw.push({ x: cellKeyX(k), y: cellKeyY(k) });
+            symGhostRef.current = { key, cells: symmetryPoints(raw, sym, mapWRef.current, mapHRef.current), boxes: [] };
+          }
+          for (const p of symGhostRef.current.cells ?? []) paintPt(p.x, p.y);
+        } else {
+          for (const key of drag.pts) paintPt(cellKeyX(key), cellKeyY(key));
+        }
       } else if (drag?.kind === "sculpt-grab") {
         // Fixed disc footprint tinted amber; a floating ±N label shows the pull amount.
         ctx.fillStyle = "rgba(251,146,60,0.5)";
@@ -1499,6 +1584,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
         ctx.fillText(`${drag.delta > 0 ? "+" : ""}${drag.delta}`, lx, ly - 8);
         ctx.textAlign = "left";
       } else if (drag?.kind === "draw-shape" && cfg) {
+        const { a: sa, b: sb } = constrainShape(drag.start, drag.end, drag.tool, modsRef.current);
         ctx.fillStyle = "rgba(56,189,248,0.55)";
         // Ghosts paint spans/rects, never one object per cell (audit M8): this runs every frame of
         // a drag, and a 1000x1000 filled rect used to build a million {x,y}s per frame.
@@ -1506,24 +1592,65 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
           const sx = Math.round(xa * scale + vx);
           ctx.fillRect(sx, Math.round(y * scale + vy), Math.round(xb * scale + vx) + gs - sx, gs);
         };
-        if (drag.tool === "rect") {
-          for (const [x, y, w, h] of rectRects(drag.start, drag.end, cfg.fillMode)) {
+        const sym = effectiveSym();
+        // Symmetry ghost (42.6): the exact cells every copy will stamp, memoised on the constrained corners + config.
+        // Past GHOST_CELL_LIMIT cells (after copies) it falls back to the primary runs + an outline per copy.
+        let symCells: WP[] | null = null;
+        let symBoxes: { x1: number; y1: number; x2: number; y2: number }[] = [];
+        if (symmetryActive(sym) && SYMMETRY_TOOLS.includes(drag.tool)) {
+          const key = `${drag.tool}|${sa.x},${sa.y}|${sb.x},${sb.y}|${cfg.fillMode}|${cfg.brushSize}|${cfg.brushShape}|${symKey(sym)}`;
+          if (symGhostRef.current?.key !== key) {
+            const area = (Math.abs(sb.x - sa.x) + 1) * (Math.abs(sb.y - sa.y) + 1);
+            const big = drag.tool !== "line" && area * symmetryCopies(sym) > GHOST_CELL_LIMIT;
+            symGhostRef.current = big
+              ? { key, cells: null, boxes: symmetryBoxes(sa, sb, sym) }
+              : { key, cells: symmetryPoints(shapePixels(drag.tool, sa, sb, cfg.fillMode, cfg.brushSize, cfg.brushShape), sym, mapWRef.current, mapHRef.current), boxes: [] };
+          }
+          symCells = symGhostRef.current.cells;
+          symBoxes = symGhostRef.current.boxes;
+        }
+        if (symCells) {
+          for (const p of symCells) paintPt(p.x, p.y);
+        } else if (drag.tool === "rect") {
+          for (const [x, y, w, h] of rectRects(sa, sb, cfg.fillMode)) {
             const sx = Math.round(x * scale + vx), sy = Math.round(y * scale + vy);
             ctx.fillRect(sx, sy, Math.round((x + w - 1) * scale + vx) + gs - sx, Math.round((y + h - 1) * scale + vy) + gs - sy);
           }
         } else if (drag.tool === "ellipse" && cfg.fillMode === "fill") {
-          for (const [y, xa, xb] of ellipseFillRuns(drag.start, drag.end)) paintRun(xa, xb, y);
+          for (const [y, xa, xb] of ellipseFillRuns(sa, sb)) paintRun(xa, xb, y);
         } else {
-          const pts = drag.tool === "line" ? linePixels(drag.start, drag.end, cfg.brushSize, cfg.brushShape)
-            : ellipsePixels(drag.start, drag.end, cfg.fillMode);
+          const pts = shapePixels(drag.tool === "line" ? "line" : "ellipse", sa, sb, cfg.fillMode, cfg.brushSize, cfg.brushShape);
           for (const p of pts) paintPt(p.x, p.y);
+        }
+        if (symBoxes.length > 0) {
+          ctx.strokeStyle = "rgba(56,189,248,0.9)";
+          ctx.lineWidth = 1;
+          for (const b of symBoxes) {
+            ctx.strokeRect(Math.round(b.x1 * scale + vx) + 0.5, Math.round(b.y1 * scale + vy) + 0.5,
+              Math.round((b.x2 - b.x1 + 1) * scale), Math.round((b.y2 - b.y1 + 1) * scale));
+          }
+        }
+        shapeSize = shapeSizeLabel(drag.tool, sa, sb);
+        {
+          // Size tag beside the cursor (end cell), flipped inward near the right/top edges.
+          ctx.font = "11px monospace";
+          const tw = Math.ceil(ctx.measureText(shapeSize).width) + 8;
+          let tx = Math.round(sb.x * scale + vx) + gs + 6, ty = Math.round(sb.y * scale + vy) + gs + 6;
+          if (tx + tw > cw) tx = Math.round(sb.x * scale + vx) - tw - 6;
+          if (ty + 18 > ch) ty = Math.round(sb.y * scale + vy) - 24;
+          ctx.fillStyle = "rgba(12,12,16,0.8)";
+          ctx.fillRect(tx, ty, tw, 18);
+          ctx.fillStyle = "#e5e7eb";
+          ctx.textBaseline = "middle";
+          ctx.fillText(shapeSize, tx + 4, ty + 9);
+          ctx.textBaseline = "alphabetic";
         }
         if (drag.tool !== "line") {
           // Outline the bounding box (line has no meaningful box)
           ctx.strokeStyle = "rgba(56,189,248,0.9)";
           ctx.lineWidth = 1;
-          const bx1 = Math.min(drag.start.x, drag.end.x), by1 = Math.min(drag.start.y, drag.end.y);
-          const bx2 = Math.max(drag.start.x, drag.end.x), by2 = Math.max(drag.start.y, drag.end.y);
+          const bx1 = Math.min(sa.x, sb.x), by1 = Math.min(sa.y, sb.y);
+          const bx2 = Math.max(sa.x, sb.x), by2 = Math.max(sa.y, sb.y);
           ctx.strokeRect(Math.round(bx1 * scale + vx) + 0.5, Math.round(by1 * scale + vy) + 0.5,
             Math.round((bx2 - bx1 + 1) * scale), Math.round((by2 - by1 + 1) * scale));
         }
@@ -1549,7 +1676,8 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
         const s0 = toS(verts[0]);
         ctx.moveTo(s0.x, s0.y);
         for (let i = 1; i < verts.length; i++) { const s = toS(verts[i]); ctx.lineTo(s.x, s.y); }
-        const cur = cursorPosRef.current;
+        let cur = cursorPosRef.current;
+        if (cur && modsRef.current.shift && drawTool === "polygon") cur = constrainShape(verts[verts.length - 1], cur, "line", { shift: true, alt: false }).b;
         if (cur) { const sc = toS(cur); ctx.lineTo(sc.x, sc.y); }
         ctx.stroke();
         // Vertex dots; the first is highlighted (click it to close).
@@ -1562,7 +1690,12 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
         // Cursor preview when hovering (not dragging), and during a live sculpt stroke (the swept
         // ghost is suppressed there — the patch round-trip is the real feedback, this is just the brush).
         const pos = cursorPosRef.current;
-        if (pos) {
+        const lineFrom = lastStrokeEndRef.current;
+        if (pos && !drag && modsRef.current.shift && isFreehand(drawTool) && lineFrom) {
+          // Shift-line ghost (42.5): the exact cells a Shift-click would stamp (spray shown at full density).
+          ctx.fillStyle = "rgba(56,189,248,0.4)";
+          for (const p of straightStrokeCells(lineFrom, pos, q => drawTool === "pen" ? [q] : brushFootprint(q, cfg.brushSize, cfg.brushShape))) paintPt(p.x, p.y);
+        } else if (pos) {
           const isSculpt = drawTool === "grab" || isSculptStroke(drawTool);
           if (isSculpt) {
             // Falloff-aware brush preview: per-cell alpha from the same dome math the backend
@@ -1601,7 +1734,70 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
               ? [pos]
               : brushFootprint(pos, cfg.brushSize, cfg.brushShape);
             ctx.fillStyle = drawTool === "fill" ? "rgba(52,211,153,0.55)" : "rgba(56,189,248,0.4)";
-            for (const p of pts) paintPt(p.x, p.y);
+            // Mirrored footprints (42.6) for the freehand tools; fill is excluded.
+            const shown = isFreehand(drawTool) ? symmetryPoints(pts, effectiveSym(), mapWRef.current, mapHRef.current) : pts;
+            for (const p of shown) paintPt(p.x, p.y);
+          }
+        }
+      }
+    }
+
+    // Symmetry axis guide (42.6): dashed lines + the draggable centre diamond. Geometry from `symmetry.ts`.
+    {
+      const guide = axisGuide(effectiveSym(), mapWRef.current, mapHRef.current);
+      if (guide) {
+        ctx.save();
+        ctx.lineWidth = 1;
+        ctx.setLineDash([6, 4]);
+        for (const l of guide.lines) {
+          ctx.strokeStyle = rgba(MAP.symmetryAxis, l.faint ? MAP.symmetryAxisAlpha.faint : MAP.symmetryAxisAlpha.line);
+          ctx.beginPath();
+          ctx.moveTo(Math.round(l.x1 * scale + vx) + 0.5, Math.round(l.y1 * scale + vy) + 0.5);
+          ctx.lineTo(Math.round(l.x2 * scale + vx) + 0.5, Math.round(l.y2 * scale + vy) + 0.5);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        const hx = Math.round(guide.handle.x * scale + vx) + 0.5, hy = Math.round(guide.handle.y * scale + vy) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy - 6); ctx.lineTo(hx + 6, hy); ctx.lineTo(hx, hy + 6); ctx.lineTo(hx - 6, hy); ctx.closePath();
+        ctx.fillStyle = rgba(MAP.symmetryHandle, 0.95);
+        ctx.fill();
+        ctx.strokeStyle = rgba(MAP.gridDark, 0.8);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Hover cell outline + crosshair (42.2): screen overlays from `mapGrid.ts`, top-down only.
+    {
+      const cell = cursorPosRef.current;
+      if (cell) {
+        const dpr = canvasDpr(canvas);
+        const gv = { x: vx, y: vy, scale, dpr, cw, ch };
+        if (showCrosshairRef.current) {
+          ctx.save();
+          ctx.globalAlpha = MAP.crosshairAlpha;
+          ctx.fillStyle = MAP.crosshair;
+          for (const r of crosshairBands(gv, cell, mapWRef.current, mapHRef.current)) ctx.fillRect(r.x, r.y, r.w, r.h);
+          ctx.restore();
+        }
+        const t = toolRef.current;
+        const hoverTools: readonly Tool[] = ["pen", "brush", "spray", "line", "rect", "ellipse", "polygon", "fill", "eyedropper"];
+        if (!dragRef.current && hoverTools.includes(t)) {
+          const r = hoverCellRect(gv, cell, mapWRef.current, mapHRef.current);
+          if (r) {
+            const px = 1 / dpr;
+            ctx.save();
+            ctx.lineWidth = px;
+            ctx.globalAlpha = MAP.hoverAlpha.dark;
+            ctx.strokeStyle = MAP.gridDark;
+            ctx.strokeRect(r.x + px / 2, r.y + px / 2, Math.max(r.w - px, 0), Math.max(r.h - px, 0));
+            if (r.w > 3 * px && r.h > 3 * px) {
+              ctx.globalAlpha = MAP.hoverAlpha.light;
+              ctx.strokeStyle = MAP.gridLight;
+              ctx.strokeRect(r.x + 1.5 * px, r.y + 1.5 * px, r.w - 3 * px, r.h - 3 * px);
+            }
+            ctx.restore();
           }
         }
       }
@@ -1620,6 +1816,12 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       ctx.fillText(label, cw - 12, ch - 12);
       ctx.textAlign = "left";
     }
+
+    // Status-bar mirror of the shape size tag (42.4); only fires when the text changes.
+    if (shapeSizeSentRef.current !== shapeSize) {
+      shapeSizeSentRef.current = shapeSize;
+      onShapeSizeUpdateRef.current?.(shapeSize);
+    }
   }, []);
 
   // rAF-coalesced draw: pointermove/wheel fire far faster than the display refresh rate, so a
@@ -1634,6 +1836,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       draw();
     });
   }, [draw]);
+  useEffect(() => { scheduleDraw(); }, [showBlockGrid, showChunkGrid, showCrosshair, scheduleDraw]);
 
   // Debounced chunk_occupancy fetch behind the materialize-select overlay — merges results into
   // materializeOccupancyRef and redraws. Never rejects a later result as "stale": each response only
@@ -1714,8 +1917,8 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
 
   // 31.3: free every tile's backing store when the canvas unmounts (world close).
   useEffect(() => {
-    const tiles = tileCacheRef.current, tpl = templateTileCacheRef.current;
-    return () => { clearTiles(tiles); clearTiles(tpl); };
+    const tiles = tileCacheRef.current, tpl = templateTileCacheRef.current, gh = ghostTileCacheRef.current;
+    return () => { clearTiles(tiles); clearTiles(tpl); clearTiles(gh); };
   }, []);
 
   // When overlay is toggled, invalidate tile cache so loadTile re-runs and fetches template tiles too
@@ -1731,6 +1934,15 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       draw();
     }
   }, [showTemplateOverlay, draw]);
+
+  // Ghost toggled, or its source changed (App bumps `ghostEpoch` after a dialog seed pick / template
+  // load): drop the tiles and refetch. The world's own tiles are untouched.
+  useEffect(() => {
+    ghostGenRef.current++;
+    ghostPendingRef.current.clear();
+    clearTiles(ghostTileCacheRef.current);
+    if (showGhost) ensureTilesRef.current(); else draw();
+  }, [showGhost, ghostEpoch, draw]);
 
   // ── drain ─────────────────────────────────────────────────────────────────
 
@@ -1748,6 +1960,49 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
 
   // ── ensureTiles ───────────────────────────────────────────────────────────
   // Computes needed tiles, evicts stale ones, queues missing fetches.
+
+  // Ghost tiles (40.2): fetched in the same pass as the world's, but on their own small queue; the
+  // window may run outside the world (negative indices), so they don't share `needed`. Never in a
+  // pointer handler and no React state: a landed tile just redraws.
+  const ensureGhostTiles = useCallback((
+    lod: number, span: number, cw: number, ch: number, vx: number, vy: number, scale: number, mW: number, mH: number,
+  ) => {
+    const cache = ghostTileCacheRef.current;
+    if (!showGhostRef.current || viewModeRef.current !== "topdown") return;
+    const win = ghostTileWindow(-vx / scale, -vy / scale, (cw - vx) / scale, (ch - vy) / scale, mW, mH, span, TILE_BUFFER);
+    const want: string[] = [];
+    for (let ty = win.ty0; ty < win.ty1; ty++) for (let tx = win.tx0; tx < win.tx1; tx++) want.push(tileKey(lod, tx, ty));
+    for (const key of want) touchTile(cache, key);
+    const limit = Math.max(want.length * 2, 16);
+    const gen = ghostGenRef.current;
+    for (const key of want) {
+      if (cache.has(key) || ghostPendingRef.current.has(key)) continue;
+      if (ghostPendingRef.current.size >= 2) break; // re-run on the next ensureTiles / landed tile
+      const { tx, ty } = parseTileKey(key);
+      ghostPendingRef.current.add(key);
+      invoke<ArrayBuffer>("fetch_ghost_tile", { x1: tx * span, y1: ty * span, x2: (tx + 1) * span - 1, y2: (ty + 1) * span - 1, lod })
+        .then((buf) => {
+          if (gen !== ghostGenRef.current) return;
+          const p = decodePixelPatch(buf); // signed x/y: the header is plain JSON numbers
+          const tc = document.createElement("canvas");
+          tc.width = p.width; tc.height = p.height;
+          putPatchPixels(tc.getContext("2d")!, p);
+          ghostOriginRef.current.set(tc, { x: p.x, y: p.y });
+          const old = cache.get(key);
+          if (old) freeTileCanvas(old);
+          cache.set(key, tc);
+          evictTiles(cache, limit);
+        })
+        .catch(() => {})
+        .finally(() => {
+          ghostPendingRef.current.delete(key);
+          if (gen === ghostGenRef.current) { draw(); scheduleGhostRef.current(); }
+        });
+    }
+    evictTiles(cache, limit);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draw]);
+  const scheduleGhostRef = useRef<() => void>(() => {});
 
   const ensureTiles = useCallback(() => {
     const canvas = canvasRef.current;
@@ -1812,6 +2067,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     for (const k of staleTilesRef.current) if (!tileCacheRef.current.has(k)) staleTilesRef.current.delete(k);
 
     draw();
+    ensureGhostTiles(lod, span, cssWidth(canvas), cssHeight(canvas), vx, vy, scale, mW, mH);
 
     const jobs: TileJob[] = [];
     for (const key of needed) {
@@ -1835,8 +2091,9 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     });
     queueRef.current = jobs;
     drain();
-  }, [draw, drain]);
+  }, [draw, drain, ensureGhostTiles]);
   ensureTilesRef.current = ensureTiles;
+  scheduleGhostRef.current = () => { if (ghostPendingRef.current.size === 0) ensureTilesRef.current(); };
 
   // rAF-coalesced ensureTiles for the pan-drag hot path — panning fires pointermove far faster
   // than the display refresh rate, and ensureTiles recomputes the tile window + does Set churn
@@ -2111,6 +2368,9 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     }
     lastWorldEpochRef.current = worldEpoch;
     clearTiles(templateTileCacheRef.current);
+    ghostGenRef.current++;
+    ghostPendingRef.current.clear();
+    clearTiles(ghostTileCacheRef.current);
     pendingRef.current.clear();
     queueRef.current = [];
     // `load_world`/`close_world` reset the backend's mirrored LOD to 1, so forget what we last
@@ -2212,7 +2472,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       const mode: FillMode = drawConfigRef.current?.fillMode ?? "fill";
       const pts = polygonPixels(verts, mode);
       strokeIdRef.current++; // one polygon fill = one undo group
-      if (pts.length > 0) onDrawStrokeRef.current(pts.map(p => [p.x, p.y]), drawZOverrideRef.current, undefined, undefined, strokeIdRef.current);
+      if (pts.length > 0) onDrawStrokeRef.current(symTuples(pts), drawZOverrideRef.current, undefined, undefined, strokeIdRef.current);
     }
     draw();
   }, [draw]);
@@ -2222,7 +2482,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   // handler. Gated on !typing for the same reason App's Escape is: Escape in the world-name field
   // is "revert my edit", not "throw away the gesture I'm halfway through".
   useEffect(() => {
-    const CANCELLABLE_DRAGS: Exclude<DragOp, null>["kind"][] = ["select", "draw-shape", "moveSel", "resizeEdge", "sculpt-grab", "lasso", "materialize-select"];
+    const CANCELLABLE_DRAGS: Exclude<DragOp, null>["kind"][] = ["select", "draw-shape", "moveSel", "resizeEdge", "sculpt-grab", "lasso", "materialize-select", "sym-axis"];
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isTypingTarget(e.target)) return;
       if (polyVertsRef.current.length > 0) {
@@ -2260,6 +2520,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
         e.stopPropagation();
         dragRef.current = null;
         if (drag.kind === "select" || drag.kind === "moveSel") onSelectDragUpdateRef.current?.(null);
+        if (drag.kind === "sym-axis") symAxisLiveRef.current = null;
         const canvas = canvasRef.current;
         if (canvas) canvas.style.cursor = TOOL_CURSOR[toolRef.current];
         draw();
@@ -2276,6 +2537,26 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [draw, stopHold]);
+
+  // Shift/Alt pressed or released without moving the mouse still updates the shape ghost (42.3).
+  useEffect(() => {
+    const onMod = (e: KeyboardEvent) => {
+      if (e.key !== "Shift" && e.key !== "Alt") return;
+      const live = dragRef.current?.kind === "draw-shape"
+        || (polyVertsRef.current.length > 0 && toolRef.current === "polygon")
+        || (e.key === "Shift" && lastStrokeEndRef.current !== null && isFreehand(toolRef.current));
+      if (!live) return;
+      // Stops a lone Alt release from moving focus to a Windows menu bar mid-drag.
+      if (e.key === "Alt") e.preventDefault();
+      const m = { shift: e.shiftKey, alt: e.altKey };
+      if (m.shift === modsRef.current.shift && m.alt === modsRef.current.alt) return;
+      modsRef.current = m;
+      scheduleDraw();
+    };
+    window.addEventListener("keydown", onMod);
+    window.addEventListener("keyup", onMod);
+    return () => { window.removeEventListener("keydown", onMod); window.removeEventListener("keyup", onMod); };
+  }, [scheduleDraw]);
 
   const onPointerDown = useCallback((e: React.PointerEvent) => {
     // Refresh the cached rect at the start of each gesture (toLocal reads it for the duration).
@@ -2313,6 +2594,13 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
           return;
         }
       }
+    }
+    // Symmetry axis handle (42.6): within 8 CSS px of the diamond, with any symmetry-capable tool.
+    if (SYMMETRY_TOOLS.includes(toolRef.current) && dragRef.current === null && hitAxisHandle(symmetryRef.current, toLocal(e.clientX, e.clientY).x, toLocal(e.clientX, e.clientY).y, viewRef.current)) {
+      dragRef.current = { kind: "sym-axis" };
+      symAxisLiveRef.current = { cx2: symmetryRef.current.cx2, cy2: symmetryRef.current.cy2 };
+      draw();
+      return;
     }
     if (toolRef.current === "wand") {
       const wp = screenToWorld(e.clientX, e.clientY);
@@ -2403,7 +2691,22 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
           return;
         }
       }
-      verts.push(wp);
+      const snapped = e.shiftKey && toolRef.current === "polygon" && verts.length > 0
+        ? constrainShape(verts[verts.length - 1], wp, "line", { shift: true, alt: false }).b : wp;
+      verts.push({ x: Math.max(0, Math.min(mapW - 1, snapped.x)), y: Math.max(0, Math.min(mapH - 1, snapped.y)) });
+      draw();
+    } else if (e.shiftKey && isFreehand(toolRef.current) && lastStrokeEndRef.current && drawConfigRef.current && onDrawStrokeRef.current) {
+      // Shift-click straight line (42.5): from the last stroke's end to here, one stroke = one undo.
+      const wp = screenToWorld(e.clientX, e.clientY);
+      const cfg = drawConfigRef.current;
+      const t = toolRef.current;
+      strokeIdRef.current++;
+      const cells = straightStrokeCells(lastStrokeEndRef.current, wp, p => stampFootprint(p, t, cfg));
+      lastStrokeEndRef.current = { x: wp.x, y: wp.y };
+      if (cells.length > 0) {
+        onDrawStrokeRef.current(symTuples(cells), drawZOverrideRef.current, [wp.x, wp.y], undefined, strokeIdRef.current);
+        sfx.play("stroke");
+      }
       draw();
     } else if (isFreehand(toolRef.current) || isSculptStroke(toolRef.current)) {
       const wp = screenToWorld(e.clientX, e.clientY);
@@ -2467,7 +2770,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
             if (fp.length === 0) return;
             accumFiredRef.current = true;
             accumBusyRef.current = true;
-            Promise.resolve(onDrawStrokeRef.current(fp.map(p => [p.x, p.y]), drawZOverrideRef.current, anchor, undefined, strokeId, smear))
+            Promise.resolve(onDrawStrokeRef.current(timerTool === "spray" ? symTuples(fp) : fp.map(p => [p.x, p.y]), drawZOverrideRef.current, anchor, undefined, strokeId, smear))
               .finally(() => { accumBusyRef.current = false; });
           }, 140);
         }
@@ -2496,6 +2799,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   const onPointerMove = useCallback((e: React.PointerEvent) => {
     const wp = screenToWorld(e.clientX, e.clientY);
     cursorPosRef.current = wp;
+    if (!dragRef.current && lastStrokeEndRef.current && isFreehand(toolRef.current)) modsRef.current = { shift: e.shiftKey, alt: e.altKey };
     onCursorMoveRef.current?.(wp.x, wp.y);
     notifyCursor(wp);
     const drag = dragRef.current;
@@ -2519,6 +2823,13 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
         const canvas = canvasRef.current;
         if (canvas) canvas.style.cursor = over ? "move" : "";
       }
+    }
+    if (drag?.kind === "sym-axis") {
+      // Half-block steps from the cursor's loose world position (not the clamped cell).
+      const lp = toLocal(e.clientX, e.clientY), v = viewRef.current;
+      symAxisLiveRef.current = { cx2: snapAxis((lp.x - v.x) / v.scale, mapWRef.current), cy2: snapAxis((lp.y - v.y) / v.scale, mapHRef.current) };
+      scheduleDraw();
+      return;
     }
     if (drag?.kind === "pan") {
       viewRef.current.x = drag.viewX + e.clientX - drag.startX;
@@ -2596,6 +2907,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
         drag.lastWY = target.y;
       } else if (drag?.kind === "draw-shape") {
         drag.end = wp;
+        modsRef.current = { shift: e.shiftKey, alt: e.altKey };
       } else if (drag?.kind === "select") {
         drag.end = wp;
         onSelectDragUpdateRef.current?.({
@@ -2726,6 +3038,17 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       draw();
       return;
     }
+    if (drag?.kind === "sym-axis") {
+      dragRef.current = null;
+      const live = symAxisLiveRef.current;
+      symAxisLiveRef.current = null; // App's prop takes over once it re-renders
+      if (live && (live.cx2 !== symmetryRef.current.cx2 || live.cy2 !== symmetryRef.current.cy2)) {
+        symmetryRef.current = { ...symmetryRef.current, ...live }; // no one-frame snap-back before the prop lands
+        onSymmetryAxisChangeRef.current?.(live.cx2, live.cy2);
+      }
+      draw();
+      return;
+    }
     if (drag?.kind === "moveSel") {
       dragRef.current = null;
       const canvas = canvasRef.current;
@@ -2781,9 +3104,15 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
           for (const p of stampFootprint(lp, toolRef.current, cfg)) drag.pts.add(cellKey(p.x, p.y));
         }
       }
+      if (isFreehand(toolRef.current)) {
+        lastStrokeEndRef.current = !fired && cfg?.strokeStabilizer ? screenToWorld(e.clientX, e.clientY) : { x: drag.lastWX, y: drag.lastWY };
+      }
       draw();
       if (!fired && drag.pts.size > 0 && onDrawStrokeRef.current) {
-        const pts = Array.from(drag.pts, k => [cellKeyX(k), cellKeyY(k)] as [number, number]);
+        // Symmetry (42.6) applies to the freehand tools only: fill and non-live sculpt strokes share this branch and must not mirror.
+        const pts = isFreehand(toolRef.current)
+          ? symTuples(Array.from(drag.pts, k => ({ x: cellKeyX(k), y: cellKeyY(k) })))
+          : Array.from(drag.pts, k => [cellKeyX(k), cellKeyY(k)] as [number, number]);
         onDrawStrokeRef.current(pts, drawZOverrideRef.current, [drag.startWX, drag.startWY], undefined, strokeIdRef.current);
       }
       // Fires once per gesture whether the edit came from these final points or from the
@@ -2797,11 +3126,12 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       draw();
       const cfg = drawConfigRef.current;
       if (onDrawStrokeRef.current && cfg) {
-        const pts = drag.tool === "rect" ? rectPixels(drag.start, end, cfg.fillMode)
-          : drag.tool === "line" ? linePixels(drag.start, end, cfg.brushSize, cfg.brushShape)
-          : ellipsePixels(drag.start, end, cfg.fillMode);
+        modsRef.current = { shift: e.shiftKey, alt: e.altKey };
+        const { a: ca, b: cb } = constrainShape(drag.start, end, drag.tool, modsRef.current);
+        const pts = shapePixels(drag.tool, ca, cb, cfg.fillMode, cfg.brushSize, cfg.brushShape)
+          .filter(p => p.x >= 0 && p.y >= 0 && p.x < mapW && p.y < mapH);
         if (pts.length > 0) {
-          onDrawStrokeRef.current(pts.map(p => [p.x, p.y]), drawZOverrideRef.current, undefined, undefined, strokeIdRef.current);
+          onDrawStrokeRef.current(symTuples(pts), drawZOverrideRef.current, undefined, undefined, strokeIdRef.current);
         }
       }
       return;

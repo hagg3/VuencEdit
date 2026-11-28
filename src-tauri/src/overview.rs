@@ -162,6 +162,14 @@ impl OverviewRaster {
         for word in &self.words[s * self.wpc..(s + 1) * self.wpc] { word.store(0, Ordering::Relaxed); }
     }
 
+    /// Does the raster hold every cell of chunk `(cx, cy)`? (`false` for a chunk it has no slot
+    /// for.) What the prefill pass (37.N5a) checks before it decodes a column.
+    pub(crate) fn chunk_complete(&self, cx: i32, cy: i32) -> bool {
+        let Some(s) = self.slot_of(cx, cy) else { return false };
+        let full = if self.n * self.n >= 64 { u64::MAX } else { (1u64 << (self.n * self.n)) - 1 };
+        self.valid[s].load(Ordering::Acquire) == full
+    }
+
     /// How many of chunk `(cx, cy)`'s cells are filled. Test helper.
     #[cfg(test)]
     pub(crate) fn filled_cells(&self, cx: i32, cy: i32) -> u32 {
@@ -234,6 +242,7 @@ impl SampleSource for RasterSource<'_> {
         let ly = py % 16;
         RasterRow {
             raster: r,
+            world_ref: self.world,
             // No cap: a capped render never reaches the raster (`render_pixels_patch_styled`).
             world: WorldRow::new(self.world, py, None),
             min_x: self.world.min_x,
@@ -249,6 +258,8 @@ impl SampleSource for RasterSource<'_> {
 
 pub(crate) struct RasterRow<'a> {
     raster: &'a OverviewRaster,
+    /// The world `world` scans, for the cold-column fill below.
+    world_ref: &'a LoadedWorld,
     /// The ground truth — used for every sample the raster can't answer, and to fill cells.
     world: WorldRow<'a, LoadedWorld>,
     min_x: i32,
@@ -281,11 +292,44 @@ impl SampleRow for RasterRow<'_> {
             self.hits += 1;
             return v;
         }
+        // 37.N5a (P3 §3.1): on an arena a miss in a column that isn't decoded would decode it into
+        // the arena, and a fit-to-window view misses on every column of the world. Decode it once,
+        // into the transient scratch, and fill every cell of its chunk from that one decode.
+        if crate::column_view::is_cold(self.world_ref, cx, self.cy) {
+            fill_chunk_cells(r, self.world_ref, cx, self.cy);
+            if let Some(v) = r.get(s, ci) {
+                self.misses += 1;
+                return v;
+            }
+        }
         let v = self.world.sample(px);
         r.put(s, ci, v);
         self.misses += 1;
         v
     }
+}
+
+/// Fill every cell of chunk `(cx, cy)` the raster doesn't hold from **one** transient decode
+/// (`column_view::with_column`: a decoded or mapped column is read in place, a cold arena column
+/// goes through the per-thread scratch and never into the arena). Each cell is the same
+/// `WorldRow::sample` scan a per-sample miss runs, so the raster's exactness contract stands.
+/// Returns whether anything was filled. The caller holds the world's read guard (R4).
+pub(crate) fn fill_chunk_cells(r: &OverviewRaster, world: &LoadedWorld, cx: i32, cy: i32) -> bool {
+    let Some(s) = r.slot_of(cx, cy) else { return false };
+    let full = if r.n * r.n >= 64 { u64::MAX } else { (1u64 << (r.n * r.n)) - 1 };
+    let have = r.valid[s].load(Ordering::Acquire);
+    if have == full { return false; }
+    let (px0, py0) = (((cx - r.min_x) * 16) as u32, ((cy - r.min_y) * 16) as u32);
+    crate::column_view::with_column(world, cx, cy, |view| {
+        for ry in 0..r.n {
+            let mut row = WorldRow::new(view, py0 + ry * r.g, None);
+            for rx in 0..r.n {
+                let ci = (ry * r.n + rx) as usize;
+                if have >> ci & 1 == 0 { r.put(s, ci, row.sample(px0 + rx * r.g)); }
+            }
+        }
+    })
+    .is_some()
 }
 
 impl Drop for RasterRow<'_> {
@@ -634,10 +678,17 @@ mod tests {
         }}
     }
 
+    /// On the backend the test env selects (`crate::tests::world_from`; 37.N3 moved these off the
+    /// always-mapped constructor), then painted.
     fn world_from(bytes: Vec<u8>, salt: u32) -> LoadedWorld {
-        let mut m = MmapMut::map_anon(bytes.len()).expect("anon mmap");
-        m.copy_from_slice(&bytes);
-        let mut w = parse_world_inner(m).expect("parse");
+        let mut w = crate::tests::world_from(bytes);
+        paint_terrain(&mut w, salt);
+        w
+    }
+
+    /// Mapped whatever the env says: a short-span chunk can't live in an `.emod` column.
+    fn mapped_world_from(bytes: Vec<u8>, salt: u32) -> LoadedWorld {
+        let mut w = crate::tests::mapped_world_from(bytes);
         paint_terrain(&mut w, salt);
         w
     }
@@ -728,7 +779,7 @@ mod tests {
         let mut short = grid_bytes(2, 1, 131072, 5, &[]);
         let dir_off = HEADER + 2 * 131072;
         short[dir_off + 16 + 8..dir_off + 16 + 16].copy_from_slice(&((HEADER + 107_072) as u64).to_le_bytes());
-        let mut ws = world_from(short, 3);
+        let mut ws = mapped_world_from(short, 3);
         assert_eq!(ws.span_of(0, 0), 107_072);
         check_equivalence(&mut ws, "short span");
     }
@@ -915,7 +966,8 @@ mod tests {
     /// with the raster built at `budget` and filled by one LOD-2 fit render.
     fn saved_world(dir: &Path, budget: usize) -> (AppState, PathBuf) {
         let dest = dir.join("world.eden");
-        let mut w = world_from(grid_bytes(4, 4, 32768, 0, &[(3, 0)]), 11);
+        // E: the world is the bytes of a `.eden` on disk (a `DiskImage`), which only a mapped image can be.
+        let mut w = mapped_world_from(grid_bytes(4, 4, 32768, 0, &[(3, 0)]), 11);
         std::fs::write(&dest, &w.bytes[..]).unwrap();
         let md = std::fs::metadata(&dest).unwrap();
         w.overview = OnceLock::new();

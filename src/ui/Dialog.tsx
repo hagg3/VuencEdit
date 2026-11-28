@@ -1,9 +1,9 @@
 /**
  * The shared dialog chrome (UI redesign r3, Stage 14.17). Wraps `Modal` (backdrop, focus trap, Esc, `role="dialog"` — unchanged) and
- * owns everything visual: a fixed-size frame (`dialogFrame`, never content-driven), a 32px title
+ * owns everything visual: a fixed-size frame (`dialogFrame`, never content-driven), a 28px title
  * bar borrowing `windows/FloatingWindow.tsx`'s gradient recipe and CSS var tokens (not the windows
  * framework itself — see the plan's §3.1 "wrong layer/persistence/modality" reasoning), an optional
- * `DialogNav` side column, a scrolling body, and an optional fixed 48px footer.
+ * `DialogNav` side column, a scrolling body, and an optional fixed 40px footer.
  *
  * Deliberately does **not** import anything from `src/windows/` — a dialog can open before any
  * world (and therefore any window layout) exists, e.g. `AboutModal` from the splash screen.
@@ -22,8 +22,8 @@ import { dialogFrame, type DialogSize } from "./dialogSize";
 
 const MODAL_TEXT = MODAL_TEXT_ROLES;
 
-const TITLE_H = 32;
-const FOOTER_H = 48;
+const TITLE_H = 28;
+const FOOTER_H = 40;
 
 /** The dialog's own stacking zIndex, read by `Popover`/`Select` (`ribbon/primitives.tsx`) so a
  *  dropdown opened from inside a dialog defaults above it without every call site passing its own
@@ -69,7 +69,7 @@ export interface DialogProps {
   busy?: boolean;
   /** A `DialogNav` element, or omitted/null for a dialog with no side navigation. */
   nav?: ReactNode;
-  /** Fixed 48px bottom strip with a top hairline: right-aligned actions + an optional left slot. */
+  /** Fixed 40px bottom strip with a top hairline: right-aligned actions + an optional left slot. */
   footer?: ReactNode;
   zIndex?: number;
   labelledBy?: string;
@@ -138,7 +138,7 @@ export default function Dialog({
             <div
               style={{
                 flex: 1, minWidth: 0, minHeight: 0, overflow: "auto",
-                padding: "12px 16px", color: MODAL_TEXT.primary, fontSize: FONT.body,
+                padding: "10px 12px", color: MODAL_TEXT.primary, fontSize: FONT.body,
               }}
             >
               {children}
@@ -150,7 +150,7 @@ export default function Dialog({
               // Right-aligned by default. A caller wanting a left slot (e.g. Settings' "Reset to
               // defaults") gives that element `style={{ marginRight: "auto" }}` — no dedicated
               // slot component, since most footers are a plain right-aligned button row.
-              justifyContent: "flex-end", gap: 8, padding: "0 16px",
+              justifyContent: "flex-end", gap: 8, padding: "0 12px",
               boxShadow: `inset 0 1px 0 ${v("border-modalHairline")}`,
             }}>
               {footer}
@@ -188,7 +188,7 @@ export function DialogButton({
       type={type} className="vx-dlg-btn" onClick={onClick} disabled={disabled} title={title}
       data-autofocus={autoFocus ? "" : undefined}
       style={btnBase({
-        height: 28, padding: "0 16px", fontSize: FONT.body, fontWeight: 600,
+        height: 24, padding: "0 16px", fontSize: FONT.body, fontWeight: 600,
         color: armed ? armed.text : MODAL_TEXT.primary,
         // Neutral buttons sit on the warm modal surface, not the ribbon's cool slate — `btnBase`'s
         // default `SURFACE.raised` would be a third, unrelated material here (the same trap

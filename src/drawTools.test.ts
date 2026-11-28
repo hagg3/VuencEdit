@@ -7,6 +7,7 @@ import {
   penFootprint,
   polygonPixels,
   rectPixels,
+  shapeSizeLabel,
   type WP,
 } from "./drawTools";
 
@@ -214,5 +215,78 @@ describe("ellipsePixels", () => {
     const pts = ellipsePixels({ x: 0, y: 3 }, { x: 6, y: 3 }, "outline");
     expect(pts.every(p => p.y === 3)).toBe(true);
     expect(pts.length).toBe(7);
+  });
+});
+
+import { constrainShape, shapePixels } from "./drawTools";
+describe("constrainShape (42.3)", () => {
+  const none = { shift: false, alt: false };
+  const S = { x: 10, y: 10 };
+  it("passes through with no modifiers", () => {
+    for (const t of ["line", "rect", "ellipse"] as const)
+      expect(constrainShape(S, { x: 14, y: 12 }, t, none)).toEqual({ a: S, b: { x: 14, y: 12 } });
+  });
+  it("shift squares rect/ellipse in all four quadrants", () => {
+    for (const [dx, dy] of [[5, 2], [-5, 2], [5, -2], [-5, -2]]) {
+      for (const t of ["rect", "ellipse"] as const) {
+        const { b } = constrainShape(S, { x: 10 + dx, y: 10 + dy }, t, { shift: true, alt: false });
+        expect(b).toEqual({ x: 10 + 5 * Math.sign(dx), y: 10 + 5 * Math.sign(dy) });
+      }
+    }
+  });
+  it("shift snaps lines to 0/45/90", () => {
+    const sh = { shift: true, alt: false };
+    expect(constrainShape(S, { x: 20, y: 12 }, "line", sh).b).toEqual({ x: 20, y: 10 });
+    expect(constrainShape(S, { x: 12, y: -10 }, "line", sh).b).toEqual({ x: 10, y: -10 });
+    expect(constrainShape(S, { x: 18, y: 14 }, "line", sh).b).toEqual({ x: 18, y: 18 });
+    expect(constrainShape(S, { x: 2, y: 4 }, "line", sh).b).toEqual({ x: 2, y: 2 });
+  });
+  it("45° boundary angles", () => {
+    const sh = { shift: true, alt: false };
+    const r = (a: number) => ({ x: 10 + Math.round(1000 * Math.cos(a * Math.PI / 180)), y: 10 + Math.round(1000 * Math.sin(a * Math.PI / 180)) });
+    expect(constrainShape(S, r(22.4), "line", sh).b.y).toBe(10);
+    const d = constrainShape(S, r(22.6), "line", sh).b;
+    expect(d.x - 10).toBe(d.y - 10);
+  });
+  it("alt centres on start (odd widths)", () => {
+    const { a, b } = constrainShape(S, { x: 14, y: 13 }, "rect", { shift: false, alt: true });
+    expect(a).toEqual({ x: 6, y: 7 });
+    expect(b).toEqual({ x: 14, y: 13 });
+  });
+  it("shift+alt is a square centred on start; zero drag is stable", () => {
+    const { a, b } = constrainShape(S, { x: 13, y: 11 }, "rect", { shift: true, alt: true });
+    expect(a).toEqual({ x: 7, y: 7 });
+    expect(b).toEqual({ x: 13, y: 13 });
+    expect(constrainShape(S, S, "line", { shift: true, alt: true })).toEqual({ a: S, b: S });
+  });
+  it("ghost = commit: shapePixels of the constrained points", () => {
+    const { a, b } = constrainShape(S, { x: 13, y: 11 }, "rect", { shift: true, alt: false });
+    expect(shapePixels("rect", a, b, "fill", 1, "sq")).toEqual(rectPixels(a, b, "fill"));
+  });
+});
+
+describe("shapeSizeLabel (42.4)", () => {
+  it("rect and ellipse are cell-inclusive, in either drag direction", () => {
+    expect(shapeSizeLabel("rect", { x: 2, y: 3 }, { x: 6, y: 5 })).toBe("5×3");
+    expect(shapeSizeLabel("rect", { x: 6, y: 5 }, { x: 2, y: 3 })).toBe("5×3");
+    expect(shapeSizeLabel("rect", { x: 4, y: 4 }, { x: 4, y: 4 })).toBe("1×1");
+    expect(shapeSizeLabel("ellipse", { x: 0, y: 0 }, { x: 9, y: 4 })).toBe("⌀ 10×5");
+  });
+  it("line shows length and signed deltas", () => {
+    expect(shapeSizeLabel("line", { x: 0, y: 0 }, { x: 3, y: 4 })).toBe("5 · Δ+3,+4");
+    expect(shapeSizeLabel("line", { x: 5, y: 5 }, { x: 2, y: 5 })).toBe("3 · Δ-3,0");
+    expect(shapeSizeLabel("line", { x: 0, y: 0 }, { x: 1, y: 1 })).toBe("1.4 · Δ+1,+1");
+  });
+});
+
+import { straightStrokeCells } from "./drawTools";
+describe("straightStrokeCells (42.5)", () => {
+  it("pen: one cell per Bresenham step, endpoints included", () => {
+    const c = straightStrokeCells({ x: 0, y: 0 }, { x: 4, y: 0 }, p => [p]);
+    expect(c.map(p => p.x)).toEqual([0, 1, 2, 3, 4]);
+  });
+  it("de-duplicates overlapping footprints", () => {
+    const c = straightStrokeCells({ x: 0, y: 0 }, { x: 3, y: 0 }, p => [p, { x: p.x + 1, y: p.y }]);
+    expect(c.length).toBe(5);
   });
 });

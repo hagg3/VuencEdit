@@ -7,7 +7,7 @@
  * stop), ↑/↓/Home/End move + select — the same keyboard model `ribbon/primitives.tsx`'s `Segmented`
  * already uses for its (horizontal) radiogroup, adapted to vertical + `role="tab"`.
  */
-import { useRef, type ReactNode } from "react";
+import { Fragment, useRef, type ReactNode } from "react";
 import { Icon, type IconName } from "../ribbon/icons";
 import { FONT, ICON, RADIUS, currentRow } from "../ribbon/tokens";
 import { MODAL_TEXT_ROLES } from "../theme/theme";
@@ -23,6 +23,9 @@ export interface DialogNavItem {
   icon: IconName;
   label: string;
   description?: string;
+  /** Starts a titled group: a small heading is drawn above the first item of each new `section`
+   *  (not a tab stop; ↑/↓ skip it). Items before any section are ungrouped. */
+  section?: string;
 }
 
 export function DialogNav({
@@ -64,16 +67,26 @@ export function DialogNav({
       >
         {items.map((it, idx) => {
           const selected = it.id === value;
+          const heading = it.section && it.section !== items[idx - 1]?.section ? it.section : null;
           return (
+            <Fragment key={it.id}>
+            {heading && (
+              <div role="presentation" style={{
+                fontSize: FONT.label, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase",
+                color: MODAL_TEXT.label, padding: "10px 8px 3px",
+              }}>
+                {heading}
+              </div>
+            )}
             <button
-              key={it.id} type="button" role="tab" aria-selected={selected}
+              type="button" role="tab" aria-selected={selected}
               tabIndex={idx === checkedIndex ? 0 : -1}
               onKeyDown={e => { if (move(idx, e.key)) { e.preventDefault(); e.stopPropagation(); } }}
               onClick={() => { if (!selected) sfx.play("tab"); onChange(it.id); }}
               style={{
                 display: "flex", alignItems: "flex-start", gap: 8, textAlign: "left",
                 border: "none", background: "none", cursor: "default", outline: "none",
-                padding: "6px 8px", borderRadius: RADIUS.md, color: MODAL_TEXT.primary,
+                padding: "4px 8px", borderRadius: RADIUS.md, color: MODAL_TEXT.primary,
                 ...(selected ? currentRow() : null),
               }}
             >
@@ -95,6 +108,7 @@ export function DialogNav({
                 )}
               </span>
             </button>
+            </Fragment>
           );
         })}
       </div>

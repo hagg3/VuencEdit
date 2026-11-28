@@ -52,4 +52,7 @@ jobs:
       - run: npx vite build
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      # Shared crates run for real on Windows; the app crate is compile-only (its test exe dies at
+      # startup on Windows without a comctl32 v6 manifest, 0xc0000139).
+      - run: cargo test -p voxel-core -p eden-format
+      - run: cargo test -p eden-world-editor --no-run

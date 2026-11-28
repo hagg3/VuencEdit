@@ -206,7 +206,7 @@ impl<V: VoxelView> SampleRow for WorldRow<'_, V> {
 /// composite. Returns `(top_bt, top_paint, under_bt, under_paint, top_z)`; `top_bt == 0` is an empty
 /// column (`top_z` is then -1). Shared by the plain and relief renders so both see the same surface.
 #[inline(always)]
-fn scan_column(chunk: &[u8], lx: usize, ly: usize, hi_band: usize, cap: Option<i32>) -> Sample {
+pub fn scan_column(chunk: &[u8], lx: usize, ly: usize, hi_band: usize, cap: Option<i32>) -> Sample {
     let mut top_bt = 0u8; let mut top_paint = 0u8;
     let mut under_bt = 0u8; let mut under_paint = 0u8;
     let mut top_z = -1i32;

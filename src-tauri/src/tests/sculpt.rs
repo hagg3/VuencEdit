@@ -69,7 +69,16 @@ pub(crate) fn make_bumpy_world_grid<F: Fn(i32, i32) -> i32>(chunks_side: i32, su
 
 pub(crate) fn ws_with(bytes: Vec<u8>) -> WorldState {
     let mut ws = WorldState::new();
-    ws.world = Some(parse_world_inner(mmap_from_bytes(bytes)).expect("parse"));
+    ws.world = Some(world_from(bytes));
+    ws
+}
+
+/// [`ws_with`] on the **mapped** backend regardless of the env switch: for sessions whose world
+/// is the bytes of a `.eden` on disk (a `DiskImage`, an autosave base, an incremental save), which
+/// only a mapped staged temp can be (native plan §3.6, class E).
+pub(crate) fn ws_with_mapped(bytes: Vec<u8>) -> WorldState {
+    let mut ws = WorldState::new();
+    ws.world = Some(mapped_world_from(bytes));
     ws
 }
 
@@ -170,14 +179,36 @@ pub(crate) fn test_top_band_hint_is_lazy_and_matches_the_oracle() {
 /// Every cached ceiling must agree with the world's actual bytes. This is the invariant the
 /// whole scheme rests on, and the one that fails *silently* — a stale-low ceiling doesn't
 /// crash, it just makes terrain disappear from every renderer and from `surface_z`.
+///
+/// On an arena, `scan_top_band` of an unpinned slot is the index-mask bound (invariant H), which
+/// after a spill + eviction can sit above the bytes (the column's version chain still holds an
+/// edit's taller version): too high, the safe direction. There the truth is the bytes, and the
+/// cache must never be below them.
 pub(crate) fn assert_hints_agree_with_world(ws: &WorldState, when: &str) {
     let w = ws.world.as_ref().unwrap();
     for &(cx, cy) in w.chunk_map.keys() {
         if let Some(cached) = w.top_bands.peek(cx, cy) {
-            assert_eq!(cached, w.scan_top_band(cx, cy),
-                "cached ceiling for chunk ({cx},{cy}) disagrees with the world {when}");
+            if w.bytes.as_arena().is_some() {
+                let truth = byte_top_band(w, cx, cy);
+                assert!(cached >= truth, "cached ceiling {cached} for chunk ({cx},{cy}) is below the bytes' {truth} {when}");
+            } else {
+                assert_eq!(cached, w.scan_top_band(cx, cy),
+                    "cached ceiling for chunk ({cx},{cy}) disagrees with the world {when}");
+            }
         }
     }
+}
+
+/// The topmost band with a non-zero block byte, read from the bytes (`scan_top_band`'s mapped path).
+pub(crate) fn byte_top_band(w: &LoadedWorld, cx: i32, cy: i32) -> usize {
+    let Some((addr, end)) = w.chunk_range(cx, cy) else { return 0 };
+    (0..w.num_bands)
+        .rev()
+        .find(|&b| {
+            let (lo, hi) = (addr + b * 8192, (addr + b * 8192 + 4096).min(end));
+            lo < hi && w.bytes[lo..hi].iter().any(|&v| v != 0)
+        })
+        .unwrap_or(0)
 }
 
 /// ⚠️ The load-bearing one. An edit that raises terrain into a band *above* the cached ceiling
@@ -420,8 +451,7 @@ pub(crate) fn test_sculpt_session_cleared_by_foreign_edit() {
 /// world for chunks it doesn't own — while keeping every write to itself until `commit`.
 #[test]
 pub(crate) fn test_chunk_scratch_isolates_writes_and_falls_through_reads() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_bumpy_world_grid(2, 8, |_, _| 20)))
-        .expect("parse");
+    let mut world = world_from(make_bumpy_world_grid(2, 8, |_, _| 20));
     let before = world.bytes.to_vec();
 
     // Own chunk (0,0) only. Chunk (1,1) covers world coords 16..31 on both axes.
@@ -449,8 +479,7 @@ pub(crate) fn test_chunk_scratch_isolates_writes_and_falls_through_reads() {
 /// Both are `diff_span` over the same two byte images, so restoring either must undo the edit.
 #[test]
 pub(crate) fn test_scratch_commit_delta_round_trips() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_bumpy_world(8, |_, _| 20)))
-        .expect("parse");
+    let mut world = world_from(make_bumpy_world(8, |_, _| 20));
     let before = world.bytes.to_vec();
 
     let mut scratch = ChunkScratch::new(&world, &[(0, 0)]);
@@ -482,12 +511,12 @@ pub(crate) fn test_scratch_stamp_matches_direct_stamp() {
     ];
 
     // Reference: straight at the world.
-    let mut direct = parse_world_inner(mmap_from_bytes(base.clone())).expect("parse");
+    let mut direct = world_from(base.clone());
     let mut sess_a = SculptSession::new(1);
     run_sculpt_flush(&mut direct, &mut sess_a, &args(), &stamps()).expect("direct");
 
     // Through a scratch sized by `sculpt_flush_rect`, then committed.
-    let mut via_scratch = parse_world_inner(mmap_from_bytes(base)).expect("parse");
+    let mut via_scratch = world_from(base);
     let rect = sculpt_flush_rect(&args(), &stamps()).expect("rect");
     let coords = affected_chunk_coords(&via_scratch, rect.0, rect.1, rect.2, rect.3);
     let mut scratch = ChunkScratch::new(&via_scratch, &coords);
@@ -522,13 +551,13 @@ pub(crate) fn test_scratch_carve_matches_direct_across_flushes() {
         SculptStamp { points: disc_points(28, 23, 5), dial: Some((28, 23, 5)) },
     ];
 
-    let mut direct = parse_world_inner(mmap_from_bytes(base.clone())).expect("parse");
+    let mut direct = world_from(base.clone());
     let mut sa = SculptSession::new(1);
     for stamps in [flush1(), flush2()] {
         run_sculpt_flush(&mut direct, &mut sa, &args(), &stamps).expect("direct");
     }
 
-    let mut via_scratch = parse_world_inner(mmap_from_bytes(base.clone())).expect("parse");
+    let mut via_scratch = world_from(base.clone());
     let mut sb = SculptSession::new(1);
     for stamps in [flush1(), flush2()] {
         let rect = sculpt_flush_rect(&args(), &stamps).expect("rect");
@@ -563,11 +592,11 @@ pub(crate) fn test_lazy_scratch_matches_reference_across_modes_and_undoes() {
             SculptStamp { points: disc_points(14, 14, 6), dial: Some((14, 14, 6)) },
             SculptStamp { points: disc_points(17, 15, 6), dial: Some((17, 15, 6)) },
         ];
-        let mut direct = parse_world_inner(mmap_from_bytes(base.clone())).expect("parse");
+        let mut direct = world_from(base.clone());
         let mut sa = SculptSession::new(1);
         run_sculpt_flush(&mut direct, &mut sa, &args(), &stamps()).expect("direct");
 
-        let mut lazy = parse_world_inner(mmap_from_bytes(base.clone())).expect("parse");
+        let mut lazy = world_from(base.clone());
         let rect = sculpt_flush_rect(&args(), &stamps()).expect("rect");
         let coords = affected_chunk_coords(&lazy, rect.0, rect.1, rect.2, rect.3);
         let mut scratch = ChunkScratch::new(&lazy, &coords);
@@ -582,7 +611,7 @@ pub(crate) fn test_lazy_scratch_matches_reference_across_modes_and_undoes() {
 
         let entry = UndoEntry::new("lazy", snaps, None);
         restore_and_invert(&mut lazy, &entry);
-        assert_eq!(lazy.bytes.to_vec(), base[..lazy.bytes.len()].to_vec(), "{mode}: undo must restore");
+        assert_eq!(lazy.bytes.to_vec(), world_from(base.clone()).bytes.to_vec(), "{mode}: undo must restore");
     }
 }
 
@@ -591,8 +620,7 @@ pub(crate) fn test_lazy_scratch_matches_reference_across_modes_and_undoes() {
 /// must still undo.
 #[test]
 pub(crate) fn test_lazy_scratch_hint_covers_own_writes() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_bumpy_world_grid(2, 8, |_, _| 20)))
-        .expect("parse");
+    let mut world = world_from(make_bumpy_world_grid(2, 8, |_, _| 20));
     let before = world.bytes.to_vec();
     assert_eq!(world.top_band_hint(0, 0), 1, "fixture terrain tops out in band 1");
     let mut scratch = ChunkScratch::new(&world, &[(0, 0)]);
@@ -639,9 +667,9 @@ pub(crate) fn test_sculpt_write_rect_covers_the_rock_pad() {
 #[test]
 pub(crate) fn test_rock_stamp_writes_stay_inside_the_write_rect() {
     let (cx, cy, r) = (48, 48, 10);
-    let mut world = parse_world_inner(mmap_from_bytes(
+    let mut world = world_from(
         make_bumpy_world_grid(7, 8, |x, y| 16 + ((x / 7 + y / 5) % 9)),
-    )).expect("parse");
+    );
     let before = world.bytes.to_vec();
     let rp = RockParams { meld: 3.0, smoothing: 5.0, ..RockParams::default() };
     field_stamp(&mut world, cx, cy, r, &rp, 7, None, None, None, None, None, false, None);
@@ -651,6 +679,7 @@ pub(crate) fn test_rock_stamp_writes_stay_inside_the_write_rect() {
     let dial = Some((cx, cy, r));
     let (rx1, ry1, rx2, ry2) = sculpt_write_rect("rock", dial, &rock, cx - r, cy - r, cx + r, cy + r);
     let side = 7 * 16;
+    let after = world.bytes.to_vec();
     for wy in 0..side {
         for wx in 0..side {
             let inside = wx >= rx1 && wx <= rx2 && wy >= ry1 && wy <= ry2;
@@ -658,7 +687,7 @@ pub(crate) fn test_rock_stamp_writes_stay_inside_the_write_rect() {
             for z in 0..64 {
                 assert_eq!(
                     read_block_abs_bytes(&before, &world, wx, wy, z),
-                    read_block_abs_bytes(&world.bytes, &world, wx, wy, z),
+                    read_block_abs_bytes(&after, &world, wx, wy, z),
                     "rock wrote to ({wx},{wy},{z}), outside the rect sculpt_write_rect promised",
                 );
             }
@@ -736,7 +765,7 @@ pub(crate) fn test_carve_session_mode_switch() {
 
     // The post-switch carve may only touch the hollow it was asked for: far columns stay put.
     let w = ws.world.as_ref().unwrap();
-    let base = parse_world_inner(mmap_from_bytes(before)).expect("parse");
+    let base = world_from(before);
     let r = 6.0 / 0.7 + 1.0 + 2.0;
     for y in 8..=56 { for x in 8..=60 {
         let d = (((x - 36) * (x - 36) + (y - 30) * (y - 30)) as f64).sqrt();

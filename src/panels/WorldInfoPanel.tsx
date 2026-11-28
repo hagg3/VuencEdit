@@ -5,7 +5,8 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { PAINT_COLORS } from "../blockDefs";
-import { classifyWorldFormat } from "../types";
+import { classifyWorldFormat, type GeneratorInfo } from "../types";
+import { CLASSIC_SCALES, CLASSIC_HILLS, CLASSIC_CAVES, CLASSIC_TREES, CLASSIC_SIZES, optionLabel } from "../newWorld/classicOptions";
 import { MODAL_TEXT } from "../designTokens";
 import { ACCENTS, DANGER_HEX, RAMP, mix } from "../theme/theme";
 import { FONT } from "../ribbon/tokens";
@@ -29,6 +30,45 @@ export interface WorldInfo {
   spawn_px: number | null; spawn_py: number | null;
   /** `"emod"` while the session was opened from an `.emod` (Stage 26.4). */
   container: "eden" | "emod";
+  /** 38.5: what fills the unsaved land. */
+  generator: GeneratorInfo;
+  /** 38.5: signs stored in the world. */
+  sign_count: number;
+}
+
+const SOURCE_LABEL = {
+  record: "Stored in the .emod",
+  mirror: "Stored in the .eden header",
+  legacy: "Inferred (1.x world)",
+} as const;
+
+/** Terrain type + seed meaning for the Properties pane (read-only; plan §8). */
+export function generatorRows(g: GeneratorInfo, seed: number): { type: string; seed: string; classic?: [string, string][]; title?: string } {
+  switch (g.kind) {
+    case "none":
+      return seed === 333333
+        ? { type: "Bundled map", seed: "333333 (the game's bundled map)" }
+        : { type: "Flat", seed: seed === 0 ? "none" : String(seed) };
+    case "void":
+      return { type: "Unknown generator", seed: String(seed),
+        title: `Made by a newer Eden CE (generator ${g.generator ?? "?"}, revision ${g.revision ?? "?"}); unsaved land stays empty.` };
+    case "classic": {
+      const legacy = g.source === "legacy";
+      return {
+        type: legacy ? "Classic (1.x)" : "Classic",
+        seed: `${g.seed} · ${SOURCE_LABEL[g.source]}`,
+        classic: [
+          ["Scale", optionLabel(CLASSIC_SCALES, g.scale4)],
+          ["Hills", optionLabel(CLASSIC_HILLS, g.hilliness)],
+          ["Caves", legacy ? (g.flags & 1 ? "Detected" : "Not detected") : optionLabel(CLASSIC_CAVES, g.caves)],
+          ["Trees", optionLabel(CLASSIC_TREES, g.trees)],
+          ["Flowers", g.flowers ? "On" : "Off"],
+          ["Clouds", g.clouds ? "On" : "Off"],
+          ["Size", optionLabel(CLASSIC_SIZES, g.size)],
+        ],
+      };
+    }
+  }
 }
 
 function paintColor(idx: number): string {
@@ -45,7 +85,7 @@ function fmt1(n: number) { return n.toFixed(1); }
 export function formatLabel(info: WorldInfo): { label: string; title: string } {
   const f = heightFormatLabel(info);
   return info.container === "emod"
-    ? { label: `${f.label} · .emod`, title: `${f.title}. Opened from an Emod .emod file: Save writes back to it, Save As makes a .eden copy for the game.` }
+    ? { label: `${f.label} · .emod`, title: `${f.title}. Opened from an Eden CE .emod file: Save writes back to it, Save As makes a .eden copy for the game.` }
     : f;
 }
 
@@ -123,8 +163,20 @@ export default function WorldInfoPanel({ refreshKey = 0 }: { refreshKey?: number
             <span title={formatLabel(info).title}>{formatLabel(info).label}</span>
           } />
           <Row k="Version" v={info.version} />
-          <Row k="Level seed" v={info.level_seed === 0 ? <span style={{ color: MODAL_TEXT.label }}>0 (unset)</span> : info.level_seed} />
+          <Row k="Signs" v={info.sign_count} />
         </div>
+
+        {(() => {
+          const t = generatorRows(info.generator, info.level_seed);
+          return (
+            <div style={section}>
+              <div style={sectionLabel}>Terrain</div>
+              <Row k="Type" v={<span title={t.title}>{t.type}</span>} />
+              <Row k="Seed" v={t.seed} />
+              {t.classic?.map(([k, v]) => <Row key={k} k={k} v={v} />)}
+            </div>
+          );
+        })()}
 
         <div style={section}>
           <div style={sectionLabel}>Dimensions</div>

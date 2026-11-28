@@ -131,7 +131,9 @@ mod imp {
                 if len < MIN_TRIM_BYTES { continue; }
                 // Safe to pass out of the guard's scope only because the guard is still held: the
                 // mapping cannot be replaced or dropped without the write guard.
-                super::release_range(world.bytes.as_ptr(), len);
+                // E: the trim is `.eden`-only (an arena evicts instead, plan §3.5).
+                let Some(m) = world.bytes.as_mapped() else { continue };
+                super::release_range(m.as_ptr(), len);
                 drop(ws);
                 crate::timing_log!("[PAGES] trimmed {len}B of world mapping from the working set");
             });

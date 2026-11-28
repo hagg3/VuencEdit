@@ -11,6 +11,9 @@ strip = true
 # Keep incremental dev compiles fast, but optimise dependencies and (mildly) our own code.
 [profile.dev]
 opt-level = 1
+# 44.7: line tables only (file:line backtraces, no variable debuginfo). macOS otherwise keeps GBs of
+# per-test-binary `.rcgu.o` debug objects in target/debug/deps.
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3

@@ -14,6 +14,14 @@ pub const FILE_HEADER_LEN: u64 = 64;
 pub const RECORD_HEADER_LEN: u64 = 32;
 /// The largest stored payload a record may frame with.
 pub const MAX_PAYLOAD: u32 = 16 << 20;
+/// QA.13: a resync budget is `4 × file size + RESYNC_BUDGET_BASE` (spec "Reading" rule 2).
+pub const RESYNC_BUDGET_BASE: u64 = 64 << 20;
+
+/// QA.13: the bytes of resync-candidate framing one open may spend on a file of `size` bytes.
+pub fn resync_budget(size: u64) -> u64 {
+    4 * size + RESYNC_BUDGET_BASE
+}
+
 /// One 16×16×16 band of a column: 4,096 type bytes then 4,096 paint bytes, `CC(x,z,y)` order.
 pub const BAND: usize = 8192;
 /// The `.eden` `WorldFileHeader` that `WORLD_HEADER` carries verbatim.
@@ -29,9 +37,22 @@ pub const SKY_CLOCK_LEN: usize = 16;
 pub const WEATHER_LEN: usize = 32;
 pub const SUMMARY_LEN: usize = 16;
 pub const COMMIT_LEN: usize = 24;
+/// `LIGHTING` (LM.2): the lamp light mode, 8 raw bytes.
+pub const LIGHTING_LEN: usize = 8;
+/// `MOD_DATA` (K.6-5): the whole record's decoded ceiling, …
+pub const MOD_DATA_MAX: usize = 1 << 20;
+/// … its `version`, …
+pub const MOD_DATA_VERSION: u32 = 1;
+/// … at most this many packs, …
+pub const MOD_DATA_MAX_PACKS: u32 = 64;
+/// … each id this long (`[a-z0-9_]{1,24}`, NUL padded) …
+pub const MOD_DATA_ID: usize = 24;
+/// … and each entry at most this many bytes.
+pub const MOD_DATA_ENTRY_MAX: u32 = 64 << 10;
 
-/// Record types 1–9, 11, 12. Types 8 (`INDEX`, never written in v1), 10 (`BLOCK_PALETTE`, refused) and 13–255 are *reserved*: a reader
-/// treats such a record as a member of its batch and otherwise ignores it; compaction drops it.
+/// Record types 1–9, 11–14. Types 8 (`INDEX`, never written in v1), 10 (`BLOCK_PALETTE`, refused) and 15–255 are *reserved*: a
+/// reader treats such a record as a member of its batch and otherwise ignores it. Compaction keeps the newest
+/// `MOD_DATA`, `LIGHTING` and each type 15–255 verbatim (K.6-5a) and drops 0, 8 and 10.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RecordType {
@@ -46,6 +67,30 @@ pub enum RecordType {
     Generator = 9,
     SkyClock = 11,
     Weather = 12,
+    /// K.6-5: per-pack data mod scripts saved (`eden.store`). VuencEdit only carries it.
+    ModData = 13,
+    /// LM.2: the lamp light mode (Legacy / New Dawn). VuencEdit only carries it.
+    Lighting = 14,
+}
+
+/// QA.4: the largest decoded length a record of type byte `t` may declare, checked before any
+/// buffer is sized. A new record type adds a row (spec "Reading").
+pub fn decoded_max(t: u8) -> usize {
+    match t {
+        1 => 16 * BAND,
+        2 => EDEN_HEADER_LEN,
+        3 => MAX_CREATURE_SLOTS * CREATURE_LEN,
+        4 => TRAILER_MAX,
+        6 => SUMMARY_LEN,
+        7 => COMMIT_LEN,
+        9 => GENERATOR_LEN,
+        10 => 8_712,
+        11 => SKY_CLOCK_LEN,
+        12 => WEATHER_LEN,
+        13 => MOD_DATA_MAX,
+        14 => LIGHTING_LEN,
+        _ => MAX_PAYLOAD as usize, // PROVENANCE, INDEX, reserved 15–255
+    }
 }
 
 impl RecordType {
@@ -62,6 +107,8 @@ impl RecordType {
             9 => RecordType::Generator,
             11 => RecordType::SkyClock,
             12 => RecordType::Weather,
+            13 => RecordType::ModData,
+            14 => RecordType::Lighting,
             _ => return None,
         })
     }
@@ -79,6 +126,8 @@ impl RecordType {
             Some(RecordType::Generator) => "GENERATOR".into(),
             Some(RecordType::SkyClock) => "SKY_CLOCK".into(),
             Some(RecordType::Weather) => "WEATHER".into(),
+            Some(RecordType::ModData) => "MOD_DATA".into(),
+            Some(RecordType::Lighting) => "LIGHTING".into(),
             None => format!("type-{t}"),
         }
     }
@@ -195,8 +244,16 @@ pub(crate) fn parse_file_header(h: &[u8], check_crc: bool) -> Result<(u16, u64),
     if bands != 4 && bands != 16 {
         return Err(format!("bands {bands} is neither 4 nor 16"));
     }
-    if rd32(&h[12..]) != 0 || !all_zero(&h[24..60]) {
-        return Err("non-zero flags/reserved in the file header (written by a newer build)".into());
+    let flags = rd32(&h[12..]);
+    if flags & 1 != 0 {
+        return Err("this world uses custom (mod) blocks (header flags bit 0: a block palette), which VuencEdit can't edit yet. \
+                    Open it in Eden CE instead; nothing was changed."
+            .into());
+    }
+    if flags != 0 || !all_zero(&h[24..60]) {
+        return Err(format!(
+            "non-zero flags/reserved in the file header (flags {flags:#x}; written by a newer build)"
+        ));
     }
     Ok((bands, rd64(&h[16..])))
 }
@@ -400,4 +457,30 @@ impl Codecs {
 /// The linked zstd's `ZSTD_versionNumber()` (`10507` for the pinned 1.5.7).
 pub fn zstd_version_number() -> u32 {
     zstd_safe::version_number()
+}
+
+#[cfg(test)]
+mod header_flag_tests {
+    use super::*;
+
+    fn with_flags(flags: u32) -> [u8; FILE_HEADER_LEN as usize] {
+        let mut h = file_header(4, 0);
+        h[12..16].copy_from_slice(&flags.to_le_bytes());
+        let c = crc32(&h[..60]);
+        h[60..64].copy_from_slice(&c.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn palette_flag_names_the_reason_and_the_way_out() {
+        let e = parse_file_header(&with_flags(1), true).unwrap_err();
+        assert!(e.contains("custom (mod) blocks") && e.contains("Eden CE"), "{e}");
+    }
+
+    #[test]
+    fn other_unknown_flags_still_read_as_a_newer_build() {
+        let e = parse_file_header(&with_flags(2), true).unwrap_err();
+        assert!(e.contains("newer build"), "{e}");
+        assert!(parse_file_header(&with_flags(0), true).is_ok());
+    }
 }

@@ -35,8 +35,12 @@ export interface AppSettings {
   texturePackPath: string | null;
   /** Directory the Prefab Library panel scans for .epfab files. null = app-managed default (see get_default_prefab_dir). */
   prefabDirectory: string | null;
+  /** Folder the Eden CE Worlds list scans (the Eden CE data dir or its Worlds/). null = Eden CE's platform default. */
+  emodWorldsDir: string | null;
   /** Distance fog in the 3D previews, matching the game's look. Default true (matches the game, which always fogs). */
   enableFog: boolean;
+  /** 2D map: preview the land the generator would make around the saved land (Stage 40.2). Default true. */
+  showGhostLand: boolean;
   /** 3D fly-view chunk render distance (radius in chunks). Persisted so it survives remounts. Default 5. */
   renderDistance: number;
   /** 3D fly-view fly-speed multiplier (wheel-adjustable in the pane). Persisted. Default 1. */
@@ -149,6 +153,12 @@ export interface AppSettings {
   /** Sign + command-block markers: the 2D map's diamonds/squares *and* the 3D pane's sign boards,
    *  text and command-block skin (27.6b) — one toggle for both. Default true. */
   showSigns: boolean;
+  /** Block grid on the 2D map (42.1; View ▸ Guides, ⌘'). Default off. */
+  showBlockGrid: boolean;
+  /** Chunk grid (every 16 blocks) on the 2D map (42.1). Default on — today's look. */
+  showChunkGrid: boolean;
+  /** Crosshair through the cursor cell on the 2D map (42.2; View ▸ Guides). Default off. */
+  showCrosshair: boolean;
   /** Motion preference (UI redesign r3, Stage 14.13): "system" defers to the OS's prefers-reduced-
    *  motion; "reduced"/"full" force it regardless of what the OS reports. Default "system". A JS
    *  gate (`src/theme/motion.ts`'s `useMotionPref`), never a CSS media query — see that file's
@@ -159,7 +169,9 @@ export interface AppSettings {
 /** Memory-budget preset table — the single source of truth for what each preset actually bounds.
  *  `undoBudgetBytes` reaches Rust via `set_undo_budget` and `overviewBudgetBytes` via
  *  `set_overview_budget` (the zoomed-out map's per-chunk raster, 18.15 — it picks the raster's
- *  granularity); `tileBudgetBytes`/`geometryBudgetBytes` stay frontend-side as props into
+ *  granularity); `worldCacheBytes` via `set_world_cache_budget` (37.N5b: the native `.emod` column
+ *  cache's cap — hard limit 1.5×, memory plan §4.1; unused by `.eden` worlds, whose file is mapped;
+ *  N5d may move these numbers after the azaz measurements); `tileBudgetBytes`/`geometryBudgetBytes` stay frontend-side as props into
  *  `MapCanvas`/`FlyView3D`.
  *
  *  `geometryBudgetBytes` replaced the old `vertexBudget` (3D-pane crash fix, Stage 1): a vertex costs
@@ -175,10 +187,11 @@ export const MEMORY_PRESETS: Record<AppSettings["memoryBudget"], {
   tileBudgetBytes: number;
   geometryBudgetBytes: number;
   overviewBudgetBytes: number;
+  worldCacheBytes: number;
 }> = {
-  low:      { clipboardCapVoxels: 64 << 20, label: "Low",      undoBudgetBytes:  48 << 20, tileBudgetBytes: 128 << 20, geometryBudgetBytes:  192 << 20, overviewBudgetBytes: 16 << 20 },
-  balanced: { clipboardCapVoxels: 128 << 20, label: "Balanced", undoBudgetBytes:  96 << 20, tileBudgetBytes: 256 << 20, geometryBudgetBytes:  512 << 20, overviewBudgetBytes: 32 << 20 },
-  high:     { clipboardCapVoxels: 256 << 20, label: "High",     undoBudgetBytes: 256 << 20, tileBudgetBytes: 512 << 20, geometryBudgetBytes: 1024 << 20, overviewBudgetBytes: 64 << 20 },
+  low:      { clipboardCapVoxels: 64 << 20, label: "Low",      undoBudgetBytes:  48 << 20, tileBudgetBytes: 128 << 20, geometryBudgetBytes:  192 << 20, overviewBudgetBytes: 16 << 20, worldCacheBytes:  32 << 20 },
+  balanced: { clipboardCapVoxels: 128 << 20, label: "Balanced", undoBudgetBytes:  96 << 20, tileBudgetBytes: 256 << 20, geometryBudgetBytes:  512 << 20, overviewBudgetBytes: 32 << 20, worldCacheBytes:  64 << 20 },
+  high:     { clipboardCapVoxels: 256 << 20, label: "High",     undoBudgetBytes: 256 << 20, tileBudgetBytes: 512 << 20, geometryBudgetBytes: 1024 << 20, overviewBudgetBytes: 64 << 20, worldCacheBytes: 128 << 20 },
 };
 
 /** Current settings schema version. Bump + add a case to `migrate()` when a stored default must change. */
@@ -194,7 +207,9 @@ export const DEFAULTS: AppSettings = {
   templatePath: null,
   texturePackPath: null,
   prefabDirectory: null,
+  emodWorldsDir: null,
   enableFog: true,
+  showGhostLand: true,
   renderDistance: 5,
   flySpeed: 1,
   shadowMode: "classic",
@@ -233,6 +248,9 @@ export const DEFAULTS: AppSettings = {
   ribbonCompact: false,
   previewWindowControls: false,
   showSigns: true,
+  showBlockGrid: false,
+  showChunkGrid: true,
+  showCrosshair: false,
   motion: "system",
 };
 
@@ -433,7 +451,7 @@ function PathRow({
   onBrowse: () => void; onClear?: () => void; last?: boolean;
 }) {
   return (
-    <div style={{ padding: "9px 0", borderBottom: last ? "none" : rowDivider }}>
+    <div style={{ padding: "5px 0", borderBottom: last ? "none" : rowDivider }}>
       <div style={{ fontSize: FONT.body, color: MODAL_TEXT.primary, display: "flex", alignItems: "center" }}>
         {label}{badge}
       </div>
@@ -559,6 +577,11 @@ export default function SettingsModal({
     if (selected && !Array.isArray(selected)) set("prefabDirectory", selected);
   }
 
+  async function browseEmodDir() {
+    const selected = await open({ directory: true });
+    if (selected && !Array.isArray(selected)) set("emodWorldsDir", selected);
+  }
+
   return (
     <Dialog
       size="md" icon="settings" title="Settings" onClose={close}
@@ -576,6 +599,7 @@ export default function SettingsModal({
             ramPresetChecked: local.ramPresetChecked,
             texturePackPath: local.texturePackPath,
             prefabDirectory: local.prefabDirectory,
+            emodWorldsDir: local.emodWorldsDir,
           });
         }}>
           Reset to defaults
@@ -832,7 +856,7 @@ export default function SettingsModal({
         <>
           <PathRow
             label="Eden.eden template path" badge={<Badge>exp</Badge>}
-            description="Your copy of the game's Eden.eden, for the template overlay and Expand from Template"
+            description="Your copy of the game's Eden.eden, for the template overlay and Expand World (on worlds without a seed)"
             value={local.templatePath} placeholder="Not set"
             onBrowse={browsePath} onClear={() => set("templatePath", null)}
           />
@@ -844,11 +868,18 @@ export default function SettingsModal({
             onBrowse={browseTexturePack} onClear={() => set("texturePackPath", null)}
           />
 
-          <PathRow last
+          <PathRow
             label="Prefab library folder"
             description="Scanned by the Prefab Library panel. Leave unset to use the app's own folder."
             value={local.prefabDirectory} placeholder="App default"
             onBrowse={browsePrefabDir} onClear={() => set("prefabDirectory", null)}
+          />
+
+          <PathRow last
+            label="Eden CE worlds folder"
+            description="Listed by Eden CE Worlds. Pick Eden CE's data folder or its Worlds folder. Leave unset to use Eden CE's default location."
+            value={local.emodWorldsDir} placeholder="Eden CE default"
+            onBrowse={browseEmodDir} onClear={() => set("emodWorldsDir", null)}
           />
         </>
       )}

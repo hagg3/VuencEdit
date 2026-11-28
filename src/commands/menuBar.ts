@@ -38,8 +38,8 @@ export const MENU_BAR: readonly MenuSpec[] = [
     n("hide"), n("hideOthers"), n("showAll"), "sep", c("app.quit"),
   ] },
   { title: "File", items: [
-    c("app.new"), c("app.open"), { recent: true }, c("app.download"), "sep",
-    c("app.close"), c("app.save"), c("app.saveAs"), "sep",
+    c("app.new"), c("app.open"), { recent: true }, c("app.download"), c("app.emodWorlds"), "sep",
+    c("app.close"), c("app.save"), c("app.saveAs"), c("app.saveCopy"), "sep",
     c("app.exportPng"), c("app.upload"), "sep", c("app.properties"),
   ] },
   { title: "Edit", items: [
@@ -52,6 +52,7 @@ export const MENU_BAR: readonly MenuSpec[] = [
   { title: "View", items: [
     c("view.zoom.fit"), c("view.zoom.selection"), c("view.zoom.in"), c("view.zoom.out"), "sep",
     c("view.mapview.topdown"), c("view.mapview.zslice"), c("view.mapview.cutaway"), c("view.render.relief"), "sep",
+    c("view.guides.blockGrid"), c("view.guides.chunkGrid"), c("view.guides.crosshair"), "sep",
     c("view.layout.swap"), c("app.collapseRibbon"), "sep", n("fullscreen"),
   ] },
   { title: "Window", role: "windows", items: [
@@ -119,7 +120,7 @@ export const TEXT_FORWARD: Partial<Record<CommandId, NativeEditAction>> = {
  * not Help, the Tour or Diagnostics, so those stay greyed until a world is open.
  */
 export const SPLASH_SAFE: ReadonlySet<CommandId> = new Set<CommandId>([
-  "app.new", "app.open", "app.download", "app.settings", "app.about", "app.close", "app.quit",
+  "app.new", "app.open", "app.download", "app.emodWorlds", "app.settings", "app.about", "app.close", "app.quit",
 ]);
 
 /**

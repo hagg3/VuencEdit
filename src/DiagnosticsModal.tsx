@@ -52,6 +52,14 @@ interface MemStatsJson {
   overviewServed: number;
   overviewScanned: number;
   overviewBudget: number;
+  /** `.emod` arena readout (37.N5c); null for a mapped world. */
+  arena: {
+    resident: number; residentPeak: number; pinned: number; cap: number; hardLimit: number;
+    slotsReady: number; slotsPinned: number; slotsTotal: number;
+    decodes: number; redecodes: number; transientDecodes: number;
+    evictions: number; trimsSkipped: number; trimsBlocking: number; spills: number;
+    commitCharge: number; sessionFileBytes: number; prefillDone: boolean; prefillMs: number;
+  } | null;
   peaks: {
     editPreimageBytes: PeakPair;
     editDeltaBytes: PeakPair;
@@ -193,6 +201,21 @@ function buildReport(a: {
     out.push(line("Overview raster", mem.overviewGranularity > 0
       ? `${fmtBytes(mem.overviewBytes)} at g=${mem.overviewGranularity} (budget ${fmtBytes(mem.overviewBudget)}), ${mem.overviewServed.toLocaleString("en-US")} samples served / ${mem.overviewScanned.toLocaleString("en-US")} scanned`
       : `not built (budget ${fmtBytes(mem.overviewBudget)})`));
+    // Stage 37.N5c: the .emod world cache (absent for a mapped world).
+    const ar = mem.arena;
+    if (ar) {
+      const redecodePct = ar.decodes > 0 ? Math.round((ar.redecodes / ar.decodes) * 100) : 0;
+      out.push(line("World cache", `${fmtBytes(ar.resident)} / ${fmtBytes(ar.cap)} · unsaved ${fmtBytes(ar.pinned)} · re-decodes ${redecodePct} % · session file ${fmtBytes(ar.sessionFileBytes)}`));
+      out.push("");
+      out.push("[World cache (.emod)]");
+      out.push(line("Resident / peak / hard limit", `${fmtBytes(ar.resident)} / ${fmtBytes(ar.residentPeak)} / ${fmtBytes(ar.hardLimit)}`));
+      out.push(line("Slots ready / pinned / total", `${ar.slotsReady} / ${ar.slotsPinned} / ${ar.slotsTotal}`));
+      out.push(line("Decodes / re-decodes / transient", `${ar.decodes} / ${ar.redecodes} / ${ar.transientDecodes}`));
+      out.push(line("Evictions / spills", `${ar.evictions} / ${ar.spills}`));
+      out.push(line("Trims skipped / blocking", `${ar.trimsSkipped} / ${ar.trimsBlocking}`));
+      if (ar.commitCharge > 0) out.push(line("Commit charge", fmtBytes(ar.commitCharge)));
+      out.push(line("Overview prefill", ar.prefillDone ? `done in ${ar.prefillMs} ms` : "not finished"));
+    }
     // Stage 18.0 peak counters — `last / max` since launch. They attribute a working-set spike to
     // an operation, which the process peak above cannot.
     const pk = mem.peaks;

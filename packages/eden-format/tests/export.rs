@@ -64,3 +64,34 @@ fn two_batch_file_exports_its_latest_state() {
     // The base conversion's export is the source, so the second batch must change something.
     assert_ne!(sha256_hex(&dense), sha256_hex(&fixture("f256-trailer.eden.gz")));
 }
+
+/// 37.N4c: the progress hook sees every column once, in order, and returning `false` cancels with
+/// an `Interrupted` "Cancelled" error and leaves no partial output, for both the dense and the
+/// sparse writer.
+#[test]
+fn export_progress_and_cancel() {
+    use eden_format::emod::export_own_with;
+    for sparse in [false, true] {
+        let tmp = TempDir::new("export-cancel");
+        let mut st = open_fixture(&tmp, "f64-basic.zlib.emod");
+        let n = preflight_own(&mut st).unwrap().columns as u64;
+        let out = tmp.path("progress.eden");
+        let mut seen = Vec::new();
+        export_own_with(&mut st, &out, ExportOptions { sparse, fsync: false }, &mut |d, t| {
+            seen.push((d, t));
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, (1..=n).map(|d| (d, n)).collect::<Vec<_>>(), "sparse={sparse}");
+        let out = tmp.path("cancelled.eden");
+        let err = export_own_with(&mut st, &out, ExportOptions { sparse, fsync: false }, &mut |d, _| d < 2).unwrap_err();
+        match err {
+            eden_format::emod::Error::Io(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+                assert_eq!(e.to_string(), "Cancelled");
+            }
+            e => panic!("expected a cancel, got {e}"),
+        }
+        assert!(!out.exists(), "a cancelled export removes its partial file (sparse={sparse})");
+    }
+}

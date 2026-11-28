@@ -152,6 +152,9 @@ export default function InsertTab() {
           <CmdSmall id="insert.extent.materializeConfirm" full />
           <Caption>Neither is undoable</Caption>
         </Col>
+        {/* Reset Land (40.3) is an undoable edit, so it stands apart from the column the caption
+            above describes. Always the large form: a single command is narrower that way. */}
+        <Cmd id="insert.extent.resetLand" tier="full" />
       </Group>
     </>
   );

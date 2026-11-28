@@ -341,3 +341,25 @@ describe("showSigns (27.6b, additive)", () => {
     expect(mod.loadSettings().showSigns).toBe(false);
   });
 });
+
+/** 42.1: the block / chunk grid toggles are additive persisted keys — no version bump. */
+describe("showBlockGrid / showChunkGrid (42.1, additive)", () => {
+  it("a v25 blob loads with the block grid off and the chunk grid on", async () => {
+    const s = await load({ settingsVersion: 25 });
+    expect(s.showBlockGrid).toBe(false);
+    expect(s.showChunkGrid).toBe(true);
+  });
+  it("stored values survive", async () => {
+    const s = await load({ settingsVersion: 25, showBlockGrid: true, showChunkGrid: false });
+    expect(s.showBlockGrid).toBe(true);
+    expect(s.showChunkGrid).toBe(false);
+  });
+});
+
+/** 42.2: the crosshair toggle is an additive persisted key — no version bump. */
+describe("showCrosshair (42.2, additive)", () => {
+  it("defaults off and stored values survive", async () => {
+    expect((await load({ settingsVersion: 25 })).showCrosshair).toBe(false);
+    expect((await load({ settingsVersion: 25, showCrosshair: true })).showCrosshair).toBe(true);
+  });
+});

@@ -97,6 +97,13 @@ pub trait VoxelViewMut: VoxelView {
         let lo = band.saturating_mul(8192);
         Some(if lo >= c.len() { &mut [] } else { let hi = (lo + 8192).min(c.len()); &mut c[lo..hi] })
     }
+
+    /// Called by a bulk edit loop between columns, when it holds no slice of the view. A view with
+    /// a bounded cache (VuencEdit's `EditView` over a native `.emod` arena, 37.N5b) uses it as a safe
+    /// point to evict what the loop has only *read*, so a delete or replace over a huge rect stays
+    /// within the memory cap. The default does nothing.
+    #[inline]
+    fn checkpoint(&mut self) {}
 }
 
 /// The handful of *whole-world* facts the renderers need that `VoxelView` deliberately doesn't

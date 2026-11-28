@@ -229,6 +229,21 @@ export const MAP = {
   lensHover: RAMP.mapCleared,
   /** Command-block marker (27.7): orange, beside the gold sign diamond. */
   command: mix(RAMP.amber, RAMP.red, 0.45),
+  /** Block / chunk grid (42.1): every line is a dark stroke plus a light one a device pixel over, so it reads on
+   *  water/stone and on sand/snow alike. Alphas are the full-strength values; chunk lines are about 2× block. */
+  gridDark: RAMP.black,
+  gridLight: RAMP.white,
+  gridBlockAlpha: { dark: 0.18, light: 0.12 },
+  gridChunkAlpha: { dark: 0.36, light: 0.26 },
+  /** Hover-cell outline (42.2): two-tone like the grid, but stronger. */
+  hoverAlpha: { dark: 0.7, light: 0.8 },
+  /** Crosshair band through the cursor cell's row and column (42.2). */
+  crosshair: RAMP.white,
+  crosshairAlpha: 0.1,
+  /** Symmetry axis guide (42.6): dashed lines (spokes in radial mode use `symmetryAxisFaint`), and the draggable centre diamond. */
+  symmetryAxis: mix(RAMP.violet, RAMP.white, 0.35),
+  symmetryAxisAlpha: { line: 0.85, faint: 0.45 },
+  symmetryHandle: RAMP.amber,
 } as const;
 
 /**

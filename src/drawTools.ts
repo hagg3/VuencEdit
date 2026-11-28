@@ -264,3 +264,63 @@ function dedup(pts: WP[]): WP[] {
     return true;
   });
 }
+
+// ── Shape modifiers (Stage 42.3) ───────────────────────────────────────────────────────────────
+export interface ShapeMods { shift: boolean; alt: boolean }
+export type ShapeTool = "line" | "rect" | "ellipse";
+
+/** Apply Shift (square / circle / 0-45-90° line) then Alt (draw from the centre) to a shape drag.
+ *  The ghost and the commit both go through this, so what you see is what lands. May return cells
+ *  outside the world (Alt mirrors the start); callers clip. */
+export function constrainShape(start: WP, end: WP, tool: ShapeTool, m: ShapeMods): { a: WP; b: WP } {
+  let b: WP = { x: end.x, y: end.y };
+  if (m.shift) {
+    const dx = end.x - start.x, dy = end.y - start.y;
+    const ax = Math.abs(dx), ay = Math.abs(dy);
+    if (tool === "line") {
+      const ang = Math.atan2(ay, ax) * 180 / Math.PI; // 0..90
+      if (ang < 22.5) b = { x: end.x, y: start.y };
+      else if (ang > 67.5) b = { x: start.x, y: end.y };
+      else { const s = Math.max(ax, ay); b = { x: start.x + (dx < 0 ? -s : s), y: start.y + (dy < 0 ? -s : s) }; }
+    } else {
+      const s = Math.max(ax, ay);
+      b = { x: start.x + (dx < 0 ? -s : s), y: start.y + (dy < 0 ? -s : s) };
+    }
+  }
+  const a: WP = m.alt ? { x: start.x - (b.x - start.x), y: start.y - (b.y - start.y) } : { x: start.x, y: start.y };
+  return { a, b };
+}
+
+/** Cells for a shape drag after modifiers: the single builder behind both ghost and commit. */
+export function shapePixels(tool: ShapeTool, a: WP, b: WP, mode: FillMode, brushSize: number, brushShape: BrushShape): WP[] {
+  return tool === "rect" ? rectPixels(a, b, mode)
+    : tool === "line" ? linePixels(a, b, brushSize, brushShape)
+    : ellipsePixels(a, b, mode);
+}
+
+/** Live size readout for a shape drag (Stage 42.4), from the post-modifier endpoints. Rect/ellipse:
+ *  "W×H" blocks (an ellipse is "⌀ W×H"); line: "L blocks · Δx,Δy", where L is the Euclidean
+ *  length and Δ the signed cell offset. Cell-inclusive, so a single click reads 1×1. */
+export function shapeSizeLabel(tool: ShapeTool, a: WP, b: WP): string {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  if (tool === "line") {
+    const len = Math.hypot(dx, dy);
+    const s = (n: number) => (n > 0 ? `+${n}` : `${n}`);
+    return `${Number.isInteger(len) ? len : len.toFixed(1)} · Δ${s(dx)},${s(dy)}`;
+  }
+  const w = Math.abs(dx) + 1, h = Math.abs(dy) + 1;
+  return tool === "ellipse" ? `⌀ ${w}×${h}` : `${w}×${h}`;
+}
+
+/** Shift-click straight line (42.5): every footprint cell along the Bresenham path `a`→`b`, de-duplicated. */
+export function straightStrokeCells(a: WP, b: WP, stamp: (p: WP) => WP[]): WP[] {
+  const seen = new Set<number>();
+  const out: WP[] = [];
+  for (const lp of bresenhamLine(a, b)) {
+    for (const c of stamp(lp)) {
+      const k = cellKey(c.x, c.y);
+      if (!seen.has(k)) { seen.add(k); out.push(c); }
+    }
+  }
+  return out;
+}

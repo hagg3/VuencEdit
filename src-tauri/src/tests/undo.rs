@@ -243,7 +243,7 @@ pub(crate) fn test_stamp_columns_matches_per_voxel_reference() {
                         }}
                         let tag = format!("bands={bands} o=({ox},{oy}) k={k} air={ignore_air} mask={masked}");
                         assert_eq!(got, want, "{tag}: clipped count");
-                        assert!(fast.bytes[..] == slow.bytes[..], "{tag}: bytes differ");
+                        assert!(fast.bytes.to_vec() == slow.bytes.to_vec(), "{tag}: bytes differ");
                     }
                 }
             }
@@ -705,7 +705,7 @@ pub(crate) fn test_risky_block_density_counts_real_doors_not_paired_blocks() {
 /// in that chunk into the "just placed" tally, including risky blocks the edit never touched.
 #[test]
 pub(crate) fn test_dense_delta_only_counts_changed_cells_not_whole_span() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
 
     // Pre-existing doors from an earlier, unrelated edit — well above the "doors" threshold on
     // their own, but not part of the edit under test.
@@ -742,7 +742,7 @@ pub(crate) fn test_relief_edit_patch_covers_east_and_south_neighbours() {
     let at = |lx: usize, ly: usize, z: usize| 4096 + (z / 16) * 8192 + lx * 256 + ly * 16 + z % 16;
     for lx in 0..16 { for ly in 0..16 { for z in 0..=4 { b[at(lx, ly, z)] = 1; } } }
     for z in 5..=12 { b[at(6, 6, z)] = 1; } // the "edited" column, much higher than its neighbours
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = world_from(b);
     let relief = MapStyle { cap: None, relief: Some(100) };
 
     for (lod, rect) in [(1u32, (6, 6, 6, 6)), (2, (6, 6, 6, 6)), (4, (4, 4, 7, 7))] {
@@ -776,7 +776,7 @@ pub(crate) fn test_relief_edit_patch_covers_east_and_south_neighbours() {
 /// pixels at all, instead of the 243 MB RGBA buffer a ⌘A fill used to build.
 #[test]
 pub(crate) fn test_edit_patch_caps_oversized_rect() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
     // A rect far larger than the cap. `edit_patch` clamps to the world first, so ask it
     // directly with the cap lowered by raising the LOD instead: at lod 1 this 1-chunk world
     // can't produce an oversized patch, so drive the arithmetic through the helper's own guard.
@@ -798,7 +798,7 @@ pub(crate) fn test_edit_patch_caps_oversized_rect() {
 /// them. Dimensions must also describe *sampled* pixels, not world blocks.
 #[test]
 pub(crate) fn test_edit_patch_lod_aligns_origin_and_samples() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
     let (p, invalidated) = edit_patch(&world, (5, 6, 12, 12), MapStyle::default(), 4);
     assert!(!invalidated);
     assert_eq!((p.x, p.y), (4, 4), "origin must floor to the LOD grid");
@@ -821,29 +821,33 @@ pub(crate) fn test_edit_patch_lod_aligns_origin_and_samples() {
 /// offset after it.
 #[test]
 pub(crate) fn test_write_chunk_padded_pads_and_truncates() {
-    let mut out = Vec::new();
-    write_chunk_padded(&mut out, &[1, 2, 3], 10).expect("write");
+    // Since 41.5b the padding is a seek, so a trailing hole has no length until something is written
+    // after it: a marker byte stands in for the next chunk.
+    let padded = |src: &[u8], cs: usize| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        write_chunk_padded(&mut out, src, cs).expect("write");
+        std::io::Write::write_all(&mut out, &[0xEE]).unwrap();
+        out.into_inner()
+    };
+    let mut out = padded(&[1, 2, 3], 10);
+    out.pop();
     assert_eq!(out, vec![1, 2, 3, 0, 0, 0, 0, 0, 0, 0], "a short span pads out to chunk_size");
 
-    let mut out = Vec::new();
-    write_chunk_padded(&mut out, &[9u8; 20], 8).expect("write");
+    let mut out = padded(&[9u8; 20], 8);
+    out.pop();
     assert_eq!(out, vec![9u8; 8], "an over-long span is clipped to chunk_size");
 
-    // The padding loop steps by an 8 KB zero block; a chunk-sized pad must still be exact.
-    let mut out = Vec::new();
-    write_chunk_padded(&mut out, &[], 32768).expect("write");
+    // A chunk-sized pad (and an all-zero middle) must still be exact.
+    let mut out = padded(&[], 32768);
+    out.pop();
     assert_eq!(out.len(), 32768);
     assert!(out.iter().all(|&b| b == 0));
-}
-
-/// The `(coords, src)` pair `materialize_flat_chunks_inner` now takes (audit C3) — sorted chunk
-/// coordinates plus a closure borrowing each one's bytes straight out of the world's mapping.
-pub(crate) fn materialize_src<'a>(world: &'a LoadedWorld) -> (Vec<(i32, i32)>, impl Fn(i32, i32) -> Option<&'a [u8]> + 'a) {
-    let mut coords: Vec<(i32, i32)> = world.chunk_map.keys().copied()
-        .filter(|&(cx, cy)| world.chunk_range(cx, cy).is_some())
-        .collect();
-    coords.sort_unstable();
-    (coords, move |cx, cy| world.chunk_range(cx, cy).map(|(off, cend)| &world.bytes[off..cend]))
+    let mut src = vec![0u8; 20_000];
+    src[5] = 1;
+    src[19_999] = 2;
+    let mut out = padded(&src, 32768);
+    out.pop();
+    assert!(out.len() == 32768 && out[..20_000] == src[..] && out[20_000..].iter().all(|&b| b == 0));
 }
 
 /// Names a delta's variant for assertion messages (the enum isn't `Debug`).
@@ -861,8 +865,8 @@ pub(crate) fn delta_kind(d: &ChunkDelta) -> String {
 /// — including toggling undo→redo→undo again, not just a single pass.
 #[test]
 pub(crate) fn test_delta_undo_round_trip() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
-    let target = blk(3, 5, 0);
+    let mut world = world_from(make_test_world());
+    let target = at(&world, blk(3, 5, 0));
 
     // ── Sparse case: mutate exactly one byte of a 32 KB chunk ──────────────────────────
     let pre_full = snapshot_chunks_full(&world, &[(0, 0)], None);
@@ -888,7 +892,8 @@ pub(crate) fn test_delta_undo_round_trip() {
 
     // ── Dense case: overwrite the whole file so diff_chunk falls back to Full ──────────
     let pre_full2 = snapshot_chunks_full(&world, &[(0, 0)], None);
-    for b in world.bytes.iter_mut() { *b = 0xAB; }
+    let c0 = chunk0(&world);
+    for b in &mut world.bytes[c0..c0 + 32768] { *b = 0xAB; }
     let snap2 = diff_chunk(&world, 0, 0, pre_full2[0].2, &pre_full2[0].3).expect("dense change must diff to Some");
     match &snap2.delta {
         ChunkDelta::Full(_, _) => {}
@@ -896,7 +901,7 @@ pub(crate) fn test_delta_undo_round_trip() {
         other => panic!("dense edit should fall back to Full, got {}", delta_kind(other)),
     }
     restore_and_invert(&mut world, &UndoEntry::new("test", vec![snap2], None));
-    assert_eq!(&world.bytes[HEADER..HEADER + 32768], &pre_full2[0].3[..],
+    assert_eq!(&world.bytes[c0..c0 + 32768], &pre_full2[0].3[..],
         "Full-delta undo must restore the whole chunk");
 }
 
@@ -915,15 +920,16 @@ pub(crate) fn test_sparse_pack_round_trip() {
 /// stays plain `Sparse` (packing wouldn't pay for itself).
 #[test]
 pub(crate) fn test_sparse_delta_compresses_and_round_trips() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
+    let c0 = chunk0(&world);
     let pre_full = snapshot_chunks_full(&world, &[(0, 0)], None);
-    let orig: Vec<u8> = world.bytes[HEADER..HEADER + 32768].to_vec();
+    let orig: Vec<u8> = world.bytes[c0..c0 + 32768].to_vec();
     let mut changed = 0usize;
     for i in (0..32768).step_by(7) {
-        world.bytes[HEADER + i] = world.bytes[HEADER + i].wrapping_add(1);
+        world.bytes[c0 + i] = world.bytes[c0 + i].wrapping_add(1);
         changed += 1;
     }
-    let edited: Vec<u8> = world.bytes[HEADER..HEADER + 32768].to_vec();
+    let edited: Vec<u8> = world.bytes[c0..c0 + 32768].to_vec();
     let snap = diff_chunk(&world, 0, 0, pre_full[0].2, &pre_full[0].3).unwrap();
     assert!(matches!(snap.delta, ChunkDelta::Sparse(ref p) if p.len() == changed),
         "~14% edit must be Sparse pre-push, got {}", delta_kind(&snap.delta));
@@ -938,12 +944,12 @@ pub(crate) fn test_sparse_delta_compresses_and_round_trips() {
         other => panic!("expected SparseZ, got {}", delta_kind(other)),
     }
     let redo = restore_and_invert(&mut world, &entry);
-    assert_eq!(&world.bytes[HEADER..HEADER + 32768], &orig[..], "undo restores original");
+    assert_eq!(&world.bytes[c0..c0 + 32768], &orig[..], "undo restores original");
     let redo_entry = UndoEntry::new("t", redo, None);
     let undo2 = restore_and_invert(&mut world, &redo_entry);
-    assert_eq!(&world.bytes[HEADER..HEADER + 32768], &edited[..], "redo restores edit");
+    assert_eq!(&world.bytes[c0..c0 + 32768], &edited[..], "redo restores edit");
     restore_and_invert(&mut world, &UndoEntry::new("t", undo2, None));
-    assert_eq!(&world.bytes[HEADER..HEADER + 32768], &orig[..], "second undo restores original");
+    assert_eq!(&world.bytes[c0..c0 + 32768], &orig[..], "second undo restores original");
 
     // Tiny edit stays plain Sparse.
     let one = ChunkDelta::Sparse(vec![(3, 7)]).compressed();
@@ -1157,7 +1163,7 @@ pub(crate) fn test_paint_z_scoped_undo_restores_writes_outside_the_base_band() {
 /// undercount based on `len()` alone: `(u32,u8)` is 8 bytes (align 4, padded), not 5.
 #[test]
 pub(crate) fn test_snapshot_bytes_matches_real_capacity() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
     let pre_full = snapshot_chunks_full(&world, &[(0, 0)], None);
     world.bytes[blk(3, 5, 0)] = 99;
     world.bytes[blk(7, 2, 10)] = 5;
@@ -1269,7 +1275,7 @@ pub(crate) fn test_dirty_set_matches_ground_truth() {
 /// actual file so it can `stage_copy` the autosave base from it.
 pub(crate) fn ws_with_temp_path(bytes: Vec<u8>, temp_path: &std::path::Path) -> WorldState {
     fs::write(temp_path, &bytes).expect("stage temp file for test");
-    let mut ws = ws_with(bytes);
+    let mut ws = ws_with_mapped(bytes); // E: the world is the staged .eden temp's bytes (autosave bases, journals)
     ws.temp_path = Some(temp_path.to_path_buf());
     ws
 }

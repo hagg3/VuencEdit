@@ -50,13 +50,21 @@ mod journal;
 mod mem;
 #[cfg(test)]
 mod alloc_probe;
+mod column_view;
 mod emod;
+mod emod_native;
+mod emod_worlds;
 mod network;
 mod overview;
 mod signs;
 mod texturepack;
 mod working_set;
+mod world;
+mod world_arena;
+mod world_bytes;
 mod worldgen;
+pub(crate) use world::*;
+pub(crate) use world_bytes::WorldBytes;
 
 use colors::*;
 use geometry::*;
@@ -70,7 +78,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::borrow::Cow;
 use std::fs;
 use eden_format::eden::trailer::{self, Trailer};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
@@ -150,8 +158,11 @@ fn temp_world_path() -> std::path::PathBuf {
         .unwrap_or_default()
         .as_nanos();
     // pid-scoped (21.14): `sweep_stale_temps` in another instance must be able to tell this file is
-    // owned by a live process.
-    std::env::temp_dir().join(format!("vuencedit_{}_{ts}.eden", std::process::id()))
+    // owned by a live process. The counter keeps two calls in one clock tick apart (macOS's clock
+    // is microsecond-grained: two recoveries / stagings at once could otherwise share a name).
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("vuencedit_{}_{ts}_{n}.eden", std::process::id()))
 }
 
 /// The staging temp a load is currently writing/parsing (audit C-10 + P-10). Process-global so
@@ -263,6 +274,14 @@ fn read_owner_pid(file: &std::path::Path) -> Option<u32> {
 /// Decide which autosave directory this process uses. `base` is `app_data_dir`. Returns `base`
 /// itself when we own (or just took over) the shared slot, else `base/instance-<pid>`.
 fn claim_autosave_dir(base: &std::path::Path, me: u32, alive: &dyn Fn(u32) -> bool) -> std::path::PathBuf {
+    let dir = claim_autosave_dir_slot(base, me, alive);
+    // 37.N2c housekeeping: a crashed native `.emod` session leaves its session file here. Delete
+    // the ones whose process is gone and that no autosave meta names (never a live sibling's).
+    emod_native::sweep_session_files(&dir, alive, &|n| emod_native::meta_names(&dir, n));
+    dir
+}
+
+fn claim_autosave_dir_slot(base: &std::path::Path, me: u32, alive: &dyn Fn(u32) -> bool) -> std::path::PathBuf {
     use std::io::Write as _;
     let owner = base.join("autosave.owner");
     let _ = fs::create_dir_all(base);
@@ -308,8 +327,16 @@ fn release_autosave_owner(base: &std::path::Path) {
 /// save's `.bak`. Falls back to a real copy on any clone failure (different volume — `temp_dir()`
 /// isn't guaranteed to share a volume with the source — unsupported filesystem, or `dst` already
 /// existing), so behaviour is identical to a plain copy everywhere clonefile isn't available.
+/// How a staging copy was made: an APFS clone costs no disk and no time; a real copy costs the
+/// file's size (the native `.emod` open's notice turns on this, 37.N2c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyKind {
+    Clone,
+    Copy,
+}
+
 #[cfg(target_os = "macos")]
-fn stage_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+fn stage_copy_kind(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<CopyKind> {
     use std::os::unix::ffi::OsStrExt;
     let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -317,18 +344,85 @@ fn stage_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
     if rc == 0 {
-        return Ok(());
+        return Ok(CopyKind::Clone);
     }
     // The clone failed (different volume, unsupported filesystem, `dst` already exists), so this is
     // about to become a real byte-for-byte copy — which is the only case that needs the space.
     ensure_room_for(dst, fs::metadata(src).map(|m| m.len()).unwrap_or(0))?;
-    fs::copy(src, dst).map(|_| ())
+    fs::copy(src, dst).map(|_| CopyKind::Copy)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn stage_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+fn stage_copy_kind(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<CopyKind> {
     ensure_room_for(dst, fs::metadata(src).map(|m| m.len()).unwrap_or(0))?;
-    fs::copy(src, dst).map(|_| ())
+    fs::copy(src, dst).map(|_| CopyKind::Copy)
+}
+
+/// Copies `src` to `dst` for the load-time private-temp-copy staging and `.bak` creation (audit
+/// H4). On macOS, tries an APFS `clonefile(2)` first — a copy-on-write clone that's O(1) in time
+/// and consumes no extra disk space until the copy diverges — instead of `std::fs::copy`'s real
+/// byte-for-byte `fcopyfile`, which costs a full read+write of the world on every open and every
+/// save's `.bak`. Falls back to a real copy on any clone failure (different volume — `temp_dir()`
+/// isn't guaranteed to share a volume with the source — unsupported filesystem, or `dst` already
+/// existing), so behaviour is identical to a plain copy everywhere clonefile isn't available.
+fn stage_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    stage_copy_kind(src, dst).map(|_| ())
+}
+
+/// Chunk size for the progress-reporting copies below: small enough that Cancel lands within a
+/// few ms on any disk, large enough that the per-chunk overhead is noise.
+const STAGE_COPY_CHUNK: usize = 8 << 20;
+
+/// `LongOps` total of the `"load"` op: permille of the staging copy/extraction.
+const LOAD_OP_TOTAL: u64 = 1000;
+
+/// `std::io::copy` in `STAGE_COPY_CHUNK` pieces, reporting progress (of `size` bytes) to `op` and polling its
+/// Cancel flag between pieces. A cancel comes back as an `Interrupted` error carrying
+/// `LONG_OP_CANCELLED`; `load_world` maps it back to the plain cancel string (`cancel_err`).
+fn copy_with_progress(
+    r: &mut impl std::io::Read, w: &mut impl std::io::Write, size: u64, op: &LongOpHandle, phase: &str,
+) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; STAGE_COPY_CHUNK];
+    let mut done = 0u64;
+    loop {
+        // The load op counts permille, so the same handle serves a copy and a zip extraction.
+        op.step(if size == 0 { 0 } else { (done.min(size) as u128 * LOAD_OP_TOTAL as u128 / size as u128) as u64 }, phase)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Interrupted, e))?;
+        let n = r.read(&mut buf)?;
+        if n == 0 { return Ok(done); }
+        w.write_all(&buf[..n])?;
+        done += n as u64;
+    }
+}
+
+/// The cancel sentinel back out of an `io::Error` raised by `copy_with_progress`.
+fn is_cancel_err(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Interrupted && e.to_string() == LONG_OP_CANCELLED
+}
+
+/// `stage_copy` that reports byte progress and honours Cancel. On macOS the APFS clone is tried
+/// first and is instant (no progress to show); only the real-copy fallback is chunked.
+fn stage_copy_progress(src: &std::path::Path, dst: &std::path::Path, op: &LongOpHandle) -> std::io::Result<()> {
+    stage_copy_progress_kind(src, dst, op).map(|_| ())
+}
+
+/// [`stage_copy_progress`], also reporting whether the copy was a clone.
+fn stage_copy_progress_kind(src: &std::path::Path, dst: &std::path::Path, op: &LongOpHandle) -> std::io::Result<CopyKind> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let (Ok(s), Ok(d)) = (
+            std::ffi::CString::new(src.as_os_str().as_bytes()),
+            std::ffi::CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), 0) } == 0 { return Ok(CopyKind::Clone); }
+        }
+    }
+    ensure_room_for(dst, fs::metadata(src).map(|m| m.len()).unwrap_or(0))?;
+    let mut r = fs::File::open(src)?;
+    let mut w = fs::File::create(dst)?;
+    let size = r.metadata().map(|m| m.len()).unwrap_or(0);
+    copy_with_progress(&mut r, &mut w, size, op, "Copying world file").map(|_| CopyKind::Copy)
 }
 
 /// Free bytes available to this user on the volume holding `path`, or `None` when that can't be
@@ -572,878 +666,25 @@ pub struct WorldMeta {
     /// An `.emod`'s damage list (empty otherwise, and for a merely torn last batch): drives the
     /// non-blocking "damaged records" banner.
     pub emod_damage: Vec<String>,
+    /// 37.N2c: the world was opened by the **native** `.emod` reader (always, since 37.N6).
+    /// Edits work (37.N3) and ⌘S saves back into the `.emod` (37.N4a); Save As and autosave are
+    /// refused until 37.N4c/N4e and N4b. Always `false` for
+    /// staged `.emod`, `.eden` and zip.
+    pub native: bool,
+    /// A one-time, non-blocking notice to show after opening (the native open's working-copy
+    /// size, memory plan §5.3), or `None`.
+    pub emod_notice: Option<String>,
+    /// 37.N4e: an autosave recovered as an **unsaved copy** (Eden CE appended to or compacted the
+    /// user's `.emod`, or it has no file): a pathless native world. Save As `.emod` gives it a home.
+    pub unsaved_copy: bool,
+    /// What fills the world's unsaved land (38.2): none / Classic (record, mirror or legacy) / void.
+    pub generator: worldgen::resolve::GeneratorInfo,
+    /// The `WorldState::world_epoch` this world was installed under (45.1): every `EditResult`
+    /// carries the epoch it committed on, so a reply from another world can be told apart.
+    pub world_epoch: u64,
 }
 
-// ── In-memory world state ────────────────────────────────────────────────────
-
-pub(crate) struct LoadedWorld {
-    /// Mapping of the *staged temp copy* of the world file — never the user's file. Normally
-    /// `MAP_SHARED` (see `map_staged_temp`), so both reads and edited pages are file-backed by the
-    /// temp and evictable under OS memory pressure; `MAP_PRIVATE` copy-on-write is the fallback,
-    /// where an edited page becomes anonymous dirty RAM instead. Either way the user's original
-    /// file on disk is never modified — saves are explicit writes through `save_world_inner`.
-    /// ⚠️ Under `MAP_SHARED` the temp diverges from the as-loaded image as soon as anything is
-    /// edited; nothing may assume it is pristine (see `autosave_world_inner`).
-    pub(crate) bytes: MmapMut,
-    /// Maps (chunk_cx, chunk_cy) → byte offset of that chunk's data block in `bytes`.
-    // FxHashMap: SipHash-1-3 (std's default) is needlessly slow for an (i32,i32) key hashed on
-    // every voxel read/write/render — Fx is 3-5x faster and this map is the hottest lookup in
-    // the program (audit M3 (2)). Not a security-sensitive map (no untrusted external keys).
-    pub(crate) chunk_map: FxHashMap<(i32, i32), usize>,
-    /// Chunks whose real span is **shorter** than `chunk_size` — i.e. the next chunk's data (or
-    /// the directory, or EOF) starts before `offset + chunk_size`, so the tail of the nominal
-    /// window belongs to someone else. Keyed like `chunk_map`; an absent key means the full
-    /// `chunk_size` (the normal case, so this map is empty for every well-formed world).
-    ///
-    /// Real files do contain these: both worlds in `DIAGNOSE/DIAGNOSIS.md` have exactly one chunk
-    /// whose successor sits 107,072 B later instead of 131,072 — a 24,000-byte overlap that a
-    /// fixed-`chunk_size` write would scribble into the neighbour (§1.9). Read/write sites must
-    /// bound themselves with `chunk_range`, not `bytes.len()`.
-    pub(crate) chunk_span: FxHashMap<(i32, i32), usize>,
-    /// Chunk block size in bytes: 32768 for 64-layer worlds, 131072 for 256-layer worlds.
-    pub(crate) chunk_size: usize,
-    /// Number of z-bands per chunk: 4 (64z) or 16 (256z). Each band covers 16 z-layers.
-    pub(crate) num_bands: usize,
-    pub(crate) min_x: i32,
-    pub(crate) min_y: i32,
-    pub(crate) w_chunks: u32,
-    pub(crate) h_chunks: u32,
-    pub(crate) name: String,
-    pub(crate) sky: u8,
-    /// The post-directory trailer (signs `SGN1` + command blocks `CMB1`) as a model (27.0b). Loaded
-    /// from `bytes[trailer_start..]`; opaque (kept verbatim, every record edit refused) when it
-    /// doesn't parse or is over the 1 MiB cap. ⚠️ **Writers never read this directly**: they go
-    /// through `file_image()`, which knows when the temp's own tail is stale.
-    pub(crate) trailer: Trailer,
-    /// Where the trailer starts in `bytes` (and in the file): the directory offset + 16 × the real
-    /// directory rows. Everything from here to EOF is the trailer — a ragged last row included.
-    /// Equal to `bytes.len()` for the overwhelming majority of worlds, which have no trailer.
-    pub(crate) trailer_start: u64,
-    /// Per-chunk "topmost band that holds anything" ceiling — see `TopBandHints` and
-    /// `VoxelView::top_band_hint`. Lazily filled, interior-mutable, and invalidated per chunk by
-    /// `mark_dirty_chunks`. Lives *in* `LoadedWorld` so a world load/close disposes of it with the
-    /// world it describes, the way `template_surface_cache` (which does not) has to be cleared by
-    /// hand.
-    pub(crate) top_bands: TopBandHints,
-    /// The zoomed-out map's per-chunk scan summary (18.15, `overview.rs`). Built on the first tile
-    /// fetch that can use it (`ensure_overview`), at the granularity the memory preset's budget
-    /// allows; `Some(None)` = this world can't have one. Invalidated per chunk together with
-    /// `top_bands` (`invalidate_derived`), and disposed with the world.
-    pub(crate) overview: std::sync::OnceLock<Option<overview::OverviewRaster>>,
-}
-
-/// The ceiling cache behind `impl VoxelView for LoadedWorld`'s `top_band_hint` (H1 remediation,
-/// `the-windows-mmap-working-set-lucid-heron.md` Stage 1).
-///
-/// **The problem it solves.** Every top-down column scan — the 2D map render above all, which runs
-/// per pixel of every tile — walks bands from the top of the world down. A 256z chunk is 16 bands
-/// and each band's 4096-byte *block* half is exactly one page, so on a world whose terrain tops out
-/// around z ≈ 64-96 every single rendered column touched ~10 pages of pure air before reaching
-/// terrain. One tile fetch therefore paged in 64 KB of every chunk it covered regardless of how
-/// much terrain was there, and re-paged it on every re-fetch of an evicted tile. That is what
-/// dragged ~10 GB of an 11.8 GB world into the Windows working set and kept re-warming it.
-///
-/// **Shape.** A flat `w_chunks × h_chunks` grid of `AtomicU8`, `UNKNOWN` (`u8::MAX`) until computed.
-/// Atomics rather than a `Mutex` because this is read from inside the render's rayon row loop while
-/// only the `WorldState` **read** guard is held — the same interior-mutability reason `LampIndex`
-/// has its own lock, except that a per-chunk mutex probe in *this* hot path would cost more than
-/// the air pages it saves. Races are benign: two threads compute the same value from the same
-/// bytes.
-///
-/// **Correctness.** The stored value is an *upper bound*, never an exact one (see the trait doc).
-/// Invalidation goes back to `UNKNOWN`, never to a raised value — see `mark_dirty_chunks`.
-pub(crate) struct TopBandHints {
-    w: u32,
-    h: u32,
-    min_x: i32,
-    min_y: i32,
-    /// Allocated on the first *query*, not at parse time: throwaway `LoadedWorld`s (scan buffers,
-    /// test fixtures) carry the real world's `w_chunks`/`h_chunks` but are never scanned through
-    /// the hint, and eagerly allocating ~90 KB per one for a table nothing reads would be waste.
-    cells: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
-}
-
-impl TopBandHints {
-    /// "Not computed yet". `u8::MAX` rather than a separate flag array so a hint read is one
-    /// relaxed atomic load and one compare.
-    const UNKNOWN: u8 = u8::MAX;
-
-    /// Above this many cells the grid is abandoned and every query degrades to "no hint" (the
-    /// always-correct default). Chunk coordinates are gated to `0..CHUNK_COORD_LIMIT` (1<<15), so a
-    /// world with two far-flung chunks could otherwise declare a 32768×32768 grid — a 1 GB
-    /// allocation to describe two chunks. 4 M cells is 4 MB and is already ~1000× larger than any
-    /// real world's chunk grid (a 2048×2048-chunk world would be ~512 GB of voxels).
-    const MAX_CELLS: usize = 4 << 20;
-
-    fn new(min_x: i32, min_y: i32, w: u32, h: u32) -> Self {
-        TopBandHints { w, h, min_x, min_y, cells: std::sync::OnceLock::new() }
-    }
-
-    /// `None` when the chunk is outside the grid or the grid is disabled (see `MAX_CELLS`).
-    #[inline]
-    fn index(&self, cx: i32, cy: i32) -> Option<usize> {
-        let n = (self.w as usize).checked_mul(self.h as usize)?;
-        if n == 0 || n > Self::MAX_CELLS { return None; }
-        let ix = cx.checked_sub(self.min_x)?;
-        let iy = cy.checked_sub(self.min_y)?;
-        if ix < 0 || iy < 0 || ix as u32 >= self.w || iy as u32 >= self.h { return None; }
-        Some(iy as usize * self.w as usize + ix as usize)
-    }
-
-    fn cells(&self) -> &[std::sync::atomic::AtomicU8] {
-        self.cells.get_or_init(|| {
-            let n = (self.w as usize * self.h as usize).min(Self::MAX_CELLS);
-            (0..n).map(|_| std::sync::atomic::AtomicU8::new(Self::UNKNOWN)).collect()
-        })
-    }
-
-    /// Read without computing — for instrumentation only, so a `[PAGES]` log line can report what
-    /// the render actually knew instead of forcing scans the render itself would not have done.
-    fn peek(&self, cx: i32, cy: i32) -> Option<usize> {
-        let i = self.index(cx, cy)?;
-        let v = self.cells.get()?[i].load(std::sync::atomic::Ordering::Relaxed);
-        (v != Self::UNKNOWN).then_some(v as usize)
-    }
-
-    /// Drop chunk `(cx, cy)`'s entry back to `UNKNOWN`. Never raises a stored value — the next
-    /// query recomputes from the world's actual bytes, which is the only source that cannot be
-    /// wrong. Cheap and allocation-free when nothing has queried the grid yet.
-    fn invalidate(&self, cx: i32, cy: i32) {
-        let Some(cells) = self.cells.get() else { return };
-        if let Some(i) = self.index(cx, cy) {
-            cells[i].store(Self::UNKNOWN, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Lift chunk `(cx, cy)`'s stored ceiling to at least `band` — what `EditView::band_bytes_mut`
-    /// does on every write, so a `surface_z` later in the *same* edit sees blocks it just placed
-    /// above the old ceiling (18.12). `UNKNOWN` stays `UNKNOWN` (the next query scans the post-edit
-    /// bytes). Raising is always safe — too high is the harmless direction — and the edit
-    /// invalidates the cell once it finishes.
-    #[inline]
-    fn raise(&self, cx: i32, cy: i32, band: usize) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let Some(cells) = self.cells.get() else { return };
-        let Some(i) = self.index(cx, cy) else { return };
-        let v = cells[i].load(Relaxed);
-        if v != Self::UNKNOWN && (v as usize) < band {
-            cells[i].store(band.min(Self::UNKNOWN as usize - 1) as u8, Relaxed);
-        }
-    }
-}
-
-/// What a writer puts in a file for a world (27.0b, plan §3.2): `head` (= `bytes[..trailer_start]`)
-/// then `tail` (the trailer). **Every file writer goes through this** — never `&world.bytes[..]` —
-/// because once the trailer model is touched, the temp's own tail is stale (T3: the temp's length
-/// never changes, so a trailer edit can't be applied to it).
-pub(crate) struct FileImage<'a> {
-    pub(crate) head: &'a [u8],
-    pub(crate) tail: Cow<'a, [u8]>,
-}
-
-impl FileImage<'_> {
-    pub(crate) fn len(&self) -> u64 {
-        (self.head.len() + self.tail.len()) as u64
-    }
-}
-
-impl LoadedWorld {
-    /// The file this world saves as — see `FileImage`. While the trailer model is untouched the
-    /// tail borrows the temp's own bytes (verbatim at any size, ragged rows and all); once touched
-    /// it is the model's encoding for the rest of the session (the model is never `mark_saved`, so
-    /// `is_touched` doubles as "the temp's tail is stale").
-    pub(crate) fn file_image(&self) -> FileImage<'_> {
-        let ts = (self.trailer_start as usize).min(self.bytes.len());
-        let tail = if self.tail_rewritten() { self.trailer.encode() } else { Cow::Borrowed(&self.bytes[ts..]) };
-        FileImage { head: &self.bytes[..ts], tail }
-    }
-
-    /// The trailer as the next save writes it, owned (tests).
-    #[cfg(test)]
-    pub(crate) fn trailer_bytes(&self) -> Vec<u8> {
-        self.file_image().tail.into_owned()
-    }
-
-    /// The saved tail differs from the temp's (see `file_image`).
-    pub(crate) fn tail_rewritten(&self) -> bool {
-        self.trailer.is_touched()
-    }
-
-    /// A record's anchor (absolute file order: x, y horizontal, z height) in editor-local block
-    /// coordinates. The one conversion helper (plan §8).
-    pub(crate) fn record_to_local(&self, p: trailer::Pos) -> (i32, i32, i32) {
-        (p.x - self.min_x * 16, p.y - self.min_y * 16, p.z)
-    }
-
-    /// The inverse of `record_to_local`: editor-local block coordinates → a record anchor.
-    #[cfg_attr(not(test), allow(dead_code))] // 27.8b's tools are the first production callers
-    pub(crate) fn local_to_record(&self, x: i32, y: i32, z: i32) -> trailer::Pos {
-        trailer::Pos::new(x + self.min_x * 16, y + self.min_y * 16, z)
-    }
-
-    /// Where a record's anchor block lives: its chunk (absolute chunk coordinates, the
-    /// `chunk_map` key — the same space as `Pos::column`) and the chunk-relative offset of its
-    /// **block-type** byte (`band·8192 + lx·256 + ly·16 + lz`). `None` when the chunk is missing,
-    /// `z` is outside the world's height, or the byte lies past a short chunk's span.
-    pub(crate) fn record_cell(&self, p: trailer::Pos) -> Option<(i32, i32, usize)> {
-        if p.z < 0 || p.z as usize >= self.num_bands * 16 { return None; }
-        let (cx, cy) = p.column();
-        let (addr, end) = self.chunk_range(cx, cy)?;
-        let (lx, ly, z) = (p.x.rem_euclid(16) as usize, p.y.rem_euclid(16) as usize, p.z as usize);
-        let off = (z / 16) * 8192 + lx * 256 + ly * 16 + z % 16;
-        (addr + off < end).then_some((cx, cy, off))
-    }
-
-    /// Bytes chunk `(cx, cy)` actually owns — `chunk_size` unless the directory says its data is
-    /// cut short by whatever follows it (see `chunk_span`).
-    #[inline]
-    pub(crate) fn span_of(&self, cx: i32, cy: i32) -> usize {
-        self.chunk_span.get(&(cx, cy)).copied().unwrap_or(self.chunk_size)
-    }
-
-    /// Resolve a chunk to the half-open byte range `[addr, end)` it owns, or `None` if the world
-    /// has no such chunk. **This is the correct bound for every per-block index**: `end` is always
-    /// `<= bytes.len()` (Pass B guarantees it), so checking `bi < end` is strictly stronger than
-    /// the `bi < bytes.len()` guard it replaces, and it is the only thing stopping a write from
-    /// running past a short-span chunk into its neighbour's data.
-    #[inline]
-    pub(crate) fn chunk_range(&self, cx: i32, cy: i32) -> Option<(usize, usize)> {
-        let &addr = self.chunk_map.get(&(cx, cy))?;
-        Some((addr, addr + self.span_of(cx, cy)))
-    }
-
-    /// The whole-world facts `voxel-core`'s renderers need beyond block addressing (plan PR-C).
-    /// Cheap and `Copy`, so call sites pass it by value rather than caching it.
-    #[inline]
-    pub(crate) fn meta(&self) -> ViewMeta {
-        ViewMeta { w_chunks: self.w_chunks, h_chunks: self.h_chunks, sky: self.sky }
-    }
-}
-
-// ── Voxel views (audit H1) ────────────────────────────────────────────────────
-//
-// Every per-block accessor (`read_block_abs`, `set_block_abs`, `surface_z_capped`,
-// `read_column_bulk`, `write_column_bulk`, …) needs exactly three things from whatever it is
-// addressing: the band count, the world's chunk-origin, and "give me the bytes chunk (cx,cy)
-// owns". `VoxelView`/`VoxelViewMut` name those three, so the same helpers serve both the live
-// `LoadedWorld` and a `ChunkScratch` — a private, writable copy of a *bounded* set of chunks
-// layered over the world.
-//
-// That indirection is what lets a sculpt stamp be **computed under the shared read guard** and
-// only **applied under the exclusive write guard** (`sculpt_terrain`): the compute phase writes
-// into the scratch, never into the mmap, so panning, hovering, tile fetches and 3D chunk
-// streaming keep running for the ~99% of a stamp that is arithmetic.
-
-impl VoxelView for LoadedWorld {
-    #[inline]
-    fn num_bands(&self) -> usize { self.num_bands }
-    #[inline]
-    fn chunk_origin(&self) -> (i32, i32) { (self.min_x, self.min_y) }
-    #[inline]
-    fn chunk_bytes(&self, cx: i32, cy: i32) -> Option<&[u8]> {
-        let (a, e) = self.chunk_range(cx, cy)?;
-        Some(&self.bytes[a..e])
-    }
-    /// See `TopBandHints`. Memoised per chunk; a miss costs one top-down walk of that chunk's band
-    /// *block* halves, which is exactly the work one column scan used to do — except it now happens
-    /// once per chunk per session instead of once per column per visit, so the air pages go cold
-    /// and stay cold.
-    #[inline]
-    fn top_band_hint(&self, cx: i32, cy: i32) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
-        let Some(i) = self.top_bands.index(cx, cy) else { return self.num_bands.saturating_sub(1) };
-        let cells = self.top_bands.cells();
-        let v = cells[i].load(Relaxed);
-        if v != TopBandHints::UNKNOWN { return v as usize; }
-        let computed = self.scan_top_band(cx, cy);
-        // A band index never exceeds 15 for either real format, but refuse to cache anything that
-        // would collide with the UNKNOWN sentinel rather than storing a silently wrong ceiling.
-        if computed < TopBandHints::UNKNOWN as usize {
-            cells[i].store(computed as u8, Relaxed);
-        }
-        computed
-    }
-}
-
-impl LoadedWorld {
-    /// Drop everything cached *about* the listed chunks' bytes: the scan ceiling (`top_bands`) and
-    /// the overview raster's cells (18.15). One hook for both, so no path can clear one and forget
-    /// the other — the raster must be exact, and this is the choke point the hint's correctness
-    /// already rests on.
-    ///
-    /// ⚠️ **Must be called at the moment the bytes change, before anything renders the post-edit
-    /// world** — not merely before the next user-facing render. `with_edit_inner` builds the edit's
-    /// own `PixelPatch` immediately after running the edit closure, so a ceiling cleared only later
-    /// (in `finish_edit`) would leave that patch drawn from a stale one: an edit that raises terrain
-    /// above the old ceiling would come back invisible in its own patch and stay that way until the
-    /// tile was refetched. `mark_dirty_chunks` clears them again from the precise changed set, which
-    /// is redundant by design — one wasted rescan is the price of the hook being impossible to miss.
-    pub(crate) fn invalidate_derived(&self, chunks: &[(i32, i32)]) {
-        for &(cx, cy) in chunks { self.invalidate_derived_one(cx, cy); }
-    }
-
-    #[inline]
-    pub(crate) fn invalidate_derived_one(&self, cx: i32, cy: i32) {
-        self.top_bands.invalidate(cx, cy);
-        if let Some(Some(r)) = self.overview.get() { r.invalidate(cx, cy); }
-    }
-
-    /// The overview raster, if one has been built — renders use it only then; building it is
-    /// `ensure_overview`'s job (the tile fetch, which knows the budget).
-    #[inline]
-    pub(crate) fn overview(&self) -> Option<&overview::OverviewRaster> {
-        self.overview.get().and_then(Option::as_ref)
-    }
-
-    /// Build the overview raster on first use, at the finest granularity `budget` allows.
-    pub(crate) fn ensure_overview(&self, budget: usize) -> Option<&overview::OverviewRaster> {
-        self.overview.get_or_init(|| overview::OverviewRaster::build(self, budget)).as_ref()
-    }
-
-    /// Compute (never cache) chunk `(cx, cy)`'s topmost band holding any non-air block. `0` both
-    /// for an all-air chunk and for one the world doesn't have — both are valid upper bounds on
-    /// "nothing", and every scan site bails on a missing chunk before it gets here anyway.
-    ///
-    /// Walks only the 4096-byte **block** half of each band (the paint half can't make a column
-    /// non-air) and stops at the first band with a non-zero byte, so a chunk whose terrain tops out
-    /// in band 2 costs 14 half-band scans once and never again.
-    fn scan_top_band(&self, cx: i32, cy: i32) -> usize {
-        let Some((addr, end)) = self.chunk_range(cx, cy) else { return 0 };
-        for band in (0..self.num_bands).rev() {
-            let lo = addr + band * 8192;
-            let hi = (lo + 4096).min(end);
-            // A short-span chunk (`chunk_span`) simply doesn't own its upper bands — keep walking
-            // down rather than treating the missing bytes as terrain.
-            if lo >= hi { continue; }
-            if self.bytes[lo..hi].iter().any(|&b| b != 0) { return band; }
-        }
-        0
-    }
-}
-
-impl VoxelViewMut for LoadedWorld {
-    #[inline]
-    fn chunk_bytes_mut(&mut self, cx: i32, cy: i32) -> Option<&mut [u8]> {
-        let (a, e) = self.chunk_range(cx, cy)?;
-        Some(&mut self.bytes[a..e])
-    }
-}
-
-/// A private, writable overlay of a bounded set of chunks, layered over a live world (audit H1),
-/// **lazy and band-granular** (ROADMAP-EDIT 18.10 / audit RAM-2).
-///
-/// Construction copies nothing. A band (one 8 KiB block+paint pair, `band*8192 ..`) is copied out of
-/// the world the first time something asks to *write* it (`band_bytes_mut`); reads of an owned
-/// chunk see the scratch copy of a band if it has one and otherwise fall straight through to the
-/// world's bytes (identical, because the world isn't mutated during the compute phase — the
-/// `dirty.seq` staleness check guards that window). So a brush flush copies, holds and later diffs
-/// only the bands it actually wrote, instead of every 128 KB chunk in its union rect, and the air
-/// pages above the terrain are never touched.
-///
-/// Writes to a chunk the scratch does not own are **dropped**, which is why every caller must build
-/// the scratch from a rect that provably covers the stamp's whole write extent
-/// (`sculpt_write_rect`).
-///
-/// ⚠️ **Never call `chunk_bytes` on a scratch that has copied bands** — a whole-chunk slice can't
-/// represent a chunk that is part scratch, part world, so it asserts. Every per-block accessor
-/// goes through `band_bytes`/`band_bytes_mut`/`has_chunk` instead.
-///
-/// ⚠️ **`top_band_hint` must cover the scratch's own writes**: a stamp that raises terrain above
-/// the world's hint would otherwise be read back as air by the very next `surface_z` in the same
-/// flush. The hint here is `max(world hint, highest band made writable)` — too high is safe.
-pub(crate) struct ChunkScratch<'a> {
-    base: &'a LoadedWorld,
-    owned: FxHashMap<(i32, i32), ScratchChunk>,
-    /// Total bytes of copied bands (the 18.0 `sculpt_scratch` counter).
-    copied: usize,
-}
-
-/// One chunk's lazily-copied bands: `bands[b]` is `Some` once band `b` has been copied out of the
-/// world. `span` is the chunk's real span when the copies were started. Shared by `ChunkScratch`,
-/// whose copies are the edit's **post**-image, and `EditView`, whose copies are its **pre**-image —
-/// so both build their undo delta through the one `band_delta`.
-struct BandCopies {
-    span: usize,
-    bands: Vec<Option<Box<[u8]>>>,
-}
-
-impl BandCopies {
-    fn new(span: usize) -> Self {
-        BandCopies { span, bands: vec![None; span.div_ceil(8192)] }
-    }
-}
-
-/// One owned scratch chunk: its copied bands and the highest band ever made writable (the
-/// `top_band_hint` floor).
-struct ScratchChunk {
-    copies: BandCopies,
-    top_written: usize,
-}
-
-#[inline]
-fn band_range(span: usize, band: usize) -> (usize, usize) {
-    let lo = band.saturating_mul(8192).min(span);
-    (lo, (lo + 8192).min(span))
-}
-
-/// Diff one chunk's copied bands against `chunk` (its bytes in the world) and build the undo delta.
-/// `copies_are_pre`: the copies hold the pre-image and `chunk` the post-image (`EditView`), or the
-/// reverse (`ChunkScratch`). Only copied bands are compared — an uncopied band was never written.
-///
-/// Returns `(delta, pairs)`, `pairs` being every changed byte as `(chunk-relative offset, pre
-/// byte)`, or `None` when nothing changed. The delta is `Sparse`, or a band-scoped `Full` over the
-/// lowest..highest changed band holding the pre bytes; an uncopied band between those two is
-/// unchanged, so its current bytes *are* its pre bytes.
-fn band_delta(chunk: &[u8], copies: &BandCopies, copies_are_pre: bool) -> Option<(ChunkDelta, Vec<(u32, u8)>)> {
-    debug_assert_eq!(chunk.len(), copies.span);
-    let mut pairs: Vec<(u32, u8)> = Vec::new();
-    let (mut first, mut last) = (usize::MAX, 0usize);
-    for (band, slot) in copies.bands.iter().enumerate() {
-        let Some(copy) = slot else { continue };
-        let (lo, hi) = band_range(copies.span, band);
-        let cur = &chunk[lo..hi];
-        let (pre, post): (&[u8], &[u8]) = if copies_are_pre { (copy, cur) } else { (cur, copy) };
-        let before = pairs.len();
-        let mut i = 0usize;
-        while i + 8 <= pre.len() {
-            if pre[i..i + 8] != post[i..i + 8] {
-                for j in i..i + 8 {
-                    if pre[j] != post[j] { pairs.push(((lo + j) as u32, pre[j])); }
-                }
-            }
-            i += 8;
-        }
-        while i < pre.len() {
-            if pre[i] != post[i] { pairs.push(((lo + i) as u32, pre[i])); }
-            i += 1;
-        }
-        if pairs.len() != before {
-            first = first.min(band);
-            last = last.max(band);
-        }
-    }
-    if pairs.is_empty() { return None; }
-    let (rlo, _) = band_range(copies.span, first);
-    let (_, rhi) = band_range(copies.span, last);
-    let delta = if pairs.len() * 5 < rhi - rlo {
-        // shrink_to_fit before the bytes are priced (see `diff_span`).
-        pairs.shrink_to_fit();
-        ChunkDelta::Sparse(pairs.clone())
-    } else {
-        let mut data = Vec::with_capacity(rhi - rlo);
-        for band in first..=last {
-            let (lo, hi) = band_range(copies.span, band);
-            match (&copies.bands[band], copies_are_pre) {
-                (Some(copy), true) => data.extend_from_slice(copy),
-                _ => data.extend_from_slice(&chunk[lo..hi]),
-            }
-        }
-        ChunkDelta::Full(rlo as u32, data)
-    };
-    Some((delta, pairs))
-}
-
-impl<'a> ChunkScratch<'a> {
-    /// Own each listed chunk (copying nothing). Coordinates the world has no chunk for are skipped
-    /// (reads there already returned air, writes there were already dropped).
-    pub(crate) fn new(base: &'a LoadedWorld, chunks: &[(i32, i32)]) -> Self {
-        let mut owned: FxHashMap<(i32, i32), ScratchChunk> = FxHashMap::default();
-        for &(cx, cy) in chunks {
-            if owned.contains_key(&(cx, cy)) { continue; }
-            let Some((a, e)) = base.chunk_range(cx, cy) else { continue };
-            owned.insert((cx, cy), ScratchChunk { copies: BandCopies::new(e - a), top_written: 0 });
-        }
-        ChunkScratch { base, owned, copied: 0 }
-    }
-
-    /// Bytes held by copied bands (18.0 `sculpt_scratch` counter). Only meaningful *after* the
-    /// stamp has run — construction copies nothing.
-    pub(crate) fn buf_len(&self) -> usize { self.copied }
-
-    /// Drop the borrow of the world the copies came from, keeping the copies. This is what lets
-    /// the compute phase run under a read guard and the commit under a write guard.
-    pub(crate) fn into_chunks(self) -> ScratchChunks {
-        ScratchChunks { owned: self.owned }
-    }
-}
-
-/// A `ChunkScratch`'s copied bands, detached from the world they were copied out of (audit H1).
-pub(crate) struct ScratchChunks {
-    owned: FxHashMap<(i32, i32), ScratchChunk>,
-}
-
-impl ScratchChunks {
-    /// Write every copied band back into `world`, returning one `ChunkSnapshot` per chunk whose
-    /// bytes actually changed (the undo delta, holding the *pre*-write bytes). Only copied bands
-    /// are compared (`band_delta`). Chunks whose span in `world` no longer matches are skipped
-    /// rather than written back at the wrong length.
-    pub(crate) fn commit(self, world: &mut LoadedWorld) -> Vec<ChunkSnapshot> {
-        let mut out = Vec::new();
-        for (&(cx, cy), sc) in self.owned.iter() {
-            let Some((addr, cend)) = world.chunk_range(cx, cy) else { continue };
-            if cend - addr != sc.copies.span { continue; }
-            let Some((delta, pairs)) = band_delta(&world.bytes[addr..cend], &sc.copies, false) else { continue };
-            // Write only the bytes that changed (a full-span write would dirty every page of a
-            // MAP_SHARED mapping — ROADMAP-EDIT 11.1).
-            for &(off, _) in &pairs {
-                let off = off as usize;
-                let post = sc.copies.bands[off / 8192].as_ref().expect("changed byte lives in a copied band");
-                world.bytes[addr + off] = post[off % 8192];
-            }
-            out.push(ChunkSnapshot { cx, cy, delta });
-        }
-        // Deterministic order regardless of hash iteration order, so an undo entry's chunk list is
-        // reproducible (tests compare them, and `patch_from_chunk_coords` folds them into a rect).
-        out.sort_unstable_by_key(|s| (s.cx, s.cy));
-        out
-    }
-}
-
-impl VoxelView for ChunkScratch<'_> {
-    #[inline]
-    fn num_bands(&self) -> usize { self.base.num_bands }
-    #[inline]
-    fn chunk_origin(&self) -> (i32, i32) { (self.base.min_x, self.base.min_y) }
-    fn chunk_bytes(&self, cx: i32, cy: i32) -> Option<&[u8]> {
-        if let Some(sc) = self.owned.get(&(cx, cy)) {
-            assert!(sc.copies.bands.iter().all(|b| b.is_none()),
-                    "ChunkScratch::chunk_bytes on a chunk with copied bands — use band_bytes");
-        }
-        self.base.chunk_bytes(cx, cy)
-    }
-    #[inline]
-    fn has_chunk(&self, cx: i32, cy: i32) -> bool { self.base.chunk_range(cx, cy).is_some() }
-    #[inline]
-    fn band_bytes(&self, cx: i32, cy: i32, band: usize) -> Option<&[u8]> {
-        if let Some(sc) = self.owned.get(&(cx, cy)) {
-            if let Some(Some(b)) = sc.copies.bands.get(band) { return Some(b); }
-        }
-        self.base.band_bytes(cx, cy, band)
-    }
-    #[inline]
-    fn top_band_hint(&self, cx: i32, cy: i32) -> usize {
-        let h = self.base.top_band_hint(cx, cy);
-        match self.owned.get(&(cx, cy)) {
-            Some(sc) => h.max(sc.top_written),
-            None => h,
-        }
-    }
-}
-
-impl VoxelViewMut for ChunkScratch<'_> {
-    fn chunk_bytes_mut(&mut self, _cx: i32, _cy: i32) -> Option<&mut [u8]> {
-        unreachable!("ChunkScratch is band-granular — use band_bytes_mut")
-    }
-    #[inline]
-    fn band_bytes_mut(&mut self, cx: i32, cy: i32, band: usize) -> Option<&mut [u8]> {
-        let sc = self.owned.get_mut(&(cx, cy))?;
-        let (lo, hi) = band_range(sc.copies.span, band);
-        if lo >= hi { return Some(&mut []); }
-        if sc.copies.bands[band].is_none() {
-            let (addr, _) = self.base.chunk_range(cx, cy)?;
-            sc.copies.bands[band] = Some(self.base.bytes[addr + lo..addr + hi].into());
-            self.copied += hi - lo;
-        }
-        sc.top_written = sc.top_written.max(band);
-        sc.copies.bands[band].as_deref_mut()
-    }
-}
-
-// ── EditView: copy-on-write, band-granular edit pre-image (ROADMAP-EDIT 18.12) ─────────────────
-
-/// What every `with_edit*` closure edits through: the live world, plus a **copy-on-write pre-image**
-/// of exactly the bands the edit writes (audit RAM-1). The first `band_bytes_mut` of a band copies
-/// that band's current (= pre-edit) bytes aside and then hands out the *world's* band, so:
-///  - the world is the post-image at every instant, and **every read is correct for free** — through
-///    the `VoxelView` impl, or through `Deref` to `&LoadedWorld` (`chunk_range`, `bytes[i]` as an
-///    rvalue, `surface_z(&*view, ..)`);
-///  - the undo pre-image is sized by what the edit **changed**, not by its rect — `set_block_in_band`
-///    compares before it asks for a writable band, so a no-op write captures nothing;
-///  - an edit that returns `Err` (or trips the limit) is rolled back **exactly** by writing the
-///    captured bands back (`with_edit_inner`).
-///
-/// ⚠️ **`Deref`, deliberately no `DerefMut`.** A raw `view.bytes[i] = v` or a `&mut LoadedWorld`
-/// helper call doesn't compile, so no write can bypass the capture — every writer goes through
-/// `VoxelViewMut` (`set_block_abs`/`set_block_in_band`/`band_bytes_mut`).
-///
-/// ⚠️ **`top_band_hint`**: a write can raise terrain above a chunk's cached ceiling, and the next
-/// `surface_z` in the same edit (trees stacking, flow, pool) would read the new blocks as air. An
-/// override on this view alone isn't enough — `Deref` reads hit the world's own hint cell — so
-/// `band_bytes_mut` **raises the world's cell** (`TopBandHints::raise`). Raising is always safe, and
-/// no reader can observe it mid-edit (the edit holds the write guard); `with_edit_inner` then
-/// invalidates every captured chunk back to `UNKNOWN` before the patch renders.
-pub(crate) struct EditView<'w> {
-    world: &'w mut LoadedWorld,
-    /// Pre-images of every band written so far, per chunk.
-    pre: FxHashMap<(i32, i32), BandCopies>,
-    /// (cx, cy, band) most recently made writable — the per-voxel hot path is a compare, not a probe.
-    last: Option<(i32, i32, usize)>,
-    /// Bytes held in `pre` (the 18.0 `edit_preimage` counter).
-    captured: usize,
-    /// Capture ceiling (`PREIMAGE_GUARD_FACTOR × undo_budget`).
-    limit: usize,
-    /// A capture would have exceeded `limit`: every later write is dropped and the edit is rolled
-    /// back and refused.
-    tripped: bool,
-    /// Every trailer change the closure made, in order (27.8a-1) — see `RecordOp`.
-    rec_log: Vec<RecordOp>,
-    /// The trailer as it was before the closure's first record op: what a failed edit restores.
-    rec_pre: Option<Trailer>,
-}
-
-/// What an `EditView` leaves behind once the closure has run.
-struct EditCapture {
-    pre: FxHashMap<(i32, i32), BandCopies>,
-    captured: usize,
-    tripped: bool,
-    rec_log: Vec<RecordOp>,
-    rec_pre: Option<Trailer>,
-}
-
-impl EditCapture {
-    /// Exact rollback of a failed / panicked / over-limit edit: the trailer first (27.8a-1), then
-    /// every captured band. Returns the chunks touched (their derived caches must go).
-    fn roll_back(self, world: &mut LoadedWorld) -> Vec<(i32, i32)> {
-        if let Some(t) = self.rec_pre { world.trailer = t; }
-        rollback_capture(world, &self.pre)
-    }
-}
-
-impl<'w> EditView<'w> {
-    pub(crate) fn new(world: &'w mut LoadedWorld, limit: usize) -> Self {
-        EditView { world, pre: FxHashMap::default(), last: None, captured: 0, limit, tripped: false, rec_log: Vec::new(), rec_pre: None }
-    }
-
-    /// An `EditView` with no capture ceiling — for tests that drive a writer directly.
-    #[cfg(test)]
-    pub(crate) fn unbounded(world: &'w mut LoadedWorld) -> Self { Self::new(world, usize::MAX) }
-
-    fn into_capture(self) -> EditCapture {
-        EditCapture { pre: self.pre, captured: self.captured, tripped: self.tripped, rec_log: self.rec_log, rec_pre: self.rec_pre }
-    }
-
-    /// Test-only raw byte write at absolute offset `abs` (which must lie inside a chunk), captured
-    /// like any other write — the replacement for the old `world.bytes[i] = v` in test closures.
-    #[cfg(test)]
-    pub(crate) fn set_byte(&mut self, abs: usize, v: u8) {
-        let (cx, cy, addr) = self.world.chunk_map.iter()
-            .map(|(&(cx, cy), &addr)| (cx, cy, addr))
-            .find(|&(cx, cy, addr)| abs >= addr && abs < addr + self.world.span_of(cx, cy))
-            .expect("set_byte: offset is not inside any chunk");
-        let off = abs - addr;
-        if self.world.bytes[abs] == v { return; }
-        if let Some(b) = self.band_bytes_mut(cx, cy, off / 8192) { b[off % 8192] = v; }
-    }
-}
-
-impl std::ops::Deref for EditView<'_> {
-    type Target = LoadedWorld;
-    #[inline]
-    fn deref(&self) -> &LoadedWorld { self.world }
-}
-
-impl VoxelView for EditView<'_> {
-    #[inline]
-    fn num_bands(&self) -> usize { self.world.num_bands }
-    #[inline]
-    fn chunk_origin(&self) -> (i32, i32) { (self.world.min_x, self.world.min_y) }
-    #[inline]
-    fn chunk_bytes(&self, cx: i32, cy: i32) -> Option<&[u8]> { self.world.chunk_bytes(cx, cy) }
-    #[inline]
-    fn has_chunk(&self, cx: i32, cy: i32) -> bool { self.world.chunk_range(cx, cy).is_some() }
-    #[inline]
-    fn band_bytes(&self, cx: i32, cy: i32, band: usize) -> Option<&[u8]> { self.world.band_bytes(cx, cy, band) }
-    #[inline]
-    fn top_band_hint(&self, cx: i32, cy: i32) -> usize { self.world.top_band_hint(cx, cy) }
-}
-
-impl VoxelViewMut for EditView<'_> {
-    /// Correct but not lean: captures every band of the chunk. Nothing calls it today; it exists so
-    /// a whole-chunk writer is still *correct* under the view.
-    fn chunk_bytes_mut(&mut self, cx: i32, cy: i32) -> Option<&mut [u8]> {
-        let (a, e) = self.world.chunk_range(cx, cy)?;
-        for band in 0..(e - a).div_ceil(8192) {
-            self.band_bytes_mut(cx, cy, band)?;
-        }
-        Some(&mut self.world.bytes[a..e])
-    }
-
-    #[inline]
-    fn band_bytes_mut(&mut self, cx: i32, cy: i32, band: usize) -> Option<&mut [u8]> {
-        if self.tripped { return None; }
-        let (a, e) = self.world.chunk_range(cx, cy)?;
-        let (lo, hi) = band_range(e - a, band);
-        if lo >= hi { return Some(&mut []); }
-        if self.last != Some((cx, cy, band)) {
-            let copies = self.pre.entry((cx, cy)).or_insert_with(|| BandCopies::new(e - a));
-            if copies.bands[band].is_none() {
-                if self.captured + (hi - lo) > self.limit {
-                    self.tripped = true;
-                    return None;
-                }
-                copies.bands[band] = Some(self.world.bytes[a + lo..a + hi].into());
-                self.captured += hi - lo;
-            }
-            self.last = Some((cx, cy, band));
-        }
-        self.world.top_bands.raise(cx, cy, band);
-        Some(&mut self.world.bytes[a + lo..a + hi])
-    }
-}
-
-// ── Record lifecycle (27.8a-1): the op log, the air rule, undo/redo replay ─────────────────────
-//
-// ⚠️ Everything between this banner and "end record writers" is the **only** code that mutates
-// `world.trailer` outside load (sidecar adoption), journal replay and tests:
-// `test_trailer_mutators_stay_in_the_funnel` greps for it. A record write anywhere else would
-// change what a save writes with no undo entry, no dirty mark and no `records.seq` bump.
-
-/// One logged trailer change (`stage27-build-plan` §1.1). Every variant carries the record(s) by
-/// value, so applying it backwards is exact: `edit + undo ⇒ Trailer::encode()` byte-identical (T6).
-/// `UndoEntry.records` holds an edit's ops **forward** on both stacks; undo applies them inverted
-/// in reverse order, redo forward in order.
-#[derive(Clone, Debug)]
-pub(crate) enum RecordOp {
-    SignInserted { i: usize, sign: trailer::Sign },
-    SignRemoved { i: usize, sign: trailer::Sign },
-    SignReplaced { i: usize, old: trailer::Sign, new: trailer::Sign },
-    CmdInserted { i: usize, cmd: Box<trailer::Cmd> },
-    CmdRemoved { i: usize, cmd: Box<trailer::Cmd> },
-    CmdReplaced { i: usize, old: Box<trailer::Cmd>, new: Box<trailer::Cmd> },
-    /// The air rule's drops as one op (`Trailer::remove_many`, one reindex for a delete over a
-    /// sign field). Indices are as they were before the removal, ascending.
-    Dropped { signs: Vec<(usize, trailer::Sign)>, cmds: Vec<(usize, trailer::Cmd)> },
-}
-
-/// Undo-budget price of one record (record bytes + index entries + spine), plan §1.2 step 4.
-const UNDO_SIGN_BYTES: usize = 160;
-const UNDO_CMD_BYTES: usize = 560;
-
-impl RecordOp {
-    /// What this op costs on an undo stack.
-    fn undo_bytes(&self) -> usize {
-        match self {
-            RecordOp::SignInserted { .. } | RecordOp::SignRemoved { .. } => UNDO_SIGN_BYTES,
-            RecordOp::SignReplaced { .. } => 2 * UNDO_SIGN_BYTES,
-            RecordOp::CmdInserted { .. } | RecordOp::CmdRemoved { .. } => UNDO_CMD_BYTES,
-            RecordOp::CmdReplaced { .. } => 2 * UNDO_CMD_BYTES,
-            RecordOp::Dropped { signs, cmds } => signs.len() * UNDO_SIGN_BYTES + cmds.len() * UNDO_CMD_BYTES,
-        }
-    }
-
-    /// Apply to `t`, forward (`true`: redo) or as its inverse (`false`: undo).
-    fn apply(&self, t: &mut Trailer, forward: bool) -> Result<(), trailer::Refusal> {
-        use RecordOp::*;
-        match (self, forward) {
-            (SignInserted { i, sign }, true) | (SignRemoved { i, sign }, false) => t.insert_sign_at(*i, sign.clone()),
-            (SignRemoved { i, .. }, true) | (SignInserted { i, .. }, false) => t.remove_sign(*i).map(drop),
-            (SignReplaced { i, new, .. }, true) | (SignReplaced { i, old: new, .. }, false) => t.replace_sign(*i, new.clone()).map(drop),
-            (CmdInserted { i, cmd }, true) | (CmdRemoved { i, cmd }, false) => t.insert_cmd_at(*i, (**cmd).clone()),
-            (CmdRemoved { i, .. }, true) | (CmdInserted { i, .. }, false) => t.remove_cmd(*i).map(drop),
-            (CmdReplaced { i, new, .. }, true) | (CmdReplaced { i, old: new, .. }, false) => t.replace_cmd(*i, (**new).clone()).map(drop),
-            (Dropped { signs, cmds }, true) => {
-                let si: Vec<usize> = signs.iter().map(|(i, _)| *i).collect();
-                let ci: Vec<usize> = cmds.iter().map(|(i, _)| *i).collect();
-                t.remove_many(&si, &ci).map(drop)
-            }
-            (Dropped { signs, cmds }, false) => t.insert_many(signs, cmds),
-        }
-    }
-}
-
-/// Replay an entry's ops: redo applies them in order, undo their inverses in reverse. A refusal
-/// means the trailer no longer matches the history (it can't happen while every write goes
-/// through the funnel): logged and skipped, never a half-failed undo. Returns whether anything
-/// was replayed.
-fn replay_records(t: &mut Trailer, ops: &[RecordOp], forward: bool) -> bool {
-    let mut run = |op: &RecordOp| {
-        if let Err(e) = op.apply(t, forward) {
-            timing_log!("[UNDO] record op {op:?} refused on {} ({e}); skipped", if forward { "redo" } else { "undo" });
-        }
-    };
-    if forward { ops.iter().for_each(&mut run) } else { ops.iter().rev().for_each(&mut run) }
-    !ops.is_empty()
-}
-
-/// What an edit did to the records, on every `EditResult` (plan §3.4 / §1.2 step 5). `seq` is
-/// `DirtyState::records_seq` after the edit: the frontend refetches `get_records` when it moves.
-/// The `dropped_*` counts are the air rule's (explicit removals and undo/redo don't toast, O7).
-#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RecordChange {
-    pub(crate) seq: u64,
-    pub(crate) dropped_signs: u32,
-    pub(crate) dropped_cmds: u32,
-}
-
-// The record writers a `with_edit*` closure uses (27.8b's tools are the first production callers;
-// 27.8a-2's paste rule the next). Each applies to the world's trailer at once — later reads in the
-// same closure see it — and logs the op; the first one also snapshots the trailer so a failed edit
-// restores it exactly, `is_touched()` included (test 1.5-c). Refusals change nothing and log
-// nothing.
-#[cfg_attr(not(test), allow(dead_code))]
-impl EditView<'_> {
-    fn rec_begin(&mut self) {
-        if self.rec_pre.is_none() {
-            self.rec_pre = Some(self.world.trailer.clone());
-        }
-    }
-
-    pub(crate) fn add_sign(&mut self, anchor: trailer::Pos, a: i32, b: i32, c: i32, text: &[u8]) -> Result<usize, trailer::Refusal> {
-        self.rec_begin();
-        let i = self.world.trailer.add_sign(anchor, a, b, c, text)?;
-        self.rec_log.push(RecordOp::SignInserted { i, sign: self.world.trailer.signs()[i].clone() });
-        Ok(i)
-    }
-
-    pub(crate) fn remove_sign(&mut self, i: usize) -> Result<trailer::Sign, trailer::Refusal> {
-        self.rec_begin();
-        let sign = self.world.trailer.remove_sign(i)?;
-        self.rec_log.push(RecordOp::SignRemoved { i, sign: sign.clone() });
-        Ok(sign)
-    }
-
-    pub(crate) fn set_sign_text(&mut self, i: usize, text: &[u8]) -> Result<(), trailer::Refusal> {
-        self.rec_begin();
-        let old = self.world.trailer.signs().get(i).cloned();
-        self.world.trailer.set_sign_text(i, text)?;
-        let (old, new) = (old.expect("set_sign_text succeeded"), self.world.trailer.signs()[i].clone());
-        self.rec_log.push(RecordOp::SignReplaced { i, old, new });
-        Ok(())
-    }
-
-    pub(crate) fn set_sign_colour(&mut self, i: usize, b: i32) -> Result<(), trailer::Refusal> {
-        self.rec_begin();
-        let old = self.world.trailer.signs().get(i).cloned();
-        self.world.trailer.set_sign_colour(i, b)?;
-        let (old, new) = (old.expect("set_sign_colour succeeded"), self.world.trailer.signs()[i].clone());
-        self.rec_log.push(RecordOp::SignReplaced { i, old, new });
-        Ok(())
-    }
-
-    pub(crate) fn add_cmd(&mut self, block: trailer::Pos, script: &[u8]) -> Result<usize, trailer::Refusal> {
-        self.rec_begin();
-        let i = self.world.trailer.add_cmd(block, script)?;
-        self.rec_log.push(RecordOp::CmdInserted { i, cmd: Box::new(self.world.trailer.cmds()[i].clone()) });
-        Ok(i)
-    }
-
-    pub(crate) fn remove_cmd(&mut self, i: usize) -> Result<trailer::Cmd, trailer::Refusal> {
-        self.rec_begin();
-        let cmd = self.world.trailer.remove_cmd(i)?;
-        self.rec_log.push(RecordOp::CmdRemoved { i, cmd: Box::new(cmd.clone()) });
-        Ok(cmd)
-    }
-
-    pub(crate) fn set_cmd_script(&mut self, i: usize, script: &[u8]) -> Result<(), trailer::Refusal> {
-        self.rec_begin();
-        let old = self.world.trailer.cmds().get(i).cloned();
-        self.world.trailer.set_cmd_script(i, script)?;
-        let (old, new) = (old.expect("set_cmd_script succeeded"), self.world.trailer.cmds()[i].clone());
-        self.rec_log.push(RecordOp::CmdReplaced { i, old: Box::new(old), new: Box::new(new) });
-        Ok(())
-    }
-}
+// ── Record lifecycle (27.8a-1), continued from world.rs (37.N1a moved the first half there) ──
 
 /// The pre-edit byte at chunk-relative offset `off`, if this delta says it changed (`None` =
 /// unchanged by the edit). Called on the raw deltas `finish_edit` holds, before `UndoEntry::new`
@@ -1570,6 +811,21 @@ fn read_player_pos(world: &LoadedWorld) -> Option<(f32, f32)> {
 fn read_world_version(bytes: &[u8]) -> i32 {
     if bytes.len() < 96 { return 0; }
     i32::from_le_bytes([bytes[92], bytes[93], bytes[94], bytes[95]])
+}
+
+/// Why an `.eden`-only whole-image path refused a world with no contiguous image (37.N1b; the
+/// native `.emod` arena has none, and reaches these paths only through its own twins).
+const EDEN_ONLY: &str = "This operation needs a contiguous .eden image";
+
+/// `world.file_image()` for the `.eden`-only whole-image writers (class E, plan §3.6).
+fn eden_file_image(world: &LoadedWorld) -> Result<FileImage<'_>, String> {
+    world.file_image().ok_or_else(|| EDEN_ONLY.to_string())
+}
+
+/// `read_world_version` of a world's image: only the 192-byte header is read, so this works through
+/// the `WorldBytes` seam without a whole-image slice (37.N1b).
+fn world_version(w: &LoadedWorld) -> i32 {
+    read_world_version(&w.bytes[..192.min(w.bytes.len())])
 }
 
 /// Write the last-walked player position to the `pos` field (bytes 4–15). Same abs/height
@@ -2436,6 +1692,40 @@ pub(crate) enum AutosaveBase {
     /// export of that state, which reproduces the session's temp. No copy, like `Source` (compacts
     /// from `since_base`); every in-place `.emod` save re-bases onto its own commit.
     Emod(emod::EmodBase),
+    /// 37.N4b: a native `.emod` session, whose session file is the autosave (format 3, save plan
+    /// §4). **In memory only**: a format-3 meta carries it in `AutosaveInfo::session` with
+    /// `base: None`, so a build that predates format 3 still parses the meta and refuses it. Its
+    /// `len` / commit are those of the last meta this lineage wrote (meaningless until
+    /// `journal_written`).
+    #[serde(skip)]
+    Session(SessionBase),
+}
+
+/// A format-3 autosave (37.N4b, save plan §4.1): the native session's own file, recoverable by
+/// truncating it to `len` and opening it. Persisted as `AutosaveInfo::session`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub(crate) struct SessionBase {
+    /// The session file, in the claimed autosave dir (beside the meta).
+    pub(crate) file: std::path::PathBuf,
+    /// Its truncation point after the tick's commit: recovery cuts everything after it.
+    pub(crate) len: u64,
+    /// That commit; recovery checks the file still ends there at `len`.
+    pub(crate) commit_offset: u64,
+    pub(crate) commit_crc: u32,
+    pub(crate) commit_seq: u32,
+    /// The user's `.emod` as of open or our last save (`None`: a world with no file of its own).
+    pub(crate) user: Option<emod::EmodBase>,
+}
+
+impl SessionBase {
+    fn new(file: std::path::PathBuf, committed: Option<(u64, eden_format::emod::CommitRef)>, user: Option<emod::EmodBase>) -> SessionBase {
+        let (len, c) = committed.unwrap_or((0, eden_format::emod::CommitRef { offset: 0, crc: 0, seq: 0 }));
+        SessionBase { file, len, commit_offset: c.offset, commit_crc: c.crc, commit_seq: c.seq, user }
+    }
+
+    pub(crate) fn commit(&self) -> eden_format::emod::CommitRef {
+        eden_format::emod::CommitRef { offset: self.commit_offset, crc: self.commit_crc, seq: self.commit_seq }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2445,6 +1735,27 @@ pub(crate) struct AutosaveLineage {
     /// False until a tick has written this lineage's journal (a re-base or recovery establishes
     /// the lineage before any journal exists) — the next tick then writes a fresh one.
     journal_written: bool,
+}
+
+/// Everything a world carries in from its source, for [`WorldState::install_world`] (45.1).
+/// `Default` = no source (close).
+#[derive(Default)]
+pub(crate) struct Provenance {
+    pub(crate) temp: Option<std::path::PathBuf>,
+    pub(crate) temp_shared: bool,
+    pub(crate) disk_image: Option<DiskImage>,
+    pub(crate) zip_identity: Option<FileIdentity>,
+    pub(crate) emod: Option<emod::EmodSession>,
+}
+
+/// What [`WorldState::install_world`] swapped out. Drop it **outside** the world guard.
+pub(crate) struct Swapped {
+    pub(crate) old_world: Option<LoadedWorld>,
+    pub(crate) old_temp: Option<std::path::PathBuf>,
+    /// `overview_persist_candidate` of the outgoing world, taken before the reset.
+    pub(crate) old_persist: Option<FileIdentity>,
+    /// The new `world_epoch`.
+    pub(crate) epoch: u64,
 }
 
 pub(crate) struct WorldState {
@@ -2482,6 +1793,10 @@ pub(crate) struct WorldState {
     /// Byte budget for the overview raster (18.15): the memory preset's Low 16 / Balanced 32 /
     /// High 64 MB, via `set_overview_budget`. Picks the raster's granularity when it is built.
     pub(crate) overview_budget: usize,
+    /// The native `.emod` arena's cap (37.N5b): the memory preset's Low 32 / Balanced 64 / High 128 MB, via
+    /// `set_world_cache_budget`. A session opens with it (`emod_native::session_cap`); the command also
+    /// re-caps a live one. Kept for mapped worlds too, so an `.emod` opened later picks it up.
+    pub(crate) world_cache_budget: usize,
     /// Path to the decompressed temp file when the current world was opened from a zip.
     /// Deleted after the mmap is dropped on next world load.
     pub(crate) temp_path: Option<std::path::PathBuf>,
@@ -2490,7 +1805,7 @@ pub(crate) struct WorldState {
     /// `MAP_PRIVATE` fallback (edits never reach the temp) and for anything not staged by a load.
     pub(crate) temp_shared: bool,
     /// Read-only mmap of Eden.eden template (loaded on demand via load_eden_template).
-    /// Arc'd so long-running readers (e.g. expand_world_from_template) can clone a cheap
+    /// Arc'd so long-running readers (e.g. expand_world) can clone a cheap
     /// reference and release the AppState lock instead of holding it for the whole operation.
     pub(crate) template_bytes: Option<std::sync::Arc<Mmap>>,
     /// Absolute (tx, tz) chunk coords → byte offset into template_bytes.
@@ -2532,6 +1847,14 @@ pub(crate) struct WorldState {
     /// `clear_selection_mask` and on world load/close. Edit commands only honour it when its bbox
     /// exactly matches the rect they were passed (`active_mask`).
     pub(crate) selection_mask: Option<SelectionMask>,
+    /// The per-world fill plan (`worldgen::rebuild::cached_fill_plan`, 40.0): `fill_plan(world, None)`,
+    /// filled on first use under a read guard (hence the `Mutex`), emptied with the world — at every
+    /// site that clears `selection_mask` on a world swap. The ghost, Reset Land, both dialogs and
+    /// both writers read it so they can't disagree.
+    pub(crate) fill_plan: std::sync::Mutex<Option<Result<worldgen::rebuild::FillPlan, String>>>,
+    /// The ghost layer's ring + cell cache (`worldgen::ghost`, 40.1). Its own state, never part of
+    /// `LoadedWorld`; cleared wherever `fill_plan` is.
+    pub(crate) ghost: worldgen::ghost::GhostState,
     /// Chunks (+ header) changed since the last journal append / disk write / autosave base image —
     /// see `DirtyState`. Cleared on world load/close, alongside everything else session-scoped.
     pub(crate) dirty: DirtyState,
@@ -2544,11 +1867,18 @@ pub(crate) struct WorldState {
     /// load/close/discard so the next world always starts its own lineage rather than silently
     /// extending a stale one. Every change bumps `lineage_gen`.
     pub(crate) autosave: Option<AutosaveLineage>,
-    /// Bumped by every change to `autosave` other than a tick's own discharge (re-base, load,
-    /// close, recovery, discard). A tick captures it before its I/O and discharges only if it is
+    /// **Autosave lineage, not world identity; see `world_epoch`.** Bumped by every change to
+    /// `autosave` other than a tick's own discharge (re-base, load, close, recovery, discard), so
+    /// it moves on every ⌘S. A tick captures it before its I/O and discharges only if it is
     /// unchanged — otherwise a tick in flight across a save or discard would restore a lineage
     /// whose files were just deleted (18.9 phase 0, plan §1.1). Never reset.
     pub(crate) lineage_gen: u64,
+    /// The loaded world's identity (45.1): bumped **only** by [`WorldState::install_world`], i.e.
+    /// exactly when `world` gets a different `LoadedWorld` or `None` (open, recovery, close). A
+    /// save, an autosave tick, an edit, undo and redo never move it, so an edit that straddles a
+    /// save still belongs to the same world. Sent as `WorldMeta`/`EditResult` `world_epoch`.
+    /// Never reset.
+    pub(crate) world_epoch: u64,
     /// The game's sidecars (`signs_<stem>.eden.dat`, `cmd_<stem>.eden.dat`) adopted into the
     /// trailer on load (27.0b, plan §6.2), until a save to the world's own path writes them in and
     /// renames them `*.adopted`. `None` when nothing was adopted. Reset on world load/close.
@@ -2563,6 +1893,25 @@ pub(crate) struct WorldState {
 }
 
 impl WorldState {
+    /// True while the loaded world is a native `.emod` session (37.N2c: a `ColumnArena` over the
+    /// session file).
+    pub(crate) fn is_native(&self) -> bool {
+        self.world.as_ref().is_some_and(|w| w.native.is_some())
+    }
+
+    /// The live native session's file, if the loaded world is one (37.N4b: never deleted by a
+    /// re-base or a discard).
+    pub(crate) fn live_session_file(&self) -> Option<&std::path::Path> {
+        self.world.as_ref().and_then(|w| w.native.as_ref()).map(emod_native::NativeSession::path)
+    }
+
+    /// 37.N4a/N4e: a native session saves into its own `.emod` (⌘S, `emod::save_in_place`'s native
+    /// branch) or, as Save As, into any `.emod` ([`emod_native::save_as_emod`]). A `.eden`/zip
+    /// destination is refused with [`emod_native::SAVE_AS_REFUSAL`]: that's Save a Copy (37.N4c).
+    pub(crate) fn refuse_save_as_if_native(&self, dest: &std::path::Path) -> Result<(), String> {
+        if self.is_native() && !emod::is_emod_path(dest) { Err(emod_native::SAVE_AS_REFUSAL.to_string()) } else { Ok(()) }
+    }
+
     /// How every top-down render and edit patch should draw right now (cutaway cap + relief).
     pub(crate) fn map_style(&self) -> MapStyle {
         MapStyle { cap: self.view_cap_z, relief: self.view_relief }
@@ -2581,6 +1930,7 @@ impl WorldState {
             redo_groups: 0,
             undo_budget: DEFAULT_UNDO_BYTE_BUDGET,
             overview_budget: overview::DEFAULT_OVERVIEW_BUDGET,
+            world_cache_budget: emod_native::DEFAULT_CAP,
             temp_path: None,
             temp_shared: false,
             template_bytes: None,
@@ -2593,14 +1943,51 @@ impl WorldState {
             view_lod: 1,
             sculpt_session: None,
             selection_mask: None,
+            fill_plan: std::sync::Mutex::new(None),
+            ghost: worldgen::ghost::GhostState::default(),
             dirty: DirtyState::default(),
             disk_image: None,
             autosave: None,
             lineage_gen: 0,
+            world_epoch: 0,
             adopted: None,
             emod: None,
             zip_identity: None,
         }
+    }
+
+    /// The one per-world reset (45.1): installs `world` (`None` = close) with every per-world field
+    /// reset, takes `p`'s provenance fields (`zip_identity` included, A-2), and bumps `lineage_gen`
+    /// and `world_epoch`. The caller holds `clipboard_exclusive()` and this write guard (and
+    /// `durability_lock()` where it did before), runs its session-specific steps (`mark_adopted`,
+    /// a kept lineage, dirty marks) after this under the same guard, and drops [`Swapped`] outside it
+    /// (its old world's drop unmaps, and for a native world deletes the session file).
+    pub(crate) fn install_world(&mut self, world: Option<LoadedWorld>, p: Provenance) -> Swapped {
+        let old_persist = overview_persist_candidate(self); // before the dirty/disk state is reset
+        let old_world = std::mem::replace(&mut self.world, world); // pointer swap; dealloc is the caller's, outside the guard
+        self.clipboard = None;
+        self.paste_placements.clear();
+        self.clear_undo();
+        self.clear_redo();
+        self.lamp_index.clear(); // rebuilt lazily for the new world on first night-lit request
+        self.template_surface_cache.clear(); // world-footprint-shaped, unlike template_bytes itself
+        self.view_cap_z = None; // cutaway is per-world; the frontend also resets viewMode on load
+        self.view_lod = 1;      // MapCanvas re-reports its LOD on the new world's first fit
+        self.sculpt_session = None; // any in-flight live-sculpt workspace belongs to the old world
+        self.selection_mask = None; // a wand/lasso shape belongs to the old world's coordinates
+        *self.fill_plan.get_mut().unwrap_or_else(|e| e.into_inner()) = None; // the plan belongs to the old world
+        self.ghost.clear(); // so do its ring and cells
+        self.dirty.clear_all();
+        self.autosave = None; // the new world's autosave lineage starts fresh, not the old one's
+        self.adopted = None;
+        let old_temp = std::mem::replace(&mut self.temp_path, p.temp);
+        self.temp_shared = p.temp_shared;
+        self.disk_image = p.disk_image;
+        self.zip_identity = p.zip_identity;
+        self.emod = p.emod;
+        self.lineage_gen += 1;
+        self.world_epoch += 1;
+        Swapped { old_world, old_temp, old_persist, epoch: self.world_epoch }
     }
 
     /// Clear the redo stack and its byte counter together. Every clear site must pair them —
@@ -2993,7 +2380,7 @@ impl Drop for LongOpHandle {
     }
 }
 
-/// Cooperative cancel flag for `expand_world_from_template`, checked between chunk writes.
+/// Cooperative cancel flag for `expand_world`, checked between chunk writes.
 /// A separate managed state (not a WorldState field) so checking it never contends with the
 /// main editing mutex — the whole point of releasing that lock for the long write loop.
 #[derive(Default)]
@@ -3008,7 +2395,7 @@ fn cancel_expand(flag: tauri::State<'_, ExpandCancel>) {
     flag.0.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Cooperative cancel flag for `materialize_flat_chunks`, mirrors `ExpandCancel` — its own managed
+/// Cooperative cancel flag for `materialize_chunks`, mirrors `ExpandCancel` — its own managed
 /// state rather than a `WorldState` field so checking it never contends with the main editing mutex.
 #[derive(Default)]
 pub(crate) struct MaterializeCancel(std::sync::atomic::AtomicBool);
@@ -3022,7 +2409,7 @@ fn cancel_materialize(flag: tauri::State<'_, MaterializeCancel>) {
     flag.0.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Ceiling on how many chunks one `materialize_flat_chunks` call may add, so a stray drag to the
+/// Ceiling on how many chunks one `materialize_chunks` call may add, so a stray drag to the
 /// map extremes in the loosened materialize-select clamp can't queue an absurd write. Matches
 /// `create_world`'s existing 128×128 world-size cap (~2 GB worst case at 256z chunk size) — the
 /// same order of magnitude the codebase already treats as "big but sane" for a single write.
@@ -3046,7 +2433,7 @@ fn decode_dir_entry(e: &[u8]) -> (i32, i32, u64) {
 
 /// Encode one 16-byte chunk-pointer-table entry — the exact inverse of `decode_dir_entry`, and the
 /// single source of truth for that layout on the world-*write* path (`write_world_file`,
-/// `expand_world_from_template`). Keeping both writers on this one function is what stops them
+/// `worldgen::rebuild`). Keeping both writers on this one function is what stops them
 /// drifting back to the narrower `i16`+pad / `u32`+pad encoding they used before Stage 4.
 pub(crate) fn encode_dir_entry(cx: i32, cy: i32, off: u64) -> [u8; 16] {
     let mut e = [0u8; 16];
@@ -3116,6 +2503,14 @@ fn creature_block_range(world: &LoadedWorld) -> (usize, usize) {
 }
 
 fn parse_world_inner(bytes: MmapMut) -> Result<LoadedWorld, String> {
+    parse_world_bytes(WorldBytes::Mapped(bytes))
+}
+
+/// The parse behind both containers: a staged `.eden` temp (`Mapped`, `parse_world_inner`) and a
+/// native `.emod` session's arena (`emod_native::open_native`, 37.N2c). It reads only the header,
+/// the directory, the trailer and `len()`, which an arena holds in its eager regions, so it never
+/// decodes a column and the two worlds can't parse differently (`arena_layout_matches_export`).
+fn parse_world_bytes(bytes: WorldBytes) -> Result<LoadedWorld, String> {
     if bytes.len() < 36 {
         return Err("File too small to be a valid .eden world".into());
     }
@@ -3169,6 +2564,11 @@ fn parse_world_inner(bytes: MmapMut) -> Result<LoadedWorld, String> {
     // cap the entry count defensively at 4M (far more than any real world has chunks) so a bogus
     // offset fails fast with a clear error instead of allocating.
     const MAX_DIR_ENTRIES: usize = 4_000_000;
+    // A directory that starts exactly at EOF is a well-formed world with zero stored columns (an Eden CE
+    // Classic world nothing has been built in yet: the game generates its terrain on the fly).
+    if ptr_offset >= 192 && ptr_offset == bytes.len() {
+        return Err("This world has no stored terrain yet: Eden CE generates it as you explore. Build or break something in it first, then open it here.".into());
+    }
     if ptr_offset < 192 || ptr_offset >= bytes.len() {
         return Err(format!(
             "Corrupt or unsupported world file: chunk directory offset {ptr_offset} is out of range for a {}-byte file",
@@ -3362,6 +2762,8 @@ fn parse_world_inner(bytes: MmapMut) -> Result<LoadedWorld, String> {
         trailer_start: trailer_start as u64,
         top_bands: TopBandHints::new(min_x, min_y, w_chunks, h_chunks),
         overview: std::sync::OnceLock::new(),
+        generator: eden_format::generator::Generator::None,
+        native: None,
     })
 }
 
@@ -3413,7 +2815,9 @@ impl tauri::ipc::IpcResponse for PixelPatch {
 ///
 /// `cap` is the cutaway ceiling (`WorldState::view_cap_z`): blocks above it are treated as absent.
 fn render_pixels_patch(world: &LoadedWorld, px1: i32, py1: i32, px2: i32, py2: i32, cap: Option<i32>) -> PixelPatch {
-    render::pixels_patch(world, world.meta(), px1, py1, px2, py2, cap).into()
+    // The plain render is the styled one with no relief at LOD 1 (byte-identical, tested), so a
+    // native `.emod` gets the same cap/4 routing.
+    render_pixels_patch_styled(world, px1, py1, px2, py2, MapStyle::capped(cap), 1)
 }
 
 /// `render_pixels_patch` with a level-of-detail step (audit H6). Test-only since 13.2 — production
@@ -3438,6 +2842,13 @@ fn render_pixels_patch_styled(
             let src = overview::RasterSource::new(r, world);
             return render::pixels_patch_styled_from(&src, world.meta(), px1, py1, px2, py2, style.relief, lod).into();
         }
+    }
+    // 37.N5a (P3 §3.5): a native `.emod` render that would decode more than cap/4 into the arena
+    // reads through transient columns instead (the cutaway, a LOD the raster can't serve, a patch
+    // over cold terrain). Under the limit the arena is a real cache for the next tile.
+    if world.cold_decode_exceeds(px1, py1, px2, py2, world.cache_read_limit()) {
+        let src = column_view::StripeSource::new(world, style.cap, px1, py1, px2, py2, lod);
+        return render::pixels_patch_styled_from(&src, world.meta(), px1, py1, px2, py2, style.relief, lod).into();
     }
     render::pixels_patch_styled(world, world.meta(), px1, py1, px2, py2, style, lod).into()
 }
@@ -3556,15 +2967,39 @@ impl tauri::ipc::IpcResponse for PreviewData {
 // ── Tauri commands ─────────────────────────────────────────────────────────────
 
 #[tauri::command(async)]
-fn load_world(path: String, state: tauri::State<'_, AppState>) -> Result<WorldMeta, String> {
-    let r = load_world_inner(path, &state);
+fn load_world(
+    app: tauri::AppHandle, ops: tauri::State<'_, LongOps>, path: String, state: tauri::State<'_, AppState>,
+) -> Result<WorldMeta, String> {
+    // 37.1: progress + Cancel for the staging step (the copy / zip extraction). Cancel returns
+    // before the swap, so the previous world is untouched and the staging guard deletes the temp.
+    let op = ops.begin(&app, "load", "Opening world".into(), LOAD_OP_TOTAL, true);
+    // 37.N2c: a native `.emod` session's file lives in the claimed autosave dir (resolving the path
+    // claims it, once per process). No app-data dir → the loader falls back to the temp dir.
+    let session_dir = autosave_paths(&app).ok().and_then(|_| AUTOSAVE_DIR.get().cloned());
+    let r = load_world_dir(path, &state, Some(&op), session_dir.as_deref(), true);
+    drop(op);
     mem::relieve_allocator(); // 31.3: the swap frees the previous world's transients
+    if r.as_ref().is_ok_and(|m| m.native) {
+        emod_native::start_verify(&app, &state);
+        emod_native::start_trimmer(&app, &state);
+    }
     r
 }
 
 /// `load_world` without the `tauri::State` wrapper, so tests can drive a real load (sidecar
 /// adoption, the WAL roll-forward) against a bare `AppState`.
-fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String> {
+#[cfg(test)]
+fn load_world_inner(path: String, state: &AppState, op: Option<&LongOpHandle>) -> Result<WorldMeta, String> {
+    load_world_dir(path, state, op, None, false)
+}
+
+/// [`load_world_inner`] with the directory a native `.emod` session's file goes in (the claimed
+/// autosave dir in the app; tests pass their own). `None` = the system temp dir. `native` = open an
+/// `.emod` through the session file + arena instead of staging it (the app always passes `true` since 37.N6; tests still pass `false`
+/// for the staged fixtures).
+fn load_world_dir(
+    path: String, state: &AppState, op: Option<&LongOpHandle>, session_dir: Option<&std::path::Path>, native: bool,
+) -> Result<WorldMeta, String> {
     let t0 = Instant::now();
     let us = || t0.elapsed().as_micros();
 
@@ -3601,12 +3036,29 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
     let mut staged_identity: Option<FileIdentity> = None;
     let mut emod_session: Option<emod::EmodSession> = None;
     let mut zip_identity: Option<FileIdentity> = None;
-    let (mmap, maybe_temp, was_compressed): (MmapMut, Option<StagingGuard>, bool) = if is_emod {
+    // 37.N2c: an `.emod` opens through the session file + column arena instead of staging an export
+    // (the default since 37.N6).
+    let mut native_open: Option<emod_native::NativeOpen> = None;
+    let (mmap, maybe_temp, was_compressed): (Option<MmapMut>, Option<StagingGuard>, bool) = if is_emod && native {
+        let dir = session_dir.map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+        let native = emod_native::open_native(std::path::Path::new(&path), &dir, std::process::id(), emod_native::session_cap(read_ws(state).world_cache_budget), op)?;
+        if let Some(op) = op { op.step(LOAD_OP_TOTAL, "Reading .emod")?; }
+        timing_log!("[LOAD] emod native  columns={}  damaged={}  torn={}  notice={}  t=+{}µs",
+            native.world.chunk_map.len(), native.damage.len(), native.torn, native.notice.is_some(), us());
+        temp_shared = false; // no staged temp: the session file is the world's copy
+        let mut native = native;
+        emod_session = native.session.take(); // 37.N4a: ⌘S saves through it (the user file's identity + last COMMIT)
+        native_open = Some(native);
+        (None, None, false)
+    } else if is_emod {
         // 26.4: an own-format export of the store's live state into the private temp (sparse: only
         // occupied bands are written), then the normal parse. The `.emod` itself is only read.
         let guard = StagingGuard::new();
         let temp_path = guard.path().to_path_buf();
+        // No cooperative check point inside the own-format export: Cancel is honoured as soon as
+        // staging returns (the overlay is indeterminate meanwhile).
         let session = emod::stage_emod(std::path::Path::new(&path), &temp_path)?;
+        if let Some(op) = op { op.step(LOAD_OP_TOTAL, "Reading .emod")?; }
         timing_log!("[LOAD] emod staged  bytes={}B  damaged={}  torn={}  t=+{}µs",
             fs::metadata(&temp_path).map_or(0, |m| m.len()), !session.damage.is_empty(), session.torn, us());
         let (mmap, shared) = match map_staged_temp_ex(&temp_path) {
@@ -3615,7 +3067,7 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
         };
         temp_shared = shared;
         emod_session = Some(session);
-        (mmap, Some(guard), false)
+        (Some(mmap), Some(guard), false)
     } else if is_zip(&magic) {
         use zip::ZipArchive;
         timing_log!("[LOAD] detected zip archive, decompressing  t=+{}µs", us());
@@ -3643,14 +3095,18 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
         {
             let mut tmp = fs::File::create(&temp_path)
                 .map_err(|e| format!("Failed to create temp file: {e}"))?;
-            std::io::copy(&mut entry, &mut tmp)
-                .map_err(|e| format!("Failed to decompress: {e}"))?;
+            let size = entry.size();
+            match op {
+                Some(op) => { copy_with_progress(&mut entry, &mut tmp, size, op, "Decompressing")
+                    .map_err(|e| if is_cancel_err(&e) { LONG_OP_CANCELLED.to_string() } else { format!("Failed to decompress: {e}") })?; }
+                None => { std::io::copy(&mut entry, &mut tmp).map_err(|e| format!("Failed to decompress: {e}"))?; }
+            }
         } // tmp closed here before mmap
         timing_log!("[LOAD] decompressed to {:?}  t=+{}µs", temp_path, us());
         let (mmap, shared) = map_staged_temp_ex(&temp_path)
             .map_err(|e| format!("Failed to map temp file: {e}"))?;
         temp_shared = shared;
-        (mmap, Some(guard), true)
+        (Some(mmap), Some(guard), true)
     } else {
         // Copy the source into a private temp file and map THAT — never the user's file directly.
         // On Windows a memory-mapped file is locked against replace/delete, so mapping the source
@@ -3666,34 +3122,48 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
         // autosave Source lineage, whose recovery replays onto this very file — is only sound if the
         // file we staged is the file we then describe. Anything that wrote it mid-copy leaves no image.
         let before = fs::metadata(&path).ok().map(|md| FileIdentity::of(std::path::Path::new(&path), &md));
-        stage_copy(std::path::Path::new(&path), &temp_path).map_err(|e| format!(
+        let src = std::path::Path::new(&path);
+        match op {
+            Some(op) => stage_copy_progress(src, &temp_path, op),
+            None => stage_copy(src, &temp_path),
+        }.map_err(|e| if is_cancel_err(&e) { LONG_OP_CANCELLED.to_string() } else { format!(
             "Failed to stage world file: {e}. Opening a world creates a private working copy; check available space for another copy on the system temporary-files drive."
-        ))?;
+        ) })?;
         staged_identity = before.filter(|id| id.check() == BaseStatus::Ok);
         let (mmap, shared) = map_staged_temp_ex(&temp_path)
             .map_err(|e| format!("Failed to map staged file: {e}"))?;
         temp_shared = shared;
-        (mmap, Some(guard), false)
+        (Some(mmap), Some(guard), false)
     };
-    timing_log!("[LOAD] file_mmap  bytes={}B  compressed={}  t=+{}µs", mmap.len(), was_compressed, us());
+    timing_log!("[LOAD] file_mmap  bytes={}B  compressed={}  t=+{}µs", mmap.as_ref().map_or(0, |m| m.len()), was_compressed, us());
 
-    let mut loaded = match parse_world_inner(mmap) {
-        Ok(l) => l,
-        Err(e) => {
-            // The current session's world is untouched; dropping `maybe_temp` (the `StagingGuard`)
-            // deletes the staged copy rather than leaking it until the next launch's sweep.
-            drop(maybe_temp);
-            return Err(e);
-        }
+    let (mut loaded, native_extra) = match (native_open.take(), mmap) {
+        (Some(n), _) => (n.world, Some((n.identity, n.notice, n.damage))),
+        (None, Some(mmap)) => match parse_world_inner(mmap) {
+            Ok(l) => (l, None),
+            Err(e) => {
+                // The current session's world is untouched; dropping `maybe_temp` (the `StagingGuard`)
+                // deletes the staged copy rather than leaking it until the next launch's sweep.
+                drop(maybe_temp);
+                return Err(e);
+            }
+        },
+        (None, None) => unreachable!("every load branch yields a mapping or a native world"),
     };
     timing_log!("[LOAD] parsed  {}×{} chunks  count={}  world_bytes={}B  t=+{}µs",
         loaded.w_chunks, loaded.h_chunks, loaded.chunk_map.len(), loaded.bytes.len(), us());
+    // 38.2: which generator fills the unsaved land (legacy cave detection reads ≤ 64 columns). No
+    // guard is held: the world isn't installed yet.
+    worldgen::resolve::resolve_world_generator(&mut loaded, emod_session.as_ref().and_then(|s| s.generator_record.as_deref()));
 
     // The overview raster persisted for exactly this file (18.15 phase 2), so the first zoomed-out
     // view reads tens of MB of `.vxr` instead of every chunk's pages. Only with a proven identity
     // (a non-zip load that didn't change mid-copy); a stale or damaged entry is dropped, never an error.
     // An `.emod` keys it on the `.emod`'s own identity (it never has a `DiskImage`).
-    let overview_id = staged_identity.as_ref().or(emod_session.as_ref().map(|s| &s.file_identity)).or(zip_identity.as_ref());
+    let overview_id = staged_identity.as_ref()
+        .or(emod_session.as_ref().map(|s| &s.file_identity))
+        .or(native_extra.as_ref().map(|(id, ..)| id))
+        .or(zip_identity.as_ref());
     if let (Some(id), Some(dir)) = (overview_id, overview::store_dir()) {
         let budget = read_ws(state).overview_budget;
         if let Some(r) = overview::preload(&loaded, id, budget, dir) {
@@ -3723,8 +3193,8 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
             Some((sx as f32 / n as f32, sy as f32 / n as f32))
         }
     };
-    let meta = WorldMeta {
-        name:          loaded.name.clone(),
+    let mut meta = WorldMeta {
+        name:          if loaded.name.trim().is_empty() { signs::fallback_name(std::path::Path::new(&path)) } else { loaded.name.clone() },
         width_chunks:  loaded.w_chunks,
         height_chunks: loaded.h_chunks,
         max_z:         world_max_z(&loaded) as u32,
@@ -3736,10 +3206,19 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
         abs_min_x: loaded.min_x,
         abs_min_y: loaded.min_y,
         sky: loaded.sky,
-        version: read_world_version(&loaded.bytes),
+        version: world_version(&loaded),
         records_adopted,
         container: if is_emod { "emod" } else { "eden" },
-        emod_damage: emod_session.as_ref().map_or_else(Vec::new, |s| s.damage.clone()),
+        emod_damage: match (&emod_session, &native_extra) {
+            (Some(s), _) => s.damage.clone(),
+            (None, Some((.., damage))) => damage.clone(),
+            _ => Vec::new(),
+        },
+        native: native_extra.is_some(),
+        emod_notice: native_extra.as_ref().and_then(|(_, notice, _)| notice.clone()),
+        unsaved_copy: false,
+        generator: (&loaded.generator).into(),
+        world_epoch: 0, // set from `install_world` after the swap
     };
 
     // Step 3: Swap in the new world and clear old session state (clipboard/undo/redo/lamp index/
@@ -3754,25 +3233,17 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
         timing_log!("[LOCK] acquired  cmd=load_world/step3  wait={}µs  prev_undo={}B  prev_redo={}B",
             wait, ws.undo_bytes, ws.redo_bytes);
         let t_held = Instant::now();
-        let old_persist = overview_persist_candidate(&ws); // before the dirty/disk state is reset
-        let old_world = ws.world.replace(loaded);  // pointer swap only — dealloc happens outside the lock
-        ws.clipboard = None;
-        ws.paste_placements.clear();
-        ws.clear_undo();
-        ws.clear_redo();
-        ws.lamp_index.clear(); // rebuilt lazily for the new world on first night-lit request
-        ws.template_surface_cache.clear(); // world-footprint-shaped, unlike template_bytes itself
-        ws.view_cap_z = None; // cutaway is per-world; the frontend also resets viewMode on load
-        ws.view_lod = 1;      // MapCanvas re-reports its LOD on the new world's first fit
-        ws.sculpt_session = None; // any in-flight live-sculpt workspace belongs to the old world
-        ws.selection_mask = None; // a wand/lasso shape belongs to the old world's coordinates
-        let old_temp = ws.temp_path.take();
-        ws.temp_path = maybe_temp.map(StagingGuard::release);
-        ws.temp_shared = temp_shared;
-        ws.dirty.clear_all();
-        ws.autosave = None; // the new world's autosave lineage starts fresh, not the old one's
-        ws.lineage_gen += 1;
-        ws.adopted = None;
+        let swapped = ws.install_world(Some(loaded), Provenance {
+            temp: maybe_temp.map(StagingGuard::release),
+            temp_shared,
+            // Non-zip loads: the staged temp is an exact copy of the source file, which is exactly
+            // world.bytes, so the source path is a known-good disk image the instant load succeeds.
+            // Zip loads leave this None — there is no uncompressed on-disk image to write into.
+            disk_image: if was_compressed { None } else { staged_identity.map(|id| DiskImage::from_identity(id, false)) },
+            zip_identity,
+            emod: emod_session,
+        });
+        meta.world_epoch = swapped.epoch;
         if !adopted_files.is_empty() {
             ws.dirty.mark_adopted();
             ws.adopted = Some(AdoptedSidecars {
@@ -3781,19 +3252,9 @@ fn load_world_inner(path: String, state: &AppState) -> Result<WorldMeta, String>
                 counts: records_adopted,
             });
         }
-        ws.emod = emod_session;
-        ws.zip_identity = zip_identity;
-        // Non-zip loads: the staged temp is an exact copy of the source file, which is exactly
-        // world.bytes, so the source path is a known-good disk image the instant load succeeds.
-        // Zip loads leave this None — there is no uncompressed on-disk image to write into.
-        ws.disk_image = if was_compressed {
-            None
-        } else {
-            staged_identity.map(|id| DiskImage::from_identity(id, false))
-        };
         drop(ws);
         timing_log!("[LOCK] released  cmd=load_world/step3  held={}µs  t=+{}µs", t_held.elapsed().as_micros(), us());
-        (old_world, old_temp, old_persist)
+        (swapped.old_world, swapped.old_temp, swapped.old_persist)
     };
     persist_overview_on_close(old_world.as_ref(), old_persist);
     // Release the old mmap before unlinking its backing temp. This drop must be explicit: a named
@@ -3826,6 +3287,10 @@ struct WorldInfo {
     spawn_px: Option<f32>, spawn_py: Option<f32>,
     /// `"emod"` while the session is an `.emod` (26.4), else `"eden"` — `WorldMeta::container`.
     container: &'static str,
+    /// 38.5: what fills the unsaved land (same value as `WorldMeta.generator`).
+    generator: worldgen::resolve::GeneratorInfo,
+    /// 38.5: signs stored in the world's trailer.
+    sign_count: usize,
 }
 
 #[tauri::command(async)]
@@ -3871,6 +3336,8 @@ fn get_world_info(state: tauri::State<'_, AppState>) -> Result<WorldInfo, String
         abs_min_x: world.min_x, abs_min_y: world.min_y,
         spawn_px: spawn.map(|(x,_)| x), spawn_py: spawn.map(|(_,y)| y),
         container: if ws.emod.is_some() { "emod" } else { "eden" },
+        generator: (&world.generator).into(),
+        sign_count: world.trailer.signs().len(),
     })
 }
 
@@ -4041,6 +3508,24 @@ fn export_png(
 }
 
 
+/// The whole world's top-down map (RGBA, full resolution), rendered one band of chunk rows at a
+/// time. On a native `.emod` each band reads through transient columns (never into the arena) and
+/// its samples are dropped before the next band, so the thumbnail of a whole world costs its own
+/// pixels and nothing more. Bands are disjoint full-width rows, so they concatenate to exactly the
+/// one-shot render.
+fn render_world_in_bands(world: &LoadedWorld, cap: Option<i32>) -> Vec<u8> {
+    const BAND_ROWS: i32 = 16 * 16;
+    let (w, h) = ((world.w_chunks * 16) as i32, (world.h_chunks * 16) as i32);
+    let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    let mut y = 0;
+    while y < h {
+        let y2 = (y + BAND_ROWS - 1).min(h - 1);
+        pixels.extend(render_pixels_patch(world, 0, y, w - 1, y2, cap).pixels);
+        y = y2 + 1;
+    }
+    pixels
+}
+
 /// Renders the top-down map to a temp PNG that fits the server's 2 MB preview limit (22.15):
 /// halves the resolution (nearest-neighbour) until the encoded file is small enough. Returns the path.
 #[tauri::command(async)]
@@ -4050,7 +3535,7 @@ fn render_upload_thumbnail(state: tauri::State<'_, AppState>) -> Result<String, 
         let ws = read_ws(&state);
         let world = ws.world.as_ref().ok_or("No world loaded")?;
         let (w, h) = ((world.w_chunks * 16) as i32, (world.h_chunks * 16) as i32);
-        (w, h, render_pixels_patch(world, 0, 0, w - 1, h - 1, ws.view_cap_z).pixels)
+        (w, h, render_world_in_bands(world, ws.view_cap_z))
     };
     let mut png = encode_rgba_png(&buf, w as u32, h as u32)?;
     for _ in 0..4 {
@@ -4180,7 +3665,7 @@ fn describe_selection(
 /// Decode one column (4 RLE sub-chunks) from Eden.eden into a raw 32768-byte chunk.
 /// Eden.eden voxel order: (lz, ly, lx) i.e. rle_i = lz*256 + ly*16 + lx.
 /// Eden raw storage order: block at band*8192 + lx*256 + ly*16 + lz, paint at +4096.
-fn decode_template_column(data: &[u8], col_offset: usize) -> Option<Box<[u8; 32768]>> {
+pub(crate) fn decode_template_column(data: &[u8], col_offset: usize) -> Option<Box<[u8; 32768]>> {
     let mut raw = Box::new([0u8; 32768]);
     let mut pos = col_offset;
     for band in 0..4usize {
@@ -4301,7 +3786,7 @@ fn set_cursor_lock(window: tauri::Window, locked: bool) -> Result<(), String> {
 
 /// Decode a template's chunk-pointer directory, gated by `is_chunk_coord` like the world reader
 /// (Phase 1f of the 256z-format plan) — provably a no-op on the shipped `Eden.eden` (every row is
-/// in-range), but without it a corrupt/foreign row would make `expand_world_from_template` write a
+/// in-range), but without it a corrupt/foreign row would make `expand_world` write a
 /// garbage-RLE chunk at an unaddressable coordinate.
 fn decode_template_dir(mmap: &[u8], dir_offset: usize) -> FxHashMap<(i32, i32), usize> {
     let n_entries = (mmap.len() - dir_offset) / 16;
@@ -4342,6 +3827,7 @@ fn load_eden_template(path: String, state: tauri::State<'_, AppState>) -> Result
     ws.template_bytes = Some(std::sync::Arc::new(mmap));
     ws.template_dir = template_dir;
     ws.template_surface_cache.clear();
+    ws.ghost.clear_cells(); // a bundled-map ghost is the template's land
     Ok(chunk_count)
 }
 
@@ -4422,67 +3908,86 @@ fn fetch_template_tile(
     Ok(PixelPatch { x: x1u, y: y1u, width, height, lod, pixels })
 }
 
-/// Write one chunk's bytes, zero-padded up to `chunk_size` (audit C3). The source is a borrowed
-/// slice of the mmap, so the padding can't just be `resize`d onto an owned copy any more — and
-/// materialising one wouldn't be a copy of a chunk, it'd be a copy of the whole world across the
-/// loop, which is the allocation this exists to remove.
-fn write_chunk_padded<W: Write>(writer: &mut W, src: &[u8], chunk_size: usize) -> Result<(), String> {
-    const ZEROS: [u8; 8192] = [0u8; 8192];
+/// Write one chunk's bytes, zero-padded up to `chunk_size` (audit C3), **leaving holes** (41.5b):
+/// every all-zero 4 KB piece, and the padding, is seeked over rather than written, so a sparse file
+/// stays sparse and the writer's disk cost is the output's non-zero pages. The writer must be
+/// seekable and its end is only extended by a later write (or `set_len`): a chunk ending in a hole
+/// leaves the position `chunk_size` further on and the length unchanged. A `BufWriter` flushes before
+/// it seeks, so buffered bytes never land out of place. The source is a borrowed slice of the mmap,
+/// so the padding can't be `resize`d onto an owned copy.
+pub(crate) fn write_chunk_padded<W: Write + std::io::Seek>(writer: &mut W, src: &[u8], chunk_size: usize) -> Result<(), String> {
+    const PIECE: usize = 4096;
+    let werr = |e: std::io::Error| format!("Write error: {e}");
     let n = src.len().min(chunk_size);
-    writer.write_all(&src[..n]).map_err(|e| format!("Write error: {e}"))?;
-    let mut pad = chunk_size - n;
-    while pad > 0 {
-        let step = pad.min(ZEROS.len());
-        writer.write_all(&ZEROS[..step]).map_err(|e| format!("Write error: {e}"))?;
-        pad -= step;
+    let mut hole = 0u64;
+    for piece in src[..n].chunks(PIECE) {
+        if piece.iter().all(|&b| b == 0) {
+            hole += piece.len() as u64;
+            continue;
+        }
+        if hole > 0 {
+            writer.seek(std::io::SeekFrom::Current(hole as i64)).map_err(werr)?;
+            hole = 0;
+        }
+        writer.write_all(piece).map_err(werr)?;
+    }
+    hole += (chunk_size - n) as u64;
+    if hole > 0 {
+        writer.seek(std::io::SeekFrom::Current(hole as i64)).map_err(werr)?;
     }
     Ok(())
 }
 
-#[derive(Serialize)]
-struct ExpandResult {
-    chunks_added: u32,
-    total_chunks: u32,
-}
-
-/// Bake Eden.eden template chunks into a new world file. Only fills chunks not already edited
-/// by the user. full_extent=true expands to full 180×180 template; false = within current bounds.
+/// Expand (39.2): the open world plus the missing chunks of the template's 180×180 square
+/// (`shape`: ring, holes or the square), written to a **new** file. A Classic
+/// world generates them from its seed; seed 0 / the bundled map copy them from the loaded
+/// `Eden.eden`, or generate Classic from a picked `seed` (39.4); void is refused. The writer is `worldgen::rebuild` (see `expand` there).
 #[tauri::command(async)]
-fn expand_world_from_template(
+fn expand_world(
     output_path: String,
-    full_extent: bool,
+    shape: worldgen::rebuild::ExpandShape,
+    seed: Option<i32>,
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     cancel: tauri::State<'_, ExpandCancel>,
-) -> Result<ExpandResult, String> {
+) -> Result<worldgen::rebuild::RebuildResult, String> {
     cancel.0.store(false, std::sync::atomic::Ordering::Relaxed);
-    // Both rebuilding writers produce `.eden` bytes, which never go under a `*.emod` name (26 §2.2).
-    if emod::is_emod_path(std::path::Path::new(&output_path)) {
-        return Err("Choose a .eden name for the new world file.".into());
-    }
     // The **read** guard is held for the whole write (audit C3). This used to copy every user
     // chunk into a `Vec<(i32,i32,Vec<u8>)>` first — a second full copy of the world in RAM, for a
     // write whose own UI warns the output can be ~1 GB — purely so the guard could be dropped
     // before the loop. Holding a *shared* guard costs nothing that matters here: concurrent
     // readers (tile fetches, the 3D pane, cursor reads) still run, only edits queue, and the
     // operation already tells the user to save and stop editing before it starts. In exchange the
-    // chunk bytes stream straight out of the mmap, so peak RAM is one chunk rather than one world.
-    // Nothing inside the loop re-enters the lock — a nested acquire would deadlock behind any
+    // chunk bytes stream straight out of the mmap, so peak RAM is one batch rather than one world.
+    // Nothing inside the write re-enters the lock — a nested acquire would deadlock behind any
     // writer that queued in between (`std::sync::RwLock` is neither reentrant nor upgradable).
     let ws = read_ws(&state);
     let world = ws.world.as_ref().ok_or("No world loaded")?;
     refuse_source_overwrite(&ws, &output_path)?;
-    let tmpl = ws.template_bytes.as_ref().ok_or("No template loaded")?;
-    let tmpl: &[u8] = tmpl.as_ref();
-    let tdir = &ws.template_dir;
-    expand_world_inner(
-        &output_path, world, tmpl, tdir, full_extent,
+    let template = ws.template_bytes.as_ref().map(|t| (t.as_ref().as_ref(), &ws.template_dir));
+    timing_log!(
+        "[EXPAND] shape={shape:?}; template {}; generator {:?}; picked seed {seed:?}",
+        template.is_some(), world.generator,
+    );
+    let plan = worldgen::rebuild::plan_with_pick(&ws, seed);
+    worldgen::rebuild::expand_with(
+        &worldgen::write::WriteCtx::of(&ws), &output_path, world, template, shape, plan,
         || expand_cancelled(&cancel),
-        |pct| { let _ = app_handle.emit("expand_progress", pct); },
+        |done, total, phase| emit_write_progress(&app_handle, "expand_progress", done, total, phase),
     )
 }
 
-/// Stage-then-publish wrapper for the two rebuilding writers (audit C-01, 29.1). `write` gets
+/// Progress payload of Materialize/Expand (41.3): the writer's `done`/`total`, with the phase it
+/// reports (41.5a: the writer knows; the clone writer starts at "Generating").
+#[derive(Clone, serde::Serialize)]
+struct WriteProgress { pct: u32, phase: &'static str }
+
+fn emit_write_progress(app: &tauri::AppHandle, event: &str, done: usize, total: usize, phase: worldgen::write::Phase) {
+    let pct = (done as f64 / total.max(1) as f64 * 100.0) as u32;
+    let _ = app.emit(event, WriteProgress { pct, phase: phase.label() });
+}
+
+/// Stage-then-publish wrapper for the rebuilding writer, `worldgen::rebuild` (audit C-01, 29.1). `write` gets
 /// `<out>.savetmp`; on `Ok` it is `publish`ed over `out`, on `Err` (cancel included) only the temp
 /// is deleted — the destination, which may be the open world's own file, is never truncated.
 fn with_staged_output<T>(
@@ -4509,303 +4014,30 @@ fn refuse_source_overwrite(ws: &WorldState, output_path: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Core expand write loop, factored out of the `#[tauri::command]` wrapper (like
-/// `materialize_flat_chunks_inner`) so tests can drive it without a `tauri::State`/`AppHandle`.
-/// `cancelled` is polled once per template chunk; `on_progress` gets a 0–100 percentage.
-fn expand_world_inner(
-    output_path: &str,
-    world: &LoadedWorld,
-    tmpl: &[u8],
-    tdir: &FxHashMap<(i32, i32), usize>,
-    full_extent: bool,
-    cancelled: impl FnMut() -> bool,
-    on_progress: impl FnMut(u32),
-) -> Result<ExpandResult, String> {
-    with_staged_output(output_path, |tmp| {
-        expand_world_to_file(tmp, world, tmpl, tdir, full_extent, cancelled, on_progress)
-    })
-}
-
-fn expand_world_to_file(
-    output_path: &str,
-    world: &LoadedWorld,
-    tmpl: &[u8],
-    tdir: &FxHashMap<(i32, i32), usize>,
-    full_extent: bool,
-    mut cancelled: impl FnMut() -> bool,
-    mut on_progress: impl FnMut(u32),
-) -> Result<ExpandResult, String> {
-    let min_x = world.min_x;
-    let min_y = world.min_y;
-    let max_x = min_x + world.w_chunks as i32 - 1;
-    let max_y = min_y + world.h_chunks as i32 - 1;
-    let chunk_size = world.chunk_size;
-    let header = &world.bytes[..192.min(world.bytes.len())];
-    // The trailer as the world saves it (27.0b): the file's own bytes, or the model once touched.
-    let image = world.file_image();
-    let dir_trailer: &[u8] = &image.tail;
-    // Preserve the source world's reserved creature block (see `creature_block_range`) rather
-    // than silently dropping it — same rationale as the trailer, one slot below it.
-    let (cb_start, cb_end) = creature_block_range(world);
-    let creature_block = &world.bytes[cb_start..cb_end];
-
-    // Coordinates only — the bytes are read from the mmap inside the write loop. Chunks whose
-    // span can't be resolved are dropped here, exactly as the old `filter_map` dropped them.
-    let mut user_chunk_list: Vec<(i32, i32)> = world.chunk_map.keys().copied()
-        .filter(|&(cx, cy)| world.chunk_range(cx, cy).is_some())
-        .collect();
-    user_chunk_list.sort_unstable();
-
-    // Collect target template chunks
-    let mut targets: Vec<(i32, i32)> = tdir.keys().copied().filter(|&(tx, tz)| {
-        if full_extent { true }
-        else { tx >= min_x && tx <= max_x && tz >= min_y && tz <= max_y }
-    }).collect();
-    targets.sort_unstable();
-
-    let user_chunks: HashSet<(i32, i32)> = user_chunk_list.iter().copied().collect();
-    let to_add: Vec<(i32, i32)> = targets.into_iter()
-        .filter(|k| !user_chunks.contains(k))
-        .collect();
-    let total = (user_chunk_list.len() + to_add.len()) as u32;
-    let add_count = to_add.len() as u32;
-
-    ensure_room_for(std::path::Path::new(output_path), 192 + total as u64 * chunk_size as u64 + dir_trailer.len() as u64)
-        .map_err(|e| e.to_string())?;
-    // Write output file using BufWriter for performance
-    let out_file = fs::File::create(output_path)
-        .map_err(|e| format!("Cannot create output file: {e}"))?;
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
-
-    // Header: copy from world, will patch directory_offset at the end
-    writer.write_all(header).map_err(|e| format!("Write error: {e}"))?;
-    let mut cur_offset: u64 = 192;
-
-    // Directory entries in full format width: i32 X, i32 Y, u64 offset (see `decode_dir_entry`).
-    // This writer previously emitted i16 coords + a u32 offset and aborted above 4 GB, because
-    // "Eden writes 64-bit offsets" was proven (the >4 GiB sample worlds exist) while "Eden's own
-    // reader honors the full 64-bit field" was not. That second claim is now confirmed from the
-    // game's own source (Emod, the 2.1/64z-era build): `ColumnIndex.chunk_offset` and the
-    // header's `directory_offset` are both `unsigned long long`, and every seek goes through
-    // `-[NSFileHandle seekToFileOffset:]` (64-bit) with no narrowing cast anywhere in the offset
-    // arithmetic. Caveat of record: that source is the 64z-era build; the shipped 256z binary is
-    // closed-source and shares the identical 16-byte entry layout, so this is strong-but-indirect
-    // evidence for it. See the plan's Stage 4 notes.
-    let mut dir_entries: Vec<(i32, i32, u64)> = Vec::with_capacity(total as usize);
-
-    // Write existing user chunks, streamed straight from the mmap. Span-clamped: a chunk cut short
-    // by its successor (see `LoadedWorld::chunk_span`) contributes only its own bytes, zero-padded
-    // up to the full chunk the new file writes — copying the nominal window would bake a
-    // neighbour's data into it.
-    for &(cx, cy) in &user_chunk_list {
-        let Some((off, cend)) = world.chunk_range(cx, cy) else { continue };
-        write_chunk_padded(&mut writer, &world.bytes[off..cend], chunk_size)?;
-        dir_entries.push((cx, cy, cur_offset));
-        cur_offset += chunk_size as u64;
-    }
-
-    // Write template chunks (decoded from RLE). Eden.eden is always a 64z (4-band, 32768-byte)
-    // file. When expanding a 256z world (chunk_size 131072) we must emit full-size chunks — the
-    // parser strides every chunk by the header's chunk_size, so writing a bare 32 KB block here
-    // would desync every subsequent offset and corrupt the whole output. Band b lives at the same
-    // offset (b*8192) in both layouts, so copying the 32 KB into the low bands and leaving the
-    // upper 12 bands (z 64–255) as air is a correct, direct placement.
-    let template_total = to_add.len();
-    for (i, (tx, tz)) in to_add.iter().enumerate() {
-        if cancelled() {
-            drop(writer);
-            let _ = fs::remove_file(output_path); // don't leave a truncated/corrupt world file behind
-            return Err("Cancelled".into());
-        }
-        if let Some(&col_off) = tdir.get(&(*tx, *tz)) {
-            if let Some(raw) = decode_template_column(tmpl, col_off) {
-                if chunk_size == raw.len() {
-                    writer.write_all(raw.as_ref()).map_err(|e| format!("Write error: {e}"))?;
-                } else {
-                    let mut full = vec![0u8; chunk_size];
-                    full[..raw.len()].copy_from_slice(raw.as_ref());
-                    writer.write_all(&full).map_err(|e| format!("Write error: {e}"))?;
-                }
-                dir_entries.push((*tx, *tz, cur_offset));
-                cur_offset += chunk_size as u64;
-            }
-        }
-        if (i + 1) % 500 == 0 || i + 1 == template_total {
-            on_progress(((i + 1) as f64 / template_total as f64 * 100.0) as u32);
-        }
-    }
-
-    // Re-emit the source world's reserved creature block (see `creature_block_range`) directly
-    // before the directory, exactly where the game itself reserves it — mirrors the trailer
-    // re-emission below, just on the other side of the directory.
-    writer.write_all(creature_block).map_err(|e| format!("Write error: {e}"))?;
-    cur_offset += creature_block.len() as u64;
-
-    // Write directory (16 B/entry: i32 cx, i32 cy, u64 off — all little-endian). For the
-    // non-negative, sub-4 GiB values the old i16+pad / u32+pad form produced, this is
-    // byte-for-byte identical output; it additionally round-trips negative chunk coordinates
-    // and offsets past 4 GiB.
-    let dir_offset = cur_offset;
-    for &(cx, cy, off) in &dir_entries {
-        writer.write_all(&encode_dir_entry(cx, cy, off)).map_err(|e| format!("Write error: {e}"))?;
-    }
-    // Re-emit the source world's post-directory trailer (signs + command blocks, see
-    // `LoadedWorld::file_image`) immediately after the real entries — the same layout the game itself writes, and what
-    // `parse_world_inner`'s Pass A½ expects to find.
-    writer.write_all(dir_trailer).map_err(|e| format!("Write error: {e}"))?;
-
-    writer.flush().map_err(|e| format!("Flush error: {e}"))?;
-    drop(writer);
-
-    // Patch directory_offset in header (bytes 32–39)
-    let mut f = fs::OpenOptions::new().write(true).open(output_path)
-        .map_err(|e| format!("Cannot reopen output: {e}"))?;
-    f.seek(SeekFrom::Start(32)).map_err(|e| format!("Seek error: {e}"))?;
-    f.write_all(&dir_offset.to_le_bytes()).map_err(|e| format!("Patch error: {e}"))?;
-    drop(f);
-
-    Ok(ExpandResult { chunks_added: add_count, total_chunks: total })
-}
-
-#[derive(Serialize)]
-struct MaterializeResult {
-    chunks_added: u32,
-    total_chunks: u32,
-}
-
-/// Core materialize write loop, factored out of the `#[tauri::command]` wrapper so it's callable
-/// from tests without a `tauri::State`/`AppHandle`. `cancelled` is polled once per written chunk;
-/// `on_progress(done, total)` is called at the same 500-chunk cadence `expand_world_from_template`
-/// uses for its progress events.
-#[allow(clippy::too_many_arguments)]
-fn materialize_flat_chunks_inner<'a>(
-    output_path: &str,
-    chunk_size: usize,
-    header: &[u8],
-    user_chunks: &[(i32, i32)],
-    // Source bytes for one existing chunk — borrowed from the caller's mmap under its read guard
-    // (audit C3), never an owned copy. May be shorter than `chunk_size`; the writer zero-pads.
-    user_chunk_src: impl Fn(i32, i32) -> Option<&'a [u8]>,
-    to_add: &[(i32, i32)],
-    params: &FlatChunkParams,
-    dir_trailer: &[u8],
-    creature_block: &[u8],
-    cancelled: impl FnMut() -> bool,
-    on_progress: impl FnMut(usize, usize),
-) -> Result<MaterializeResult, String> {
-    with_staged_output(output_path, |tmp| {
-        materialize_flat_chunks_to_file(
-            tmp, chunk_size, header, user_chunks, user_chunk_src, to_add, params,
-            dir_trailer, creature_block, cancelled, on_progress,
-        )
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn materialize_flat_chunks_to_file<'a>(
-    output_path: &str,
-    chunk_size: usize,
-    header: &[u8],
-    user_chunks: &[(i32, i32)],
-    user_chunk_src: impl Fn(i32, i32) -> Option<&'a [u8]>,
-    to_add: &[(i32, i32)],
-    params: &FlatChunkParams,
-    dir_trailer: &[u8],
-    creature_block: &[u8],
-    mut cancelled: impl FnMut() -> bool,
-    mut on_progress: impl FnMut(usize, usize),
-) -> Result<MaterializeResult, String> {
-    let total = (user_chunks.len() + to_add.len()) as u32;
-    let add_count = to_add.len() as u32;
-
-    ensure_room_for(std::path::Path::new(output_path),
-        192 + total as u64 * chunk_size as u64 + (creature_block.len() + dir_trailer.len()) as u64)
-        .map_err(|e| e.to_string())?;
-    let out_file = fs::File::create(output_path)
-        .map_err(|e| format!("Cannot create output file: {e}"))?;
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
-
-    writer.write_all(header).map_err(|e| format!("Write error: {e}"))?;
-    let mut cur_offset: u64 = 192;
-    let mut dir_entries: Vec<(i32, i32, u64)> = Vec::with_capacity(total as usize);
-
-    // Write existing user chunks, byte-identical to the source world (streamed from its mmap).
-    for &(cx, cy) in user_chunks {
-        let Some(src) = user_chunk_src(cx, cy) else { continue };
-        write_chunk_padded(&mut writer, src, chunk_size)?;
-        dir_entries.push((cx, cy, cur_offset));
-        cur_offset += chunk_size as u64;
-    }
-
-    // Write freshly-generated flat chunks for every requested coord not already present. Flat
-    // terrain has no cross-chunk state, so this is safe for non-contiguous coordinates.
-    let add_total = to_add.len();
-    for (i, (cx, cy)) in to_add.iter().enumerate() {
-        if cancelled() {
-            drop(writer);
-            let _ = fs::remove_file(output_path); // don't leave a truncated/corrupt world file behind
-            return Err("Cancelled".into());
-        }
-        let data = generate_flat_chunk(*cx, *cy, params);
-        writer.write_all(&data).map_err(|e| format!("Write error: {e}"))?;
-        dir_entries.push((*cx, *cy, cur_offset));
-        cur_offset += chunk_size as u64;
-
-        if (i + 1) % 500 == 0 || i + 1 == add_total {
-            on_progress(i + 1, add_total.max(1));
-        }
-    }
-
-    // Re-emit the source world's reserved creature block verbatim — see the identical comment in
-    // `expand_world_from_template`.
-    writer.write_all(creature_block).map_err(|e| format!("Write error: {e}"))?;
-    cur_offset += creature_block.len() as u64;
-
-    let dir_offset = cur_offset;
-    for &(cx, cy, off) in &dir_entries {
-        writer.write_all(&encode_dir_entry(cx, cy, off)).map_err(|e| format!("Write error: {e}"))?;
-    }
-    // Re-emit the source world's post-directory trailer verbatim — see the identical comment in
-    // `expand_world_from_template`.
-    writer.write_all(dir_trailer).map_err(|e| format!("Write error: {e}"))?;
-
-    writer.flush().map_err(|e| format!("Flush error: {e}"))?;
-    drop(writer);
-
-    // Patch directory_offset in header (bytes 32–39), same two-phase pattern (and the same known
-    // non-atomicity caveat) as `expand_world_from_template`.
-    let mut f = fs::OpenOptions::new().write(true).open(output_path)
-        .map_err(|e| format!("Cannot reopen output: {e}"))?;
-    f.seek(SeekFrom::Start(32)).map_err(|e| format!("Seek error: {e}"))?;
-    f.write_all(&dir_offset.to_le_bytes()).map_err(|e| format!("Patch error: {e}"))?;
-    drop(f);
-
-    Ok(MaterializeResult { chunks_added: add_count, total_chunks: total })
-}
-
 /// Materialize ungenerated chunk space (holes inside the current bounds, or growth beyond them)
-/// into real flat-terrain chunks, written to a **sibling output file** — this never edits the
-/// loaded world in place, so it never has to touch `with_edit`'s chunk-delta undo system (locked-in
-/// decision: non-undoable, confirm-first on the frontend, with an auto-reload of `output_path`
-/// after a successful write). Structurally cloned from `expand_world_from_template`: short lock to
-/// snapshot everything needed, then drop it before the (potentially large) buffered write.
+/// into real chunks, written to a **sibling output file** — this never edits the loaded world in
+/// place, so it never has to touch `with_edit`'s chunk-delta undo system (locked-in decision:
+/// non-undoable, confirm-first on the frontend, with an auto-reload of `output_path` after a
+/// successful write). The fill follows the world's resolved generator (Stage 39.1: Classic terrain
+/// for a Classic world, flat otherwise, refused on void); the writer is `worldgen::rebuild`.
+/// `stone_depth`/`dirt_depth` are used only by the flat fill; `seed` (39.4) picks Classic land for a
+/// world with no generator instead.
 #[tauri::command(async)]
-fn materialize_flat_chunks(
+#[allow(clippy::too_many_arguments)] // Tauri injects the last three
+fn materialize_chunks(
     output_path: String,
     coords: Vec<(i32, i32)>,
     stone_depth: u8,
     dirt_depth: u8,
+    seed: Option<i32>,
+    flat_layers: Option<bool>,
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     cancel: tauri::State<'_, MaterializeCancel>,
-) -> Result<MaterializeResult, String> {
+) -> Result<worldgen::rebuild::RebuildResult, String> {
     cancel.0.store(false, std::sync::atomic::Ordering::Relaxed);
     if coords.is_empty() {
         return Err("No chunks selected".into());
-    }
-    // Like `expand_world_from_template`: `.eden` bytes never go under a `*.emod` name.
-    if emod::is_emod_path(std::path::Path::new(&output_path)) {
-        return Err("Choose a .eden name for the new world file.".into());
     }
     if coords.len() > MAX_MATERIALIZE_CHUNKS {
         return Err(format!(
@@ -4822,37 +4054,20 @@ fn materialize_flat_chunks(
     }
 
     // Read guard held across the whole write, streaming each existing chunk out of the mmap —
-    // see the identical rationale on `expand_world_from_template` (audit C3).
+    // see the identical rationale on `expand_world` (audit C3).
     let ws = read_ws(&state);
     let world = ws.world.as_ref().ok_or("No world loaded")?;
     refuse_source_overwrite(&ws, &output_path)?;
     let chunk_size = world.chunk_size;
-    let header = &world.bytes[..192.min(world.bytes.len())];
-    let image = world.file_image(); // 27.0b: the trailer as the world saves it
-    let dir_trailer: &[u8] = &image.tail;
-    let (cb_start, cb_end) = creature_block_range(world);
-    let creature_block = &world.bytes[cb_start..cb_end];
-
-    let mut user_chunk_list: Vec<(i32, i32)> = world.chunk_map.keys().copied()
-        .filter(|&(cx, cy)| world.chunk_range(cx, cy).is_some())
-        .collect();
-    user_chunk_list.sort_unstable();
-    let existing: HashSet<(i32, i32)> = user_chunk_list.iter().copied().collect();
-
-    let num_bands = chunk_size / 8192;
-    let max_z: u32 = (num_bands * 16 - 1) as u32;
     let surface_z: u32 = 1 + stone_depth as u32 + dirt_depth as u32;
-    if surface_z > max_z {
-        return Err(format!("Layer depths too large: surface would be at z={surface_z} but max z={max_z}"));
-    }
     let params = FlatChunkParams { chunk_size, stone_depth, dirt_depth, surface_z };
 
-    // Existing user chunks always win — never overwritten by materialize. De-dupe the incoming
-    // coord list too (a selection rect and a bystander drag could both name the same cell).
+    // Existing chunks always win (the writer skips them); de-dupe the incoming list too (a selection
+    // rect and a bystander drag could both name the same cell).
     let mut to_add: Vec<(i32, i32)> = coords.into_iter()
+        .filter(|k| !world.chunk_map.contains_key(k))
         .collect::<HashSet<_>>()
         .into_iter()
-        .filter(|k| !existing.contains(k))
         .collect();
     to_add.sort_unstable();
 
@@ -4862,35 +4077,39 @@ fn materialize_flat_chunks(
     // terrain thousands of chunks away — a silent, file-persistent corruption whose only visible
     // symptom is a blank, sluggish 2D map. A one-line before/after makes that obvious on the spot.
     {
-        let all = user_chunk_list.iter().copied().chain(to_add.iter().copied());
-        let (mut nx0, mut ny0, mut nx1, mut ny1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for (cx, cy) in all {
-            nx0 = nx0.min(cx); ny0 = ny0.min(cy);
-            nx1 = nx1.max(cx); ny1 = ny1.max(cy);
-        }
         let (mut ox0, mut oy0, mut ox1, mut oy1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for &(cx, cy) in &existing {
+        for &(cx, cy) in world.chunk_map.keys() {
             ox0 = ox0.min(cx); oy0 = oy0.min(cy);
             ox1 = ox1.max(cx); oy1 = oy1.max(cy);
         }
+        let (mut nx0, mut ny0, mut nx1, mut ny1) = (ox0, oy0, ox1, oy1);
+        for &(cx, cy) in &to_add {
+            nx0 = nx0.min(cx); ny0 = ny0.min(cy);
+            nx1 = nx1.max(cx); ny1 = ny1.max(cy);
+        }
         timing_log!(
-            "[MATERIALIZE] adding {} chunk(s); bbox ({ox0},{oy0})–({ox1},{oy1}) [{}×{}] → \
+            "[MATERIALIZE] adding {} chunk(s); generator {:?}; picked seed {seed:?}; bbox ({ox0},{oy0})–({ox1},{oy1}) [{}×{}] → \
              ({nx0},{ny0})–({nx1},{ny1}) [{}×{}]",
             to_add.len(),
+            world.generator,
             ox1 - ox0 + 1, oy1 - oy0 + 1,
             nx1 - nx0 + 1, ny1 - ny0 + 1,
         );
     }
 
-    materialize_flat_chunks_inner(
-        &output_path, chunk_size, header, &user_chunk_list,
-        |cx, cy| world.chunk_range(cx, cy).map(|(off, cend)| &world.bytes[off..cend]),
-        &to_add, &params, dir_trailer, creature_block,
+    // A bundled-map world may ask for flat layers instead of `Eden.eden` (`flat_layers`).
+    let plan = match seed {
+        None => worldgen::rebuild::cached_fill_plan(&ws).map(|p| match p {
+            worldgen::rebuild::FillPlan::Template if flat_layers == Some(true) => worldgen::rebuild::FillPlan::Flat,
+            p => p,
+        }),
+        Some(_) => worldgen::rebuild::fill_plan(world, seed),
+    };
+    let template = ws.template_bytes.as_ref().map(|t| (t.as_ref().as_ref(), &ws.template_dir));
+    worldgen::rebuild::materialize_with(
+        &worldgen::write::WriteCtx::of(&ws), &output_path, world, &to_add, &params, plan, template,
         || materialize_cancelled(&cancel),
-        |done, total| {
-            let pct = (done as f64 / total as f64 * 100.0) as u32;
-            let _ = app_handle.emit("materialize_progress", pct);
-        },
+        |done, total, phase| emit_write_progress(&app_handle, "materialize_progress", done, total, phase),
     )
 }
 
@@ -4914,6 +4133,8 @@ fn fetch_tile(
     if lod >= 2 && style.cap.is_none() { world.ensure_overview(ws.overview_budget); }
     let patch = render_pixels_patch_styled(world, x1, y1, x2, y2, style, lod);
     log_band_scan_savings(world, x1, y1, x2, y2, lod, style.cap.is_none());
+    drop(ws);
+    emod_native::arena_trim(&state); // safe point 2 (37.N5b): never waits
     Ok(patch)
 }
 
@@ -5060,6 +4281,30 @@ fn set_overview_budget(bytes: usize, state: tauri::State<'_, AppState>) -> Resul
     Ok(())
 }
 
+/// Set the native `.emod` arena's cap (memory preset, 37.N5b, memory plan §4.1), clamped to
+/// 16–256 MB. A write-guard command, so lowering it evicts (and, if pinned bytes now pass half the
+/// cap, spills) **right here**: safe point 1. `VUENCEDIT_ARENA_CAP_MB` overrides the live cap (a
+/// measurement run holds its number whatever Settings say); the preset is still remembered.
+#[tauri::command(async)]
+fn set_world_cache_budget(bytes: usize, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let mut ws = write_ws(&state);
+    set_world_cache_budget_locked(&mut ws, emod_native::clamp_world_cache(bytes), emod_native::cap_overridden());
+    Ok(())
+}
+
+/// [`set_world_cache_budget`] under a held write guard, with `budget` already clamped (tests call it
+/// directly with small caps). `keep_cap`: the env override is set, so the live arena keeps its cap.
+fn set_world_cache_budget_locked(ws: &mut WorldState, budget: usize, keep_cap: bool) {
+    ws.world_cache_budget = budget;
+    if keep_cap {
+        return;
+    }
+    if let Some(a) = ws.world.as_mut().and_then(|w| w.bytes.as_arena_mut()) {
+        a.set_cap(budget);
+        arena_safe_point(ws);
+    }
+}
+
 /// Return a z-slice patch for just the rectangle (x1,y1)–(x2,y2) at level z.
 /// Used after edits when the frontend is in z-slice mode, avoiding a full 243 MB re-render.
 #[tauri::command(async)]
@@ -5073,7 +4318,10 @@ fn render_zslice_patch(
     if z < 0 || z > max_z {
         return Err(format!("Z must be 0–{max_z}, got {z}"));
     }
-    Ok(render_zslice_patch_lod(world, z, x1 as i32, y1 as i32, x2 as i32, y2 as i32, lod.unwrap_or(1)))
+    let patch = render_zslice_patch_lod(world, z, x1 as i32, y1 as i32, x2 as i32, y2 as i32, lod.unwrap_or(1));
+    drop(ws);
+    emod_native::arena_trim(&state); // safe point 2 (37.N5b)
+    Ok(patch)
 }
 
 // ── Editing — pure inner functions (also called by tests) ─────────────────────
@@ -5128,6 +4376,8 @@ fn rewrite_column_runs(
     for px in x1..=x2 {
         for py in y1..=y2 {
             if let Some(m) = mask { if !m.contains(px, py) { continue; } }
+            // 37.N5b: no band slice is held here, so a native session may evict what this loop only read.
+            world.checkpoint();
             let cx = px / 16 + mnx;
             let cy = py / 16 + mny;
             let col = (px % 16) as usize * 256 + (py % 16) as usize * 16;
@@ -5266,11 +4516,12 @@ fn save_world_progress(
 ) -> Result<(), String> {
     if let Some(op) = op { op.step(0, "Backing up")?; }
     make_backup_if_absent(std::path::Path::new(path), backup_compressed)?;
-    let image = world.file_image();
+    let image = eden_file_image(world)?; // E: `.eden`-only whole-image writer
     if let Some(temp) = shared_temp {
         if fs::metadata(temp).map(|m| m.len()).ok() == Some(world.bytes.len() as u64) {
             let tail = world.tail_rewritten().then(|| (world.trailer_start, &*image.tail));
-            return atomic_copy_from_temp(&world.bytes, temp, std::path::Path::new(path), op, tail);
+            let mapped = world.bytes.as_mapped().ok_or(EDEN_ONLY)?;
+            return atomic_copy_from_temp(mapped, temp, std::path::Path::new(path), op, tail);
         }
     }
     atomic_write_progress(std::path::Path::new(path), &[image.head, &image.tail], op)
@@ -5640,7 +4891,8 @@ fn try_incremental_save_seq(state: &AppState, path: &str, backup_compressed: boo
         // 27.0b: the file is `file_image()`, whose length moves with the trailer, so it is no longer
         // `bytes.len()`. With no trailer owed it must be exactly the image's length; with one owed
         // the file still holds the older tail, so it only has to hold the whole head.
-        let image = world.file_image();
+        // E: `.eden`-only in-place writer; no contiguous image means the caller's full-write path.
+        let Some(image) = world.file_image() else { return Ok(None) };
         let trailer_dirty = ws.dirty.trailer_disk;
         if di.len < world.trailer_start || (!trailer_dirty && di.len != image.len()) { return Ok(None); }
         let Ok(md) = fs::metadata(dest) else { return Ok(None) };
@@ -5820,7 +5072,9 @@ pub(crate) fn take_adopted_for(ws: &mut WorldState, dest: &std::path::Path) -> V
 
 /// `dest` is a `.eden` (not `.emod`, zip or gz) and every one of `files` is one of its own sidecars.
 fn sidecars_belong_to(dest: &std::path::Path, files: &[std::path::PathBuf]) -> bool {
-    let is_eden = dest.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".eden"));
+    // An Emod world folder's sidecars belong to that world alone (no game `.eden` shares them).
+    let is_eden = signs::folder_world_id(dest).is_some()
+        || dest.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".eden"));
     let own = signs::sidecar_paths(dest);
     is_eden && !files.is_empty() && files.iter().all(|f| own.iter().any(|o| emod::same_file(o, f)))
 }
@@ -6137,6 +5391,8 @@ struct EditResult {
     records: RecordChange,
     /// See `EditResultHeader::changed_cells`.
     changed_cells: u64,
+    /// See `EditResultHeader::world_epoch`.
+    world_epoch: u64,
 }
 
 #[derive(Serialize)]
@@ -6162,6 +5418,9 @@ struct EditResultHeader {
     /// the frontend must not count it as an unsaved edit. For undo/redo it is summed over the
     /// group's entries (a cell restored twice counts twice); those always changed something.
     changed_cells: u64,
+    /// 45.1: the `WorldState::world_epoch` this edit committed on (or undo/redo ran on), so the
+    /// frontend can drop a reply that belongs to a world it has since replaced (45.3).
+    world_epoch: u64,
 }
 
 impl tauri::ipc::IpcResponse for EditResult {
@@ -6176,6 +5435,7 @@ impl tauri::ipc::IpcResponse for EditResult {
             warnings: self.warnings,
             records: self.records,
             changed_cells: self.changed_cells,
+            world_epoch: self.world_epoch,
         };
         ipc_envelope_one(&header, self.patch.pixels)
     }
@@ -6217,7 +5477,30 @@ fn with_edit<F>(
 where
     F: FnOnce(&mut EditView) -> Result<(), String>,
 {
-    with_edit_inner(ws, operation, patch_rect, None, edit)
+    with_edit_inner(ws, operation, patch_rect, None, None, edit)
+}
+
+/// A capture ceiling and the refusal it gives, for [`with_edit_limited`].
+pub(crate) struct EditLimit<'a> {
+    pub(crate) bytes: usize,
+    pub(crate) refusal: &'a str,
+}
+
+/// `with_edit` with a tighter pre-image ceiling than `PREIMAGE_GUARD_FACTOR × undo_budget`, and its
+/// own refusal when it trips (40.3). For an edit that must stay undoable: Reset Land runs at
+/// `undo_budget / 2`, so a reset that passes can't reach `finish_edit`'s "entry exceeds the
+/// budget, drop history" path (a `Sparse` delta costs at most 1.6× the bands it covers).
+pub(crate) fn with_edit_limited<F>(
+    ws: &mut WorldState,
+    operation: &str,
+    patch_rect: (i32, i32, i32, i32),
+    limit: EditLimit<'_>,
+    edit: F,
+) -> Result<EditResult, String>
+where
+    F: FnOnce(&mut EditView) -> Result<(), String>,
+{
+    with_edit_inner(ws, operation, patch_rect, None, Some(limit), edit)
 }
 
 /// Group-tagged sibling of `with_edit`: identical, but stamps the resulting `UndoEntry` with
@@ -6234,7 +5517,7 @@ fn with_edit_grouped<F>(
 where
     F: FnOnce(&mut EditView) -> Result<(), String>,
 {
-    with_edit_inner(ws, operation, patch_rect, group, edit)
+    with_edit_inner(ws, operation, patch_rect, group, None, edit)
 }
 
 fn with_edit_inner<F>(
@@ -6242,6 +5525,7 @@ fn with_edit_inner<F>(
     operation: &str,
     patch_rect: (i32, i32, i32, i32),
     group: Option<u64>,
+    limit: Option<EditLimit<'_>>,
     edit: F,
 ) -> Result<EditResult, String>
 where
@@ -6256,7 +5540,10 @@ where
 
     let style = ws.map_style();
     let view_lod = ws.view_lod;
-    let limit = ws.undo_budget.saturating_mul(PREIMAGE_GUARD_FACTOR);
+    let (limit, refusal) = match limit {
+        Some(l) => (l.bytes, Some(l.refusal)),
+        None => (ws.undo_budget.saturating_mul(PREIMAGE_GUARD_FACTOR), None),
+    };
     let mut world = ws.world.take().ok_or("No world loaded")?;
 
     // 29.9b: a panic in the closure must not leave `ws.world = None` (the release profile unwinds,
@@ -6280,9 +5567,10 @@ where
         let chunks = cap.roll_back(&mut world);
         world.invalidate_derived(&chunks);
         ws.world = Some(world);
+        arena_safe_point(ws); // the rollback re-pinned what it restored (37.N3)
         return Err(match result {
             Err(e) => e,
-            Ok(()) => preimage_trip_message(limit),
+            Ok(()) => refusal.map_or_else(|| preimage_trip_message(limit), str::to_string),
         });
     }
 
@@ -6306,12 +5594,23 @@ where
             let chunks = cap.roll_back(&mut world);
             world.invalidate_derived(&chunks);
             ws.world = Some(world);
+            arena_safe_point(ws);
             return Err(panic_edit_message(operation, &*p));
         }
     };
     let rec_log = cap.rec_log;
     ws.world = Some(world);
     finish_edit(ws, operation, group, patch, invalidate, pre_snap, rec_log)
+}
+
+/// **Safe point 1** for a native `.emod` session (37.N3; `emod_native::safe_point`): spill pinned
+/// columns past half the cap, evict past the cap. Called with the write guard held, after the
+/// patch rendered: the end of every edit (`finish_edit`, so sculpt commits too), undo, redo, and
+/// a rolled-back edit. A no-op for a mapped world.
+fn arena_safe_point(ws: &mut WorldState) {
+    if let Some(w) = ws.world.as_mut() {
+        emod_native::safe_point(w);
+    }
 }
 
 /// The text of a caught panic's payload (`panic!("literal")` → `&str`, `panic!("{x}")` → `String`).
@@ -6547,11 +5846,18 @@ fn finish_edit(
     pre_snap: Vec<ChunkSnapshot>,
     mut rec_log: Vec<RecordOp>,
 ) -> Result<EditResult, String> {
+    // Records the closure dropped itself (Reset Land's `EditView::drop_records_in`, 40.3) toast
+    // like the air rule's. Counted before the air rule adds its own `Dropped` op to the log.
+    let (closure_signs, closure_cmds) = rec_log.iter().fold((0u32, 0u32), |(s, c), op| match op {
+        RecordOp::Dropped { signs, cmds } => (s + signs.len() as u32, c + cmds.len() as u32),
+        _ => (s, c),
+    });
     // The air rule (T5) reads the raw deltas, so it runs before `UndoEntry::new` compresses them.
-    let (dropped_signs, dropped_cmds) = match ws.world.as_mut() {
+    let (air_signs, air_cmds) = match ws.world.as_mut() {
         Some(w) => apply_air_rule(w, &pre_snap, &mut rec_log),
         None => (0, 0),
     };
+    let (dropped_signs, dropped_cmds) = (closure_signs + air_signs, closure_cmds + air_cmds);
     if !rec_log.is_empty() {
         ws.dirty.mark_trailer();
     }
@@ -6605,6 +5911,7 @@ fn finish_edit(
             ws.clear_redo();
         }
     }
+    arena_safe_point(ws);
 
     Ok(EditResult {
         patch,
@@ -6616,6 +5923,7 @@ fn finish_edit(
         warnings,
         records: RecordChange { seq: ws.dirty.records_seq, dropped_signs, dropped_cmds },
         changed_cells,
+        world_epoch: ws.world_epoch,
     })
 }
 
@@ -6992,7 +6300,7 @@ fn save_world_compressed(
     world: &LoadedWorld, path: &str, backup_compressed: bool, op: Option<&LongOpHandle>,
 ) -> Result<(), String> {
     make_backup_if_absent(std::path::Path::new(path), backup_compressed)?;
-    let image = world.file_image();
+    let image = eden_file_image(world)?; // E: `.eden`-only whole-image writer
     write_zip_atomic(&mut std::io::Read::chain(image.head, &*image.tail), image.len(), path, op)
 }
 
@@ -7006,7 +6314,7 @@ fn save_world_compressed(
 /// world).
 fn snapshot_shared_temp(world: &LoadedWorld, temp: &std::path::Path) -> Option<SnapshotFile> {
     if fs::metadata(temp).map(|m| m.len()).ok() != Some(world.bytes.len() as u64) { return None; }
-    world.bytes.flush().ok()?;
+    world.bytes.as_mapped()?.flush().ok()?; // E: `.eden`-only (a temp mapping)
     let snap = SnapshotFile(temp.with_file_name(temp_world_path().file_name()?));
     stage_copy(temp, &snap.0).ok()?;
     Some(snap)
@@ -7072,7 +6380,7 @@ fn write_zip_atomic(
         }
         // finish() returns the inner File; drop it so its handle is closed before the rename
         // (Windows can't rename a file that still has an open handle).
-        let mut f = zip.finish().map_err(|e| format!("Zip finish error: {e}"))?;
+        let f = zip.finish().map_err(|e| format!("Zip finish error: {e}"))?;
         f.sync_all().map_err(|e| format!("Failed to sync temp file: {e}"))?;
         drop(f);
         Ok(())
@@ -7082,6 +6390,64 @@ fn write_zip_atomic(
         return Err(e);
     }
     publish(&tmp, path, "finalize save")
+}
+
+/// 37.N4c: what a Save a Copy would write, for the > 4 GiB confirm (`total` = nominal `.eden` size,
+/// `occupied` = what a sparse file really takes). Spills first, so it also makes the sizes exact.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveCopyPreflight { total: u64, occupied: u64 }
+
+#[tauri::command(async)]
+fn preflight_save_copy(state: tauri::State<'_, AppState>) -> Result<SaveCopyPreflight, String> {
+    let src = emod_native::prepare_copy(&state)?;
+    Ok(SaveCopyPreflight { total: src.total_len, occupied: src.occupied_len })
+}
+
+/// 37.N4c (save plan §6.1): **Save a Copy as `.eden` / `.eden.zip`** from a native `.emod` session.
+/// The session stays on its `.emod` (title, dirty state and the ⌘S target are untouched); this only
+/// writes `path`. Spill-all under the write guard, then an unguarded export of the session file's
+/// committed prefix, so edits continue while it runs. Zip stages the `.eden` beside the target and
+/// deflates it, as a zip save always has.
+#[tauri::command(async)]
+fn save_world_copy(
+    app: tauri::AppHandle,
+    ops: tauri::State<'_, LongOps>,
+    path: String,
+    compressed: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let dest = std::path::PathBuf::from(&path);
+    if emod::is_emod_path(&dest) {
+        return Err("A copy is a .eden (or .eden.zip). Save As .emod isn't available yet.".into());
+    }
+    if read_ws(&state).emod.as_ref().is_some_and(|s| emod::same_file(&s.path, &dest)) {
+        return Err("Choose a different file: that's the world you're editing.".into());
+    }
+    let src = emod_native::prepare_copy(&state)?;
+    let op = ops.begin(&app, "save", "Writing copy".into(), src.total_len, true);
+    let t0 = std::time::Instant::now();
+    let mut tmp = std::ffi::OsString::from(&path);
+    tmp.push(if compressed { ".stage" } else { ".savetmp" });
+    let tmp = std::path::PathBuf::from(tmp);
+    let r = (|| -> Result<(), String> {
+        emod_native::export_copy(&src, &tmp, Some(&op))?;
+        if compressed {
+            let f = fs::File::open(&tmp).map_err(|e| format!("Failed to read the staged copy: {e}"))?;
+            let len = f.metadata().map_err(|e| e.to_string())?.len();
+            write_zip_atomic(&mut &f, len, &path, Some(&op))?;
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        } else {
+            publish(&tmp, &dest, "finalize the copy")
+        }
+    })();
+    if r.is_err() { let _ = fs::remove_file(&tmp); }
+    drop(op);
+    timing_log!("[SAVE] copy .eden  total={}B  occupied={}B  zip={}  ms={}  ok={}",
+        src.total_len, src.occupied_len, compressed, t0.elapsed().as_millis(), r.is_ok());
+    r
 }
 
 #[tauri::command(async)]
@@ -7099,12 +6465,15 @@ fn save_world(
     // it, and the re-base below can't race a tick's discharge.
     let _durable = durability_lock();
     let dest = std::path::PathBuf::from(&path);
+    // 37.N4a: a native `.emod` session saves back into its own `.emod` only (⌘S, below).
+    read_ws(&state).refuse_save_as_if_native(&dest)?;
     // Two-sided container rule (Stage 26 plan §2.2): the writers below only produce `.eden`/zip
-    // bytes, which must never land under a `*.emod` name. The one `.emod` we write is the session's
-    // own, by appending (26.5, `save_emod` below); Save As `.emod` is deferred with conversion.
-    if emod::is_emod_path(&dest)
-        && !read_ws(&state).emod.as_ref().is_some_and(|s| emod::same_file(&s.path, &dest))
-    {
+    // bytes, which must never land under a `*.emod` name. The `.emod` we write is the session's
+    // own, by appending (26.5, `save_emod` below), or, for a native session only, a new one by
+    // Save As (37.N4e); converting a `.eden` (or a staged `.emod`) to `.emod` stays deferred.
+    let own_emod = read_ws(&state).emod.as_ref().is_some_and(|s| emod::same_file(&s.path, &dest));
+    let native = read_ws(&state).is_native();
+    if emod::is_emod_path(&dest) && !own_emod && !native {
         return Err("VuencEdit can only save an .emod back to the file it was opened from. \
                     Use Save As and choose a .eden name; Emod can convert it to .emod.".into());
     }
@@ -7134,9 +6503,25 @@ fn save_world(
     // 26.5: the session's own `.emod` (the routing check above let nothing else through) is saved
     // by appending a batch, never through the WAL / in-place / full-rewrite paths below. The
     // `compressed` flag doesn't apply: the container is compressed per column already.
+    // 37.N4e: Save As `.emod` from a native session: compact the session file into the new name
+    // and adopt it as the user's file (a pathless recovered copy gets its home this way).
+    if emod::is_emod_path(&dest) && !own_emod {
+        let op = ops.begin(&app, "save", "Saving".into(), 0, false);
+        let seq = emod_native::save_as_emod(&state, &dest, Some(&op))?;
+        drop(op);
+        timing_log!("[SAVE] emod save-as  dest={:?}  ms={}", dest, t0.elapsed().as_millis());
+        rebase_as(seq, false);
+        persist_overview_after_emod_save(&state, seq);
+        mem::PEAKS.save_kind.store(4, std::sync::atomic::Ordering::Relaxed);
+        mem::PEAKS.save_ms.record(t0.elapsed().as_millis() as u64);
+        return Ok(None);
+    }
     if emod::is_emod_path(&dest) {
         let op = ops.begin(&app, "save", "Saving".into(), read_ws(&state).dirty.since_disk.len() as u64, false);
-        let saved = emod::save_in_place(&state, &dest, Some(&op))?;
+        // 37.N4b: a native session's autosave meta moves to the saved state inside the save (not
+        // while a crash autosave awaits a decision: that meta must survive, 21.5).
+        let autosave = autosave_paths(&app).ok().filter(|_| !recovery_held());
+        let saved = emod::save_in_place_with(&state, &dest, Some(&op), autosave.as_ref())?;
         drop(op);
         timing_log!("[SAVE] emod append  columns={}  header={}  creatures={}  trailer={}  appended={}B  compacted={:?}  dest={:?}",
             saved.columns, saved.header, saved.creatures, saved.trailer, saved.appended, saved.compacted, dest);
@@ -7188,7 +6573,7 @@ fn save_world(
             // (27.0b) is captured here too and replaces the snapshot's tail in the deflate.
             op.step(0, "Snapshotting")?;
             snapshot = shared.and_then(|t| snapshot_shared_temp(world, t)).map(|snap| {
-                let tail = world.tail_rewritten().then(|| (world.trailer_start, world.file_image().tail.into_owned()));
+                let tail = world.tail_rewritten().then(|| (world.trailer_start, world.file_tail().into_owned()));
                 (snap, tail)
             });
             if snapshot.is_none() { save_world_compressed(world, &path, backup_compressed, Some(&op))? }
@@ -7278,27 +6663,8 @@ fn close_world(state: tauri::State<'_, AppState>) {
     let _durable = durability_lock(); // same reason as `load_world` (21.3 / audit L5)
     let (old_world, old_temp, old_persist) = {
         let _clip = clipboard_exclusive(); // 23.8: not mid-transform
-        let mut ws = write_ws(&state);
-        let old_persist = overview_persist_candidate(&ws);
-        ws.clipboard = None;
-        ws.paste_placements.clear();
-        ws.clear_undo();
-        ws.clear_redo();
-        ws.lamp_index.clear();
-        ws.template_surface_cache.clear(); // world-footprint-shaped, unlike template_bytes itself
-        ws.view_cap_z = None;
-        ws.view_lod = 1;
-        ws.sculpt_session = None;
-        ws.selection_mask = None;
-        ws.dirty.clear_all();
-        ws.disk_image = None;
-        ws.autosave = None;
-        ws.lineage_gen += 1;
-        ws.adopted = None;
-        ws.emod = None;
-        ws.zip_identity = None;
-        ws.temp_shared = false;
-        (ws.world.take(), ws.temp_path.take(), old_persist)
+        let s = write_ws(&state).install_world(None, Provenance::default());
+        (s.old_world, s.old_temp, s.old_persist)
     };
     persist_overview_on_close(old_world.as_ref(), old_persist);
     drop(old_world); // release the mmap before deleting its backing temp file
@@ -7437,7 +6803,14 @@ struct AutosaveInfo {
     /// Source base still matches (`Ok` for a Clone base). `None` for format 1.
     #[serde(default)]
     base_status: Option<BaseStatus>,
+    /// Format 3 (37.N4b): the native session file this autosave is. `base` is `None` then.
+    #[serde(default)]
+    session: Option<SessionBase>,
 }
+
+/// The current autosave format for a native `.emod` session (37.N4b). Formats 1–2 stay for every
+/// other session.
+const AUTOSAVE_FORMAT_SESSION: u32 = 3;
 
 struct AutosavePaths {
     /// Legacy pre-Stage-3 single-file autosave (format 0). Never written and no longer recoverable;
@@ -7449,7 +6822,7 @@ struct AutosavePaths {
 }
 
 /// Pure path arithmetic, factored out of `autosave_paths` so it's callable from tests without a
-/// `tauri::AppHandle` — mirrors the `_inner` convention used for `materialize_flat_chunks`/etc.
+/// `tauri::AppHandle` — mirrors the `_inner` convention used for `save_world_inner`/etc.
 fn autosave_paths_at(dir: &std::path::Path) -> AutosavePaths {
     AutosavePaths {
         legacy_data: dir.join("autosave.eden"),
@@ -7640,7 +7013,14 @@ fn autosave_world_inner(
     source_path: Option<String>,
     progress: AutosaveProgress<'_>,
 ) -> Result<(), String> {
+    // 37.N4b: a native `.emod` session's autosave is its session file (format 3, no journal).
+    if read_ws(state).is_native() {
+        return autosave_native_tick(state, paths, source_path);
+    }
     let t0 = std::time::Instant::now(); // 18.0 `autosave_*` counters
+    // A native session's file the current meta names (another world's, 37.N4b): read before step
+    // 0, which may delete the meta, and deleted once this tick's meta replaces it.
+    let superseded = meta_session_file(paths);
     // ── Step 0: pick this tick's lineage (and, for a new Clone, establish its base image) BEFORE
     // step 1 captures the tick's spans.
     //
@@ -7694,6 +7074,8 @@ fn autosave_world_inner(
                 timing_log!("[AUTOSAVE] emod base {:?} changed or missing; falling back to a clone", b.file.path);
                 None
             }
+            // A native session's lineage never outlives its world (load/close/recovery reset it).
+            AutosaveBase::Session(_) => None,
             _ => Some(l),
         },
         None => disk_ident.filter(|id| source_usable(id)).map(AutosaveBase::Source)
@@ -7747,6 +7129,7 @@ fn autosave_world_inner(
             AutosaveBase::Clone => world.bytes.len() as u64,
             AutosaveBase::Source(id) => id.len,
             AutosaveBase::Emod(_) => ws.emod.as_ref().map_or(world.bytes.len() as u64, |e| e.export_len),
+            AutosaveBase::Session(_) => unreachable!("step 0 never keeps a session lineage"),
         };
         let seq_at_capture = ws.dirty.seq;
 
@@ -7769,11 +7152,11 @@ fn autosave_world_inner(
         } else {
             (&ws.dirty.since_base, ws.dirty.header_base, ws.dirty.trailer_base)
         };
-        let image = world.file_image();
+        let file_tail = world.file_tail();
         // Never a tail the replay would refuse (only an opaque trailer can be that big, and an
         // opaque one is never owed).
-        let tail: JournalTail<'_> = (trailer_dirty && image.tail.len() <= journal::MAX_TAIL_LEN)
-            .then(|| (world.trailer_start, &*image.tail));
+        let tail: JournalTail<'_> = (trailer_dirty && file_tail.len() <= journal::MAX_TAIL_LEN)
+            .then(|| (world.trailer_start, &*file_tail));
 
         // One record per run of dirty bands (18.13), clamped to `chunk_range` — never
         // `bytes.len()`: a chunk's real span can be shorter than `chunk_size` (see "Per-chunk
@@ -7809,7 +7192,12 @@ fn autosave_world_inner(
             } else {
                 append_journal(&paths.journal, header, tail, &spans, op.as_ref())?;
             }
-            let kind = match lineage.base { AutosaveBase::Clone => "clone", AutosaveBase::Source(_) => "source", AutosaveBase::Emod(_) => "emod" };
+            let kind = match lineage.base {
+                AutosaveBase::Clone => "clone",
+                AutosaveBase::Source(_) => "source",
+                AutosaveBase::Emod(_) => "emod",
+                AutosaveBase::Session(_) => "session",
+            };
             timing_log!("[SAVE] autosave  base={}  compact={}  spans={}  bytes={}", kind, compact, spans.len(), total_bytes);
             mem::PEAKS.autosave_bytes.record(total_bytes);
             if compact { mem::PEAKS.autosave_compactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
@@ -7824,13 +7212,15 @@ fn autosave_world_inner(
         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let info = AutosaveInfo {
         world_name, source_path, timestamp, format: 2, base_id: lineage.base_id,
-        base: Some(lineage.base.clone()), base_status: None,
+        base: Some(lineage.base.clone()), base_status: None, session: None,
     };
     write_autosave_meta(&paths.meta, &info)?;
     // The sidecars are now fully durable. A stale legacy sidecar would otherwise shadow them, and a
     // Source lineage leaves any earlier lineage's world-sized clone unreferenced — reclaim both.
+    // So does a native session's file that the replaced format-3 meta named (37.N4b).
     let _ = fs::remove_file(&paths.legacy_data);
     if !is_clone { let _ = fs::remove_file(&paths.base); }
+    if let Some(f) = superseded { let _ = fs::remove_file(f); }
 
     // ── Step 4: write guard, strictly after the read guard above was dropped. The only window an
     // edit can land in is the small meta write just above, and `seq` covers it.
@@ -7838,6 +7228,178 @@ fn autosave_world_inner(
     mem::PEAKS.autosave_ms.record(t0.elapsed().as_millis() as u64);
 
     Ok(())
+}
+
+/// The session file a format-3 meta in `paths` names, if it is one of ours **in that same
+/// directory** (a meta is never trusted to point anywhere else, since the file gets deleted).
+fn meta_session_file(paths: &AutosavePaths) -> Option<std::path::PathBuf> {
+    let info: AutosaveInfo = serde_json::from_str(&fs::read_to_string(&paths.meta).ok()?).ok()?;
+    let file = info.session?.file;
+    let name = file.file_name()?.to_str()?;
+    (file.parent() == paths.meta.parent() && emod_native::is_session_file_name(name)).then_some(file)
+}
+
+/// The format-3 meta for `base` (37.N4b, save plan §4.1).
+fn session_meta(world_name: String, source_path: Option<String>, base_id: [u8; 16], base: SessionBase) -> AutosaveInfo {
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    AutosaveInfo {
+        world_name, source_path, timestamp, format: AUTOSAVE_FORMAT_SESSION, base_id,
+        base: None, base_status: None, session: Some(base),
+    }
+}
+
+/// Writes a format-3 meta and clears what it replaces: a `.eden` session's journal / base / legacy
+/// sidecar, and a session file an earlier meta named that isn't `live` (another world's, after a
+/// load). Meta first, so a crash in between leaves the new autosave offered.
+fn publish_session_meta(paths: &AutosavePaths, info: &AutosaveInfo, live: &std::path::Path) -> Result<(), String> {
+    let superseded = meta_session_file(paths);
+    write_autosave_meta(&paths.meta, info)?;
+    let _ = fs::remove_file(&paths.journal);
+    let _ = fs::remove_file(&paths.base);
+    let _ = fs::remove_file(&paths.legacy_data);
+    if let Some(f) = superseded.filter(|f| !emod::same_file(f, live)) {
+        let _ = fs::remove_file(f);
+    }
+    Ok(())
+}
+
+/// The autosave tick of a native `.emod` session (37.N4b, save plan §4.2). Under the write guard,
+/// [`emod_native::spill`] every pinned column into the session file (header / creatures / trailer
+/// too when they changed) and read its committed length + last COMMIT; then, unguarded, write a
+/// format-3 meta naming exactly that. **No journal and no base image.**
+///
+/// The meta only ever names a commit made *between commands* (this spill holds the write guard,
+/// which no edit holds now), so the mid-edit and cap spills that land later sit past its `len`
+/// and recovery cuts them: a half-finished edit is never recovered. Skipped when nothing is new
+/// (no spill, and the session file still ends at the last meta's commit), when nothing is owed to
+/// the user's file and no meta exists yet, and when the session file isn't in the autosave dir
+/// (an app-data dir that couldn't be resolved at open: the session works but isn't recoverable).
+/// The lineage is recorded and `since_journal` cleared under 18.9's `lineage_gen` / `seq` gates,
+/// exactly as the journaled tick does (`discharge_autosave_journal`).
+fn autosave_native_tick(state: &AppState, paths: &AutosavePaths, source_path: Option<String>) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let (gen_at_start, seq_at_capture, lineage, info, live) = {
+        let mut ws = write_ws(state);
+        let gen_at_start = ws.lineage_gen;
+        let world = ws.world.as_mut().ok_or("No world loaded")?;
+        let Some(live) = world.native.as_ref().map(|n| n.path().to_path_buf()) else { return Ok(()) };
+        if live.parent() != paths.meta.parent() {
+            timing_log!("[AUTOSAVE] native session file {:?} isn't in the autosave dir; not recoverable", live);
+            return Ok(());
+        }
+        let spilled = emod_native::spill(world)
+            .map_err(|e| format!("Autosave failed: VuencEdit couldn't update its working copy of the world ({e})."))?;
+        emod_native::safe_point(world); // safe point 1 (37.N5b): the spill just made every column clean, so trim to the cap
+        let Some((len, commit)) = world.native.as_mut().and_then(emod_native::NativeSession::committed) else { return Ok(()) };
+        let world_name = world.name.clone();
+        let lineage = match &ws.autosave {
+            Some(l) if matches!(&l.base, AutosaveBase::Session(s) if s.file == live) => l.clone(),
+            _ => AutosaveLineage {
+                base_id: random_base_id(),
+                base: AutosaveBase::Session(SessionBase::new(live.clone(), None, ws.emod.as_ref().and_then(emod::EmodSession::autosave_base))),
+                journal_written: false,
+            },
+        };
+        let AutosaveBase::Session(last) = &lineage.base else { unreachable!() };
+        if lineage.journal_written && spilled.is_none() && last.len == len && last.commit() == commit {
+            return Ok(()); // nothing new since the last meta
+        }
+        let owed = !ws.dirty.since_disk.is_empty() || ws.dirty.header_disk || ws.dirty.trailer_disk;
+        if !lineage.journal_written && !owed {
+            return Ok(()); // the world is its file: nothing to recover yet
+        }
+        let base = SessionBase::new(live.clone(), Some((len, commit)), last.user.clone());
+        let info = session_meta(world_name, source_path.clone(), lineage.base_id, base.clone());
+        let lineage = AutosaveLineage { base: AutosaveBase::Session(base), ..lineage };
+        (gen_at_start, ws.dirty.seq, lineage, info, live)
+    };
+    publish_session_meta(paths, &info, &live)?;
+    if let Some(s) = &info.session {
+        timing_log!("[SAVE] autosave  base=session  len={}  seq={}  t={}ms", s.len, s.commit_seq, t0.elapsed().as_millis());
+    }
+    discharge_autosave_journal(state, gen_at_start, lineage, seq_at_capture);
+    mem::PEAKS.autosave_ms.record(t0.elapsed().as_millis() as u64);
+    // A compaction failure never fails the tick (the session file just stays long).
+    if let Err(e) = compact_session_file(state, paths, source_path, emod_native::COMPACT_MIN_DEAD) {
+        timing_log!("[AUTOSAVE] session compaction skipped: {}", e);
+    }
+    Ok(())
+}
+
+/// Session-file compaction (37.N4d, save plan §2.3), run at the end of an autosave tick (so under
+/// `DURABILITY`: no ⌘S can be copying records from the file). Plan under the write guard; build the
+/// compacted file with **no lock held**; then, under the write guard, swap it in only if the session
+/// file still ends at the planned commit (a mid-edit spill appended otherwise: drop it, retry next
+/// tick). Then the meta names the new file (when a lineage is live; `publish_session_meta` deletes
+/// the old file after the meta is down), else the old file is deleted outright unless a meta still
+/// names it. A delete that fails (Windows, the verify pass still maps it) is housekeeping's.
+/// Returns whether a swap happened.
+fn compact_session_file(state: &AppState, paths: &AutosavePaths, source_path: Option<String>, min_dead: u64) -> Result<bool, String> {
+    let plan = {
+        let mut ws = write_ws(state);
+        let Some(world) = ws.world.as_mut() else { return Ok(false) };
+        match emod_native::plan_compaction(world, min_dead) {
+            Some(p) => p,
+            None => return Ok(false),
+        }
+    };
+    emod_native::build_compaction(&plan)?;
+    let mut ws = write_ws(state);
+    let ws = &mut *ws;
+    let Some(world) = ws.world.as_mut() else {
+        emod_native::discard_compaction(&plan);
+        return Ok(false);
+    };
+    let Some(old) = emod_native::swap_compaction(world, &plan)? else { return Ok(false) };
+    let Some((len, commit)) = world.native.as_mut().and_then(emod_native::NativeSession::committed) else { return Ok(true) };
+    let live = world.native.as_ref().map(|n| n.path().to_path_buf()).expect("just swapped");
+    let name = world.name.clone();
+    let named = old.file_name().and_then(|n| n.to_str()).is_some_and(|n| old.parent().is_some_and(|d| emod_native::meta_names(d, n)));
+    let lineage = ws.autosave.as_mut().filter(|l| l.journal_written && matches!(&l.base, AutosaveBase::Session(s) if s.file == old));
+    match lineage {
+        Some(l) => {
+            let AutosaveBase::Session(last) = &mut l.base else { unreachable!() };
+            let base = SessionBase::new(live.clone(), Some((len, commit)), last.user.clone());
+            match publish_session_meta(paths, &session_meta(name, source_path, l.base_id, base.clone()), &live) {
+                Ok(()) => *last = base,
+                Err(e) => {
+                    // The meta still names the old file, which still exists: recovery works. Keep
+                    // the lineage on it too; the next tick (whose live file is the new one) writes
+                    // a fresh meta.
+                    timing_log!("[AUTOSAVE] meta after compaction failed: {}", e);
+                }
+            }
+        }
+        None if !named => {
+            let _ = fs::remove_file(&old);
+        }
+        None => {}
+    }
+    Ok(true)
+}
+
+/// ⌘S's own meta write (save plan §3.1 step 2, 37.N4b), from `emod::save_in_place`'s native
+/// branch right after its spill, under the same write guard: if this session's autosave lineage
+/// has a meta on disk, point it at the session file as of that spill (exactly the state being
+/// saved). A crash during the save then recovers in place to it, and a crash after the save but
+/// before the re-base finds nothing owed ("nothing to recover"). Best effort: a failure only
+/// leaves the previous meta, which still recovers.
+pub(crate) fn session_meta_at_save(ws: &mut WorldState, paths: &AutosavePaths, source_path: Option<String>) {
+    let Some(world) = ws.world.as_mut() else { return };
+    let Some(native) = world.native.as_mut() else { return };
+    let live = native.path().to_path_buf();
+    let Some(committed) = native.committed() else { return };
+    let name = world.name.clone();
+    let Some(lineage) = ws.autosave.as_mut().filter(|l| l.journal_written) else { return };
+    let AutosaveBase::Session(last) = &mut lineage.base else { return };
+    if last.file != live {
+        return;
+    }
+    let base = SessionBase::new(live.clone(), Some(committed), last.user.clone());
+    match publish_session_meta(paths, &session_meta(name, source_path, lineage.base_id, base.clone()), &live) {
+        Ok(()) => *last = base,
+        Err(e) => timing_log!("[AUTOSAVE] meta at save failed: {}", e),
+    }
 }
 
 /// Returns whether a tick actually ran: `false` means it was skipped because a save (or another
@@ -7862,6 +7424,12 @@ fn autosave_world(
         timing_log!("[AUTOSAVE] tick skipped: a crash autosave is awaiting a recovery decision");
         return Ok(false);
     }
+    // Save plan §6.3: the first tick that finds the session's `.emod` changed on disk (Eden CE
+    // saved or compacted it) says so once, before the user meets the refusal at ⌘S.
+    if let Some(message) = emod::external_change_notice(&state) {
+        use tauri::Emitter;
+        let _ = app.emit("emod-changed-elsewhere", message);
+    }
     let paths = autosave_paths(&app)?;
     autosave_world_inner(&state, &paths, source_path, Some((&app, &ops)))?;
     Ok(true)
@@ -7873,14 +7441,16 @@ fn autosave_world(
 ///
 /// Runs after the destination is durable and after `record_full_write`, under `DURABILITY` (its
 /// caller, `save_world`, holds it). Order matters:
-/// 1. Remove the sidecars, **meta first** (`remove_autosave_files`) — a crash between the deletes
-///    leaves nothing offered for recovery, never a meta pointing at a half-deleted lineage. The
-///    file just saved holds everything they did.
-/// 2. Under the write guard: an uncompressed save becomes the new Source base (a fresh `base_id`,
-///    no journal yet), an in-place `.emod` save the new Emod base (the commit it just made, as
-///    `emod::save_in_place` re-based the session — 26.6); a compressed one leaves no lineage, so
-///    the next tick clones. `lineage_gen` bumps either way, so a tick in flight can't resurrect the
-///    old lineage.
+/// 1. Under the write guard, remove the sidecars, **meta first** (`remove_autosave_files`) — a
+///    crash between the deletes leaves nothing offered for recovery, never a meta pointing at a
+///    half-deleted lineage. The file just saved holds everything they did. A native session's
+///    own session file is **kept** (37.N4b: it is the world).
+/// 2. Still under it: an uncompressed save becomes the new Source base (a fresh `base_id`, no
+///    journal yet), an in-place `.emod` save the new Emod base (the commit it just made, as
+///    `emod::save_in_place` re-based the session — 26.6), a native session's save a `Session`
+///    lineage on the same session file whose user state is that commit (no meta until the next
+///    tick, save plan §4.4); a compressed one leaves no lineage, so the next tick clones.
+///    `lineage_gen` bumps either way, so a tick in flight can't resurrect the old lineage.
 /// 3. `since_base` is cleared **only if `seq` is unchanged since the save captured the world**. If
 ///    it moved it stays over-approximate, which is safe: every chunk where the world now differs
 ///    from the saved file was edited after the capture, and every such edit marked it. The lineage
@@ -7893,7 +7463,6 @@ fn rebase_after_save_inner(
     compressed: bool,
     seq_at_capture: u64,
 ) {
-    remove_autosave_files(paths);
     // `save_world`'s routing only lets the session's own `.emod` through to an `.emod` destination.
     let is_emod = emod::is_emod_path(dest);
     let identity = if compressed || is_emod {
@@ -7902,7 +7471,14 @@ fn rebase_after_save_inner(
         fs::metadata(dest).ok().map(|md| FileIdentity::of(dest, &md))
     };
     let mut ws = write_ws(state);
-    let base = if is_emod {
+    // Under the guard, so the live session file read here is the one kept (37.N4b).
+    remove_autosave_files(paths, ws.live_session_file());
+    let base = if let Some(live) = ws.live_session_file() {
+        // 37.N4b: a native session's lineage is its session file (format 3), kept across the save,
+        // with the commit just made as the user file's state. No meta until the next tick.
+        let user = ws.emod.as_ref().and_then(emod::EmodSession::autosave_base);
+        Some(AutosaveBase::Session(SessionBase::new(live.to_path_buf(), None, user)))
+    } else if is_emod {
         ws.emod.as_ref().and_then(emod::EmodSession::autosave_base).map(AutosaveBase::Emod)
     } else {
         identity.map(AutosaveBase::Source)
@@ -7978,11 +7554,218 @@ fn source_base_error(id: &FileIdentity, status: BaseStatus) -> String {
     }
 }
 
+/// What a recovery did: a world is loaded, or (format 3) the autosave held nothing the user's
+/// file doesn't already have, so it was deleted and nothing was loaded.
+pub(crate) enum Recovered {
+    World(WorldMeta),
+    Nothing,
+}
+
+/// The message for [`Recovered::Nothing`] (tests; the frontend words its own toast).
+#[cfg(test)]
+const NOTHING_TO_RECOVER: &str = "Nothing to recover: the autosaved work is already in the saved file.";
+
 /// Core of `load_autosave`; see that command for the recovery procedure. Factored out for testing
-/// the same way `autosave_world_inner` is.
-fn load_autosave_inner(state: &AppState, paths: &AutosavePaths) -> Result<WorldMeta, String> {
+/// the same way `autosave_world_inner` is. Format 3 (a native session file, 37.N4b) goes to
+/// [`recover_session`]; formats 1–2 replay a journal ([`load_autosave_journal`]).
+fn load_autosave_outcome(state: &AppState, paths: &AutosavePaths) -> Result<Recovered, String> {
     let meta_json = fs::read_to_string(&paths.meta).map_err(|e| format!("Failed to read autosave meta: {e}"))?;
     let info: AutosaveInfo = serde_json::from_str(&meta_json).map_err(|e| format!("Failed to parse autosave meta: {e}"))?;
+    match (info.format, &info.session) {
+        (AUTOSAVE_FORMAT_SESSION, Some(sb)) => recover_session(state, paths, sb.clone(), info.base_id),
+        (AUTOSAVE_FORMAT_SESSION, None) => Err("This autosave is damaged (its meta names no working copy), so it can't be recovered. It has been kept.".into()),
+        _ => load_autosave_journal(state, paths, info).map(Recovered::World),
+    }
+}
+
+/// [`load_autosave_outcome`] for tests that expect a world: [`Recovered::Nothing`] is an `Err`.
+#[cfg(test)]
+fn load_autosave_inner(state: &AppState, paths: &AutosavePaths) -> Result<WorldMeta, String> {
+    match load_autosave_outcome(state, paths)? {
+        Recovered::World(m) => Ok(m),
+        Recovered::Nothing => Err(NOTHING_TO_RECOVER.into()),
+    }
+}
+
+/// The `WorldMeta` of a recovered world (recovery has no source path, so it adopts no sidecars).
+fn recovered_meta(loaded: &LoadedWorld, container: &'static str, native: bool, emod_damage: Vec<String>) -> WorldMeta {
+    let spawn = read_spawn(loaded);
+    let center = {
+        let n = loaded.chunk_map.len();
+        if n == 0 { None } else {
+            let (sx, sy) = loaded.chunk_map.keys().fold((0i64, 0i64), |(ax, ay), &(cx, cy)| {
+                (ax + ((cx - loaded.min_x) as i64 * 16 + 8),
+                 ay + ((cy - loaded.min_y) as i64 * 16 + 8))
+            });
+            Some((sx as f32 / n as f32, sy as f32 / n as f32))
+        }
+    };
+    WorldMeta {
+        name:          loaded.name.clone(),
+        width_chunks:  loaded.w_chunks,
+        height_chunks: loaded.h_chunks,
+        max_z:         world_max_z(loaded) as u32,
+        was_compressed: false, // a recovered world is always raw (a staged temp or a session file)
+        spawn_px: spawn.map(|(x, _)| x),
+        spawn_py: spawn.map(|(_, y)| y),
+        center_px: center.map(|(x, _)| x),
+        center_py: center.map(|(_, y)| y),
+        abs_min_x: loaded.min_x,
+        abs_min_y: loaded.min_y,
+        sky: loaded.sky,
+        version: world_version(loaded),
+        records_adopted: RecordCounts::default(), // recovery has no source path, so adopts nothing (§6.2)
+        container,
+        emod_damage,
+        native,
+        emod_notice: None,
+        unsaved_copy: false,
+        generator: (&loaded.generator).into(),
+        world_epoch: 0, // set from `install_world` after the swap
+    }
+}
+
+/// Recovery's locked swap: [`WorldState::install_world`] with only the temp as provenance, then
+/// `finish` sets the session-specific fields (dirty sets, lineage, `.emod` session, disk image)
+/// under the same guard. Returns the [`Swapped`] for the caller to drop **outside** the guard (a
+/// native world's drop deletes its session file); recovery never persists the outgoing raster.
+fn install_recovered(
+    state: &AppState,
+    loaded: LoadedWorld,
+    temp: Option<std::path::PathBuf>,
+    temp_shared: bool,
+    finish: impl FnOnce(&mut WorldState),
+) -> Swapped {
+    let _clip = clipboard_exclusive(); // 23.8: not mid-transform
+    let mut ws = write_ws(state);
+    let swapped = ws.install_world(Some(loaded), Provenance { temp, temp_shared, ..Provenance::default() });
+    finish(&mut ws);
+    swapped
+}
+
+/// Drop what a recovery swapped out (outside the guard): the old mapping first, then its temp.
+fn drop_swapped(s: Swapped) {
+    let Swapped { old_world, old_temp, .. } = s;
+    drop(old_world); // explicit — the mmap must be gone before the unlink below (Windows)
+    if let Some(p) = old_temp { let _ = fs::remove_file(&p); }
+}
+
+/// Format-3 recovery (37.N4b, save plan §4.3): the autosave **is** the native session file, so
+/// recovery opens it rather than staging and replaying anything.
+///
+/// 1. The file must end exactly at the meta's commit after `len` bytes; anything else refuses with
+///    the files kept. A missing user `.emod` refuses too (usually a disconnected drive).
+/// 2. Truncate the file to `len` and reopen it as a native world ([`emod_native::reopen_session_file`];
+///    about as long as an open).
+/// 3. [`emod_native::payload_diff`] against the user's `.emod` **as it is now** decides the rest:
+///    - **empty** → nothing to recover (we crashed after our own ⌘S, before its re-base): the
+///      autosave is deleted and nothing is loaded ([`Recovered::Nothing`]);
+///    - user file still at the meta's commit (`Ok`) → **in place**: the native session comes back
+///      on that `.emod`, owing exactly the diff (`since_disk`, plus header / trailer), with the
+///      lineage kept on the same session file;
+///    - anything else (`Copy`: Eden CE appended; `Changed`: it compacted or rewrote the file) →
+///      **an unsaved copy** ([`recover_session_as_copy`], 37.N4e): a pathless native world on the
+///      same session file (no `.emod` session, lineage kept with no user file). Save As `.emod`
+///      gives it a home; until then the meta keeps the work recoverable.
+pub(crate) fn recover_session(state: &AppState, paths: &AutosavePaths, sb: SessionBase, base_id: [u8; 16]) -> Result<Recovered, String> {
+    let damaged = || "This autosave is damaged (its working copy is missing or misplaced), so it can't be recovered. It has been kept.".to_string();
+    // Recovery truncates this file: only ever one of our session files in the autosave dir.
+    let ours = sb.file.file_name().and_then(|n| n.to_str()).is_some_and(emod_native::is_session_file_name);
+    if !ours || sb.file.parent() != paths.meta.parent() || !sb.file.exists() {
+        return Err(damaged());
+    }
+    let status = sb.user.as_ref().map(emod::base_status);
+    if let (Some(BaseStatus::Missing), Some(u)) = (status, &sb.user) {
+        return Err(emod::base_missing(u));
+    }
+    let built = emod_native::reopen_session_file(&sb.file, sb.len, sb.commit(), emod_native::session_cap(read_ws(state).world_cache_budget))?;
+    let source = built.world.bytes.as_arena().map(|a| a.source().clone()).ok_or("The autosave didn't reopen as a native world.")?;
+    // The diff is against the user's file as it is now. An unreadable user file over-marks
+    // everything (safe: ⌘S rewrites what's owed) rather than failing the recovery.
+    let diff = match &sb.user {
+        Some(u) => emod_native::payload_diff(&source, u.path()).unwrap_or_else(|e| {
+            timing_log!("[LOAD] autosave diff failed ({e}); every column is owed");
+            emod_native::SessionDiff { columns: source.index().columns().map(|c| (c.x, c.z)).collect(), header: true, trailer: true }
+        }),
+        None => emod_native::SessionDiff { columns: vec![(i32::MIN, i32::MIN)], header: true, trailer: true }, // no file to match
+    };
+    timing_log!("[LOAD] autosave session  len={}  status={:?}  owed_columns={}  header={}  trailer={}",
+        sb.len, status, diff.columns.len(), diff.header, diff.trailer);
+    if diff.is_empty() {
+        drop(source);
+        drop(built); // the meta still names the file, so the drop keeps it: deleted just below
+        remove_autosave_files(paths, read_ws(state).live_session_file());
+        return Ok(Recovered::Nothing);
+    }
+
+    // In place: the user's `.emod` is still the state the autosave builds on (re-checked through
+    // the store we hand the session, so a write since `base_status` falls back to a copy).
+    let in_place = match (status, &sb.user) {
+        (Some(BaseStatus::Ok), Some(u)) => fs::metadata(u.path()).ok().map(|md| FileIdentity::of(u.path(), &md)).and_then(|identity| {
+            let store = eden_format::emod::Store::open(u.path()).ok()?;
+            let at_base = store.last_commit() == Some(eden_format::emod::CommitRef { offset: u.commit_offset, crc: u.commit_crc, seq: u.commit_seq })
+                && store.truncation_point() == u.committed_len;
+            (at_base && identity.check() == BaseStatus::Ok).then(|| {
+                let generator = source.index().has_record(eden_format::emod::RecordType::Generator);
+                emod::EmodSession::for_native(u.path(), identity, &store, generator, built.damage.clone(), store.torn())
+            })
+        }),
+        _ => None,
+    };
+    let Some(session) = in_place else {
+        drop(source);
+        return Ok(recover_session_as_copy(state, sb, base_id, built));
+    };
+
+    let mut world = built.world;
+    let arena = world.bytes.as_arena().expect("checked above");
+    let owed: FxHashSet<(i32, i32)> = diff.columns.iter().copied().collect();
+    let coords: Vec<(i32, i32)> = world.chunk_map.keys().copied().filter(|&(cx, cy)| {
+        world.chunk_range(cx, cy).and_then(|r| arena.slot_at(r.0)).is_some_and(|i| owed.contains(&arena.slot_key(i)))
+    }).collect();
+    drop(source);
+    worldgen::resolve::resolve_world_generator(&mut world, None);
+    let mut meta = recovered_meta(&world, "emod", true, built.damage.clone());
+    let lineage = AutosaveLineage {
+        base_id,
+        base: AutosaveBase::Session(SessionBase { user: session.autosave_base(), ..sb }),
+        journal_written: true, // the meta on disk names exactly this state
+    };
+    let swapped = install_recovered(state, world, None, false, |ws| {
+        if !coords.is_empty() { ws.dirty.mark_chunks(coords); }
+        if diff.header { ws.dirty.mark_header(); }
+        if diff.trailer { ws.dirty.mark_trailer(); }
+        ws.emod = Some(session);
+        ws.autosave = Some(lineage);
+    });
+    meta.world_epoch = swapped.epoch;
+    drop_swapped(swapped);
+    Ok(Recovered::World(meta))
+}
+
+/// The copy branch of [`recover_session`] (37.N4e): the reopened session file becomes a **pathless
+/// native world**: no `.emod` session (⌘S has no target, so the frontend asks for a name), the
+/// lineage kept on the session file with no user file, and nothing owed to anyone. Save As `.emod`
+/// ([`emod_native::save_as_emod`]) gives it a home; until then the meta keeps the work recoverable.
+fn recover_session_as_copy(state: &AppState, sb: SessionBase, base_id: [u8; 16], built: emod_native::BuiltNative) -> Recovered {
+    let emod_native::BuiltNative { mut world, damage, .. } = built;
+    worldgen::resolve::resolve_world_generator(&mut world, None);
+    let mut meta = recovered_meta(&world, "emod", true, damage);
+    meta.unsaved_copy = true;
+    let lineage = AutosaveLineage {
+        base_id,
+        base: AutosaveBase::Session(SessionBase { user: None, ..sb }),
+        journal_written: true, // the meta on disk names exactly this state
+    };
+    let swapped = install_recovered(state, world, None, false, |ws| ws.autosave = Some(lineage));
+    meta.world_epoch = swapped.epoch;
+    drop_swapped(swapped);
+    Recovered::World(meta)
+}
+
+/// Formats 1–2: stage the base and replay the journal (18.9 / 26.6; the format-2 `Emod` base is
+/// 37.N4b's legacy path, kept for autosaves written before native sessions).
+fn load_autosave_journal(state: &AppState, paths: &AutosavePaths, info: AutosaveInfo) -> Result<WorldMeta, String> {
     // Which file the journal replays onto, and (Source only) the identity it must still have.
     let source: Option<FileIdentity> = match (info.format, &info.base) {
         (0, _) => return Err("This autosave is in the legacy single-file format; open it directly instead of recovering".into()),
@@ -8127,67 +7910,28 @@ fn load_autosave_inner(state: &AppState, paths: &AutosavePaths) -> Result<WorldM
     let (mmap, temp_shared) = map_staged_temp_ex(&temp_path)
         .map_err(|e| format!("Failed to map staged temp: {e}"))?;
 
-    let loaded = match parse_world_inner(mmap) {
+    let mut loaded = match parse_world_inner(mmap) {
         Ok(l) => l,
         Err(e) => {
             let _ = fs::remove_file(&temp_path);
             return Err(e);
         }
     };
+    worldgen::resolve::resolve_world_generator(&mut loaded, match &emod_base {
+        Some((s, true)) => s.generator_record.as_deref(),
+        _ => None,
+    });
 
-    let spawn = read_spawn(&loaded);
-    let center = {
-        let n = loaded.chunk_map.len();
-        if n == 0 { None } else {
-            let (sx, sy) = loaded.chunk_map.keys().fold((0i64, 0i64), |(ax, ay), &(cx, cy)| {
-                (ax + ((cx - loaded.min_x) as i64 * 16 + 8),
-                 ay + ((cy - loaded.min_y) as i64 * 16 + 8))
-            });
-            Some((sx as f32 / n as f32, sy as f32 / n as f32))
-        }
-    };
-    let meta = WorldMeta {
-        name:          loaded.name.clone(),
-        width_chunks:  loaded.w_chunks,
-        height_chunks: loaded.h_chunks,
-        max_z:         world_max_z(&loaded) as u32,
-        was_compressed: false, // the base image (and this recovered form) is always raw
-        spawn_px: spawn.map(|(x, _)| x),
-        spawn_py: spawn.map(|(_, y)| y),
-        center_px: center.map(|(x, _)| x),
-        center_py: center.map(|(_, y)| y),
-        abs_min_x: loaded.min_x,
-        abs_min_y: loaded.min_y,
-        sky: loaded.sky,
-        version: read_world_version(&loaded.bytes),
-        records_adopted: RecordCounts::default(), // recovery has no source path, so adopts nothing (§6.2)
-        // An `.emod` recovered in place is that `.emod` session again; a copy is an unsaved `.eden`.
-        container: if matches!(emod_base, Some((_, true))) { "emod" } else { "eden" },
-        emod_damage: match &emod_base { Some((s, true)) => s.damage.clone(), _ => Vec::new() },
-    };
+    // An `.emod` recovered in place is that `.emod` session again; a copy is an unsaved `.eden`.
+    let mut meta = recovered_meta(
+        &loaded,
+        if matches!(emod_base, Some((_, true))) { "emod" } else { "eden" },
+        false,
+        match &emod_base { Some((s, true)) => s.damage.clone(), _ => Vec::new() },
+    );
 
-    // ── Locked swap — mirrors load_world's step 3.
-    let (old_world, old_temp) = {
-        let _clip = clipboard_exclusive(); // 23.8: not mid-transform
-        let mut ws = write_ws(state);
-        let old_world = ws.world.replace(loaded);
-        ws.clipboard = None;
-        ws.paste_placements.clear();
-        ws.clear_undo();
-        ws.clear_redo();
-        ws.lamp_index.clear();
-        ws.template_surface_cache.clear(); // world-footprint-shaped, unlike template_bytes itself
-        ws.view_cap_z = None;
-        ws.view_lod = 1;
-        ws.sculpt_session = None;
-        ws.selection_mask = None;
-        let old_temp = ws.temp_path.take();
-        ws.temp_path = Some(temp_path);
-        ws.temp_shared = temp_shared;
-        ws.emod = None;
-        ws.adopted = None;
-        ws.dirty.clear_all();
-        ws.lineage_gen += 1;
+    // ── Locked swap: `install_recovered`, then what this recovery keeps (under the same guard).
+    let swapped = install_recovered(state, loaded, Some(temp_path), temp_shared, |ws| {
         // Marking the replayed chunks dirty makes every set exact for a kept lineage — `since_disk`
         // (⌘S after recovery patches/appends to the file), `since_base` (the next tick's fresh
         // journal reproduces this one) and `since_load` (a later Clone fallback). The same `base_id`
@@ -8205,46 +7949,52 @@ fn load_autosave_inner(state: &AppState, paths: &AutosavePaths) -> Result<WorldM
             // replayed spans, so keep that lineage, and the file is the session's disk image again.
             (Some(id), _) => {
                 ws.disk_image = Some(DiskImage::from_identity(id.clone(), false));
-                keep_lineage(&mut ws, AutosaveBase::Source(id));
+                keep_lineage(ws, AutosaveBase::Source(id));
             }
             // An `.emod` recovered in place (26.6) is the Source case's twin: the world is exactly
             // that file's state at the base COMMIT plus the replayed spans, so the session comes
             // back too. The base is re-taken from the fresh session (same commit; its `FileIdentity`
             // is the file as it is now).
             (None, Some((session, true))) => {
-                ws.disk_image = None;
-                if let Some(b) = session.autosave_base() { keep_lineage(&mut ws, AutosaveBase::Emod(b)); }
+                if let Some(b) = session.autosave_base() { keep_lineage(ws, AutosaveBase::Emod(b)); }
                 ws.emod = Some(session);
             }
             // Clone base: the recovered world isn't known to correspond byte-for-byte to any file on
             // disk yet — no DiskImage until a real Save succeeds, and the first tick starts a fresh
             // Clone lineage rather than resuming appends into a journal whose bookkeeping no longer
             // matches this session's dirty sets. An `.emod` recovered as a copy (another writer
-            // appended since) is the same: an unsaved world with no file of its own.
-            (None, _) => {
-                ws.disk_image = None;
-                ws.autosave = None;
-            }
+            // appended since) is the same: an unsaved world with no file of its own. `install_world`
+            // already left both `None`.
+            (None, _) => {}
         }
         // A replayed trailer (27.0b) is owed to every horizon, like the replayed chunks — and the
         // recovered session starts with `trailer_load` set (plan §3.3).
         if tail_replayed { ws.dirty.mark_trailer(); }
-        drop(ws);
-        (old_world, old_temp)
-    };
-    drop(old_world); // explicit — a named binding would keep the mmap live past the unlink below
-    if let Some(p) = old_temp { let _ = fs::remove_file(&p); }
+    });
+    meta.world_epoch = swapped.epoch;
+    drop_swapped(swapped);
 
     Ok(meta)
 }
 
+/// `None` = nothing to recover (37.N4b: a native session's autosave whose work is already in its
+/// `.emod`, e.g. a crash right after ⌘S); the autosave is gone and nothing was loaded.
 #[tauri::command(async)]
-fn load_autosave(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<WorldMeta, String> {
+fn load_autosave(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<WorldMeta>, String> {
     let _durable = durability_lock();
     let paths = autosave_paths(&app)?;
-    let meta = load_autosave_inner(&state, &paths)?;
-    set_recovery_hold(false); // recovered: the lineage is live again (21.5)
-    Ok(meta)
+    let outcome = load_autosave_outcome(&state, &paths)?;
+    set_recovery_hold(false); // decided: recovered (the lineage is live again, 21.5) or nothing left
+    match outcome {
+        Recovered::World(meta) => {
+            if meta.native {
+                emod_native::start_verify(&app, &state);
+                emod_native::start_trimmer(&app, &state);
+            }
+            Ok(Some(meta))
+        }
+        Recovered::Nothing => Ok(None),
+    }
 }
 
 /// Core of `get_autosave_info`: `None` if no autosave is pending recovery. Side-effect free (the
@@ -8259,17 +8009,20 @@ fn autosave_info_at(paths: &AutosavePaths) -> Result<Option<AutosaveInfo>, Strin
     let mut info: AutosaveInfo = serde_json::from_str(&json).map_err(|e| format!("Failed to parse autosave meta: {e}"))?;
     let sidecars_present = match (info.format, &info.base) {
         (0, _) => false, // legacy single-file autosave: no longer recoverable (23.15)
+        // 37.N4b: the session file the meta names is the whole autosave.
+        (AUTOSAVE_FORMAT_SESSION, _) => info.session.as_ref().is_some_and(|s| s.file.exists()),
         (2, Some(AutosaveBase::Source(_) | AutosaveBase::Emod(_))) => paths.journal.exists(),
         _ => paths.base.exists() && paths.journal.exists(),
     };
     if !sidecars_present {
         return Ok(None);
     }
-    info.base_status = match &info.base {
-        Some(AutosaveBase::Source(id)) => Some(source_base_status(id)),
-        Some(AutosaveBase::Emod(b)) => Some(emod::base_status(b)),
-        Some(AutosaveBase::Clone) => Some(BaseStatus::Ok),
-        None => None,
+    info.base_status = match (&info.base, &info.session) {
+        (_, Some(s)) => s.user.as_ref().map(emod::base_status),
+        (Some(AutosaveBase::Source(id)), _) => Some(source_base_status(id)),
+        (Some(AutosaveBase::Emod(b)), _) => Some(emod::base_status(b)),
+        (Some(AutosaveBase::Clone), _) => Some(BaseStatus::Ok),
+        (Some(AutosaveBase::Session(_)), _) | (None, None) => None,
     };
     Ok(Some(info))
 }
@@ -8286,11 +8039,15 @@ fn get_autosave_info(app: tauri::AppHandle) -> Result<Option<AutosaveInfo>, Stri
     Ok(info)
 }
 
-/// Removes every autosave sidecar file (meta, journal and its `.tmp`, base, legacy data). Best
-/// effort. **Meta first**: its existence is what offers recovery, so a crash partway through the
-/// deletes leaves nothing offered rather than a meta over half-deleted files.
-fn remove_autosave_files(paths: &AutosavePaths) {
+/// Removes every autosave sidecar file (meta, journal and its `.tmp`, base, legacy data) and the
+/// native session file a format-3 meta names, **unless it is `live`** (the loaded world's own
+/// session file, 37.N4b: a re-base or discard must never pull it out from under the session).
+/// Best effort. **Meta first**: its existence is what offers recovery, so a crash partway through
+/// the deletes leaves nothing offered rather than a meta over half-deleted files.
+fn remove_autosave_files(paths: &AutosavePaths, live: Option<&std::path::Path>) {
+    let named = meta_session_file(paths).filter(|f| !live.is_some_and(|l| emod::same_file(f, l)));
     let _ = fs::remove_file(&paths.meta);
+    if let Some(f) = named { let _ = fs::remove_file(f); }
     let _ = fs::remove_file(&paths.journal);
     let mut journal_tmp = paths.journal.as_os_str().to_owned();
     journal_tmp.push(".tmp");
@@ -8307,7 +8064,7 @@ fn remove_autosave_files(paths: &AutosavePaths) {
 /// already past that read discard its result. Takes only the write guard, never nests.
 fn discard_autosave_inner(state: &AppState, paths: &AutosavePaths) {
     let mut ws = write_ws(state);
-    remove_autosave_files(paths);
+    remove_autosave_files(paths, ws.live_session_file());
     ws.autosave = None;
     ws.lineage_gen += 1;
 }
@@ -8457,6 +8214,7 @@ fn undo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
         Err(p) => return Err(keep_world_after_panic(ws, world, &affected, "Undo", &*p)),
     };
     ws.world = Some(world);
+    arena_safe_point(ws);
 
     Ok(EditResult {
         patch,
@@ -8468,6 +8226,7 @@ fn undo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
         warnings: Vec::new(),
         records: RecordChange { seq: ws.dirty.records_seq, ..Default::default() },
         changed_cells,
+        world_epoch: ws.world_epoch,
     })
 }
 
@@ -8516,6 +8275,7 @@ fn redo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
         Err(p) => return Err(keep_world_after_panic(ws, world, &affected, "Redo", &*p)),
     };
     ws.world = Some(world);
+    arena_safe_point(ws);
 
     Ok(EditResult {
         patch,
@@ -8527,6 +8287,7 @@ fn redo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
         warnings: Vec::new(),
         records: RecordChange { seq: ws.dirty.records_seq, ..Default::default() },
         changed_cells,
+        world_epoch: ws.world_epoch,
     })
 }
 
@@ -8613,6 +8374,7 @@ fn copy_selection_inner(
     let info = cb.info();
     let _clip = clipboard_exclusive(); // 23.8: never install over a transform's taken clipboard
     write_ws(state).clipboard = Some(cb);
+    emod_native::arena_trim(state); // safe point 2 (37.N5b): the copy may have decoded a lot
     Ok(info)
 }
 
@@ -8643,15 +8405,26 @@ fn mirror_ramp_id_y(bt: u8) -> u8 {
 
 #[tauri::command(async)]
 fn rename_world(state: tauri::State<'_, AppState>, name: String) -> Result<(), String> {
-    if name.len() > 32 {
-        return Err("Name must be 32 characters or fewer".into());
+    rename_world_inner(&mut write_ws(&state), name)
+}
+
+/// The one rule for a world name, at rename and at New World (owner, 2026-11-22): at most 48 bytes
+/// (Emod's limit, `worldgen::writer::NAME_MAX`) of A–Z, a–z, 0–9, spaces and `'`.
+pub(crate) fn validate_world_name(name: &str) -> Result<(), String> {
+    if name.len() > worldgen::writer::NAME_MAX {
+        return Err(format!("Name must be {} characters or fewer", worldgen::writer::NAME_MAX));
     }
     for ch in name.chars() {
         if !ch.is_ascii_alphabetic() && !ch.is_ascii_digit() && ch != '\'' && ch != ' ' {
             return Err(format!("Invalid character '{}'. Use only A–Z, a–z, 0–9, spaces and '.", ch));
         }
     }
-    let mut ws = write_ws(&state);
+    Ok(())
+}
+
+/// [`rename_world`] without the `tauri::State`: validates `name` and writes the header's `name[50]`.
+fn rename_world_inner(ws: &mut WorldState, name: String) -> Result<(), String> {
+    validate_world_name(&name)?;
     let world = ws.world.as_mut().ok_or("No world loaded")?;
     if world.bytes.len() < 90 {
         return Err("World file too small to contain name field".into());
@@ -9107,6 +8880,8 @@ fn extrude_selection(
         let n = validate_clipboard_volume(width, height, depth)? as usize;
         let mut src_types  = vec![0u8; n];
         let mut src_paints = vec![0u8; n];
+        let mut chunk_key: Option<(i32, i32)> = None;
+        let mut chunk: Option<&[u8]> = None;
 
         for dz in 0..depth {
             let z    = z_min + dz;
@@ -9121,12 +8896,17 @@ fn extrude_selection(
                     let src_cx = px / 16 + world_ref.min_x;
                     let src_lx = (px % 16) as usize;
                     let idx    = (dz * height * width + dy * width + dx) as usize;
-                    if let Some((addr, cend)) = world_ref.chunk_range(src_cx, src_cy) {
-                        let bi = addr + band * 8192 + src_lx * 256 + src_ly * 16 + lz;
+                    // One chunk slice per run of cells in the same chunk (37.N1b), indexed inside it.
+                    if chunk_key != Some((src_cx, src_cy)) {
+                        chunk_key = Some((src_cx, src_cy));
+                        chunk = world_ref.chunk_bytes(src_cx, src_cy);
+                    }
+                    if let Some(chunk) = chunk {
+                        let bi = band * 8192 + src_lx * 256 + src_ly * 16 + lz;
                         let pi = bi + 4096;
-                        if pi < cend {
-                            src_types[idx]  = world_ref.bytes[bi];
-                            src_paints[idx] = world_ref.bytes[pi];
+                        if pi < chunk.len() {
+                            src_types[idx]  = chunk[bi];
+                            src_paints[idx] = chunk[pi];
                         }
                     }
                 }
@@ -9536,13 +9316,13 @@ fn generate_trees_inner(
             let surf_bt = {
                 let cx = wx.div_euclid(16) + world.min_x;
                 let cy = wy.div_euclid(16) + world.min_y;
-                if let Some((addr, cend)) = world.chunk_range(cx, cy) {
+                // One chunk slice, indexed inside it (37.N1b): `get` is `bi < cend`, else 0.
+                if let Some(chunk) = world.chunk_bytes(cx, cy) {
                     let lx   = wx.rem_euclid(16) as usize;
                     let ly   = wy.rem_euclid(16) as usize;
                     let band = sz as usize / 16;
                     let lz   = sz as usize % 16;
-                    let bi   = addr + band * 8192 + lx * 256 + ly * 16 + lz;
-                    if bi < cend { world.bytes[bi] } else { 0 }
+                    chunk.get(band * 8192 + lx * 256 + ly * 16 + lz).copied().unwrap_or(0)
                 } else { 0 }
             };
 
@@ -10858,11 +10638,14 @@ fn load_default_texture_pack(app: tauri::AppHandle, state: tauri::State<'_, AppS
 fn read_column_bulk(world: &LoadedWorld, wx: i32, wy: i32, z0: i32, depth: i32, out_bt: &mut [u8], out_paint: &mut [u8]) {
     let cx = wx.div_euclid(16) + world.min_x;
     let cy = wy.div_euclid(16) + world.min_y;
-    let Some((addr, cend)) = world.chunk_range(cx, cy) else {
+    // One chunk slice for the whole column (37.N1b): everything below indexes inside it, so no
+    // access crosses a `WorldBytes` region. `chunk.len()` is the chunk's span (`cend - addr`).
+    let Some(chunk) = world.chunk_bytes(cx, cy) else {
         out_bt.fill(0);
         out_paint.fill(0);
         return;
     };
+    let clen = chunk.len();
     let lx = wx.rem_euclid(16) as usize;
     let ly = wy.rem_euclid(16) as usize;
     let depth = depth as usize;
@@ -10872,16 +10655,16 @@ fn read_column_bulk(world: &LoadedWorld, wx: i32, wy: i32, z0: i32, depth: i32, 
         let band = z / 16;
         let lz0 = z % 16;
         let run = (16 - lz0).min(depth - i);
-        let bt_start = addr + band * 8192 + lx * 256 + ly * 16 + lz0;
+        let bt_start = band * 8192 + lx * 256 + ly * 16 + lz0;
         let pt_start = bt_start + 4096;
-        if pt_start + run <= cend {
-            out_bt[i..i + run].copy_from_slice(&world.bytes[bt_start..bt_start + run]);
-            out_paint[i..i + run].copy_from_slice(&world.bytes[pt_start..pt_start + run]);
+        if pt_start + run <= clen {
+            out_bt[i..i + run].copy_from_slice(&chunk[bt_start..bt_start + run]);
+            out_paint[i..i + run].copy_from_slice(&chunk[pt_start..pt_start + run]);
         } else {
             for k in 0..run {
                 let (bi, pi) = (bt_start + k, pt_start + k);
-                out_bt[i + k] = if pi < cend { world.bytes[bi] } else { 0 };
-                out_paint[i + k] = if pi < cend { world.bytes[pi] } else { 0 };
+                out_bt[i + k] = if pi < clen { chunk[bi] } else { 0 };
+                out_paint[i + k] = if pi < clen { chunk[pi] } else { 0 };
             }
         }
         z += run;
@@ -13138,6 +12921,8 @@ struct MemStats {
     overview_budget: u64,
     /// The 18.0 peak counters (`mem::PEAKS`).
     peaks: mem::PeakSnapshot,
+    /// `.emod` arena readout (37.N5c); `None` for a mapped world.
+    arena: Option<emod_native::ArenaReadout>,
 }
 
 /// Installed RAM in bytes (0 = unknown). Lock-free; the frontend picks the stock memory preset
@@ -13159,7 +12944,7 @@ fn mem_stats(state: tauri::State<'_, AppState>) -> MemStats {
                 w.num_bands as u64,
                 w.w_chunks,
                 w.h_chunks,
-                read_world_version(&w.bytes),
+                world_version(w),
             ),
             None => (false, 0, 0, 0, 0, 0, 0),
         };
@@ -13191,6 +12976,7 @@ fn mem_stats(state: tauri::State<'_, AppState>) -> MemStats {
         overview_scanned: ov.map_or(0, |r| r.counters().1),
         overview_budget: ws.overview_budget as u64,
         peaks: mem::PEAKS.snapshot(),
+        arena: ws.world.as_ref().and_then(emod_native::arena_readout),
     }
 }
 
@@ -13238,6 +13024,8 @@ pub fn run() {
             set_quit_guard,
             native_edit_action,
             load_world,
+            emod_worlds::list_emod_worlds,
+            emod_worlds::read_emod_photo,
             get_world_info,
             backup_status,
             fetch_tile,
@@ -13248,6 +13036,7 @@ pub fn run() {
             set_undo_budget,
             set_clipboard_cap,
             set_overview_budget,
+            set_world_cache_budget,
             export_png,
             describe_selection,
             delete_blocks,
@@ -13256,6 +13045,8 @@ pub fn run() {
             paint_blocks,
             fill_connected_face,
             save_world,
+            preflight_save_copy,
+            save_world_copy,
             close_world,
             autosave_world,
             load_autosave,
@@ -13316,13 +13107,8 @@ pub fn run() {
             pick_block,
             set_cursor_lock,
             create_world,
-            create_natural_world,
-            preview_natural_world,
-            create_classic_world,
-            create_tg2_world,
+            preview_world,
             cancel_world_gen,
-            preview_classic_world,
-            preview_tg2_world,
             set_spawn_pos,
             set_player_pos,
             get_player_pos,
@@ -13332,10 +13118,17 @@ pub fn run() {
             get_cursor_block,
             load_eden_template,
             fetch_template_tile,
-            expand_world_from_template,
+            expand_world,
+            worldgen::rebuild::expand_fill,
+            worldgen::ghost::fetch_ghost_tile,
+            worldgen::ghost::set_ghost_pick,
+            worldgen::reset::reset_land,
             cancel_long_op,
             cancel_expand,
-            materialize_flat_chunks,
+            materialize_chunks,
+            worldgen::rebuild::materialize_fill,
+            worldgen::rebuild::output_size_hint,
+            worldgen::rebuild::expand_shape_counts,
             cancel_materialize,
             load_texture_pack,
             load_default_texture_pack,
@@ -13426,7 +13219,7 @@ fn get_records(state: tauri::State<'_, AppState>) -> Result<RecordsInfo, String>
 
 fn records_info(world: &LoadedWorld, adopted: Option<&AdoptedSidecars>) -> RecordsInfo {
     let t = &world.trailer;
-    let bytes = world.file_image().tail.len() as u64;
+    let bytes = world.file_tail().len() as u64;
     let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     RecordsInfo {
         status: if !t.parsed() { "opaque" } else if bytes == 0 { "none" } else { "parsed" },

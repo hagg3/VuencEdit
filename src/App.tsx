@@ -1,5 +1,6 @@
 import { encodeU8 } from "./codec";
 import { polygonMask } from "./drawTools";
+import { DEFAULT_SYMMETRY, axisAt, type SymmetryConfig } from "./symmetry";
 import { createSelectionMover } from "./selectionMover";
 import {
   type WorldMeta,
@@ -20,6 +21,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import MapCanvas, { KEY_ZOOM_STEP, TOOL_LABELS, TOOL_HINTS, TOOL_ICON, TOOL_FAMILY, isSculptTool, type Tool, type ToolFamily, type SelectionBounds, type MapCanvasRef, type MaterializeSelectionBounds } from "./MapCanvas";
 import MaterializeModal from "./MaterializeModal";
+import ExpandModal from "./ExpandModal";
 import GoToModal from "./GoToModal";
 import Sidebar, { type SidebarTab } from "./Sidebar";
 import ToolsWindow from "./windows/ToolsWindow";
@@ -58,8 +60,10 @@ import { setWheelMode } from "./input/wheel";
 import { TOUR_STEPS, TOUR_VERSION, type TourCtx } from "./tour/steps";
 import AboutModal from "./AboutModal";
 import WorldBrowserModal from "./WorldBrowserModal";
+import EmodWorldsModal from "./EmodWorldsModal";
+import EmodWorldList from "./EmodWorldList";
 import UploadModal from "./UploadModal";
-import NewWorldModal from "./NewWorldModal";
+import NewWorldModal from "./newWorld/NewWorldModal";
 import Ribbon, { ribbonHeight, EDEN_TEAL, type RibbonTab, type MapViewMode } from "./Ribbon";
 import { barContext } from "./ribbon/optionsBar";
 import SettingsModal, { loadSettings, saveSettings, MEMORY_PRESETS, DEFAULTS as SETTINGS_DEFAULTS, deviceAwareDefaultMemoryBudget, type AppSettings, type SettingsTab } from "./SettingsModal";
@@ -71,16 +75,17 @@ import { Icon, type IconName } from "./ribbon/icons";
 import {
   SURFACE, BORDER, TEXT, TEXT_DIM, TEXT_LABEL, TEXT_META, TEXT_DANGER, HAIRLINE, TOPBAR_BG,
   ACCENT, FONT, ICON, IS_MAC, RADIUS, SPACE, FOCUS_RING, GRAD_HOVER, GRAD_PRESSED, hexToRgbTriplet,
-  btnBase, TOP_BAR_HEIGHT, TOPBAR_BTN_H, OPTIONS_BAR_H,
+  btnBase, TOP_BAR_HEIGHT, OPTIONS_BAR_H,
 } from "./ribbon/tokens";
 import { dragRegion, setDocumentEdited, setWindowControlsPreview, useWindowChrome } from "./windowChrome";
 import WindowControls from "./ribbon/WindowControls";
 import { ACCENTS, RAMP, armedRecipe } from "./theme/theme";
+import { destroyWindowAndQuit } from "./quitWindow";
 import { v } from "./theme/cssVars";
 import Dialog, { DialogButton } from "./ui/Dialog";
 import { decodeAtlas, tintedSwatch, type AtlasData, clearSwatchCache } from "./texturePack";
 import { blockDisplayName, applyBlockTables, orientBlockToFacing, resolveColor, type BlockTables } from "./blockDefs";
-import { Segmented, Swatch } from "./ribbon/primitives";
+import { Swatch } from "./ribbon/primitives";
 import { SCULPT_USES_PALETTE } from "./ribbon/sculptTools";
 import { isTypingTarget, shouldBlurAfterClick, chunkToWorld } from "./viewportUtils";
 import { createNativeMenu, type NativeMenu } from "./nativeMenu";
@@ -145,14 +150,15 @@ setWindowSnap(loadSettings().snapWindows);
  *  5 hotbar.collapsed (the last two feed `hotbarWindowOpen`/`showHotbarOverlay`, Stage 14.5),
  *  6 lens.open, 7 lensSelOn (the Lens's two session flags, 20.4: they feed `lensWindowOpen`'s
  *  armed state, with `tool`/`clipboard`/`selection`, which already re-render App on every change). */
-/** Send a memory preset's backend-side budgets to Rust: the undo stacks' byte ceiling and the
- *  overview raster's (18.15). Fire-and-forget — both commands clamp, and a failure only means the
- *  backend keeps its Balanced defaults. */
+/** Send a memory preset's backend-side budgets to Rust: the undo stacks' byte ceiling, the
+ *  overview raster's (18.15) and the native `.emod` column cache's cap (37.N5b). Fire-and-forget —
+ *  every command clamps, and a failure only means the backend keeps its Balanced defaults. */
 function pushBackendBudgets(preset: AppSettings["memoryBudget"]): void {
   const p = MEMORY_PRESETS[preset];
   invoke("set_undo_budget", { bytes: p.undoBudgetBytes }).catch(() => {});
   invoke("set_clipboard_cap", { voxels: p.clipboardCapVoxels }).catch(() => {});
   invoke("set_overview_budget", { bytes: p.overviewBudgetBytes }).catch(() => {});
+  invoke("set_world_cache_budget", { bytes: p.worldCacheBytes }).catch(() => {});
 }
 
 function windowLayoutKey(): string {
@@ -221,6 +227,14 @@ const SPLASH_CSS = `
 }
 .spl-row:focus-visible { box-shadow: inset 0 0 0 2px ${FOCUS_RING}; }
 .spl-row[aria-disabled="true"] { opacity: .4; cursor: default; }
+
+.spl-tab {
+  background: none; border: none; padding: 0; margin: 0; cursor: default; outline: none;
+  font: inherit; letter-spacing: inherit; text-transform: inherit; color: ${TEXT_META};
+}
+.spl-tab:hover { color: ${TEXT}; }
+.spl-tab[aria-pressed="true"] { color: ${TEXT_LABEL}; }
+.spl-tab:focus-visible { box-shadow: 0 0 0 2px ${FOCUS_RING}; border-radius: ${RADIUS.sm}px; }
 
 .spl-recent-wrap { position: relative; }
 .spl-recent-wrap .spl-recent { padding-right: ${SPACE.lg + 52}px; }
@@ -526,6 +540,21 @@ function ActiveBlockStatusSeg({
     </StatusSeg>
   );
 }
+
+type ShapeSizeHudHandle = { set: (label: string | null) => void };
+
+// Live W×H / length readout for a line/rect/ellipse drag (Stage 42.4). Leaf with its own state, fed
+// imperatively, so pointer-rate updates never re-render App (same pattern as SelStatusHud).
+const ShapeSizeHud = forwardRef<ShapeSizeHudHandle>((_p, ref) => {
+  const [label, setLabel] = useState<string | null>(null);
+  useImperativeHandle(ref, () => ({ set: setLabel }), []);
+  if (!label) return null;
+  return (
+    <StatusSeg icon="select" color={TEXT_LABEL}>
+      Size <span style={{ color: TEXT_LABEL }}>{label}</span>
+    </StatusSeg>
+  );
+});
 
 type SelStatusHudHandle = { setDrag: (rect: SelectionBounds | null) => void };
 
@@ -1130,6 +1159,9 @@ function App() {
     setShow3dHud(s.show3dHud);
     setShow3dGrid(s.show3dGrid);
     setShowSigns(s.showSigns);
+    setShowBlockGridState(s.showBlockGrid);
+    setShowChunkGridState(s.showChunkGrid);
+    setShowCrosshairState(s.showCrosshair);
     setFloodFillLimit(s.floodFillLimit);
     setBuildReach(s.buildReach);
     setMemoryBudget(s.memoryBudget);
@@ -1171,6 +1203,9 @@ function App() {
     if (cp) mapCanvasRef.current?.centerOn(cp.x, cp.y);
   }, []);
   const [showWorldBrowser, setShowWorldBrowser] = useState(false);
+  const [showEmodWorlds, setShowEmodWorlds] = useState(false);
+  /** Which list the splash's right column shows (37.10). */
+  const [splashPane, setSplashPane] = useState<"recent" | "emod">("recent");
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [showNewWorld, setShowNewWorld] = useState(false);
   const [spawnPos, setSpawnPos] = useState<{ px: number; py: number } | null>(null);
@@ -1187,6 +1222,15 @@ function App() {
   // toggle (View ▸ Layout "Sign Markers"). Persisted as `AppSettings.showSigns` (default on); it
   // no longer re-arms per world load.
   const [showSigns, setShowSigns] = useState(() => loadSettings().showSigns);
+  // Map grids (42.1): persisted like showSigns. The ref lets the global ⌘' handler toggle without a stale closure.
+  const [showBlockGrid, setShowBlockGridState] = useState(() => loadSettings().showBlockGrid);
+  const [showChunkGrid, setShowChunkGridState] = useState(() => loadSettings().showChunkGrid);
+  const [showCrosshair, setShowCrosshairState] = useState(() => loadSettings().showCrosshair);
+  const setShowCrosshair = useCallback((v: boolean) => { setShowCrosshairState(v); saveSettings({ showCrosshair: v }); }, []);
+  const showBlockGridRef = useRef(showBlockGrid);
+  showBlockGridRef.current = showBlockGrid;
+  const setShowBlockGrid = useCallback((v: boolean) => { setShowBlockGridState(v); saveSettings({ showBlockGrid: v }); }, []);
+  const setShowChunkGrid = useCallback((v: boolean) => { setShowChunkGridState(v); saveSettings({ showChunkGrid: v }); }, []);
   const commitShowSigns = useCallback((v: boolean) => { setShowSigns(v); saveSettings({ showSigns: v }); }, []);
   // Bumped whenever `records` is (re)fetched or reset, so the 3D overlay refetches its
   // `get_record_overlay` (27.6b). What *triggers* a refetch after an edit is the backend's own
@@ -1216,11 +1260,15 @@ function App() {
     loadSettings().templatePath
   );
   const [showTemplateOverlay, setShowTemplateOverlay] = useState(false);
+  // Generated-land ghost on the 2D map (40.2): a persisted View toggle, on by default. `ghostEpoch`
+  // tells MapCanvas to drop its ghost tiles after the backend's ghost source changed.
+  const [showGhostLand, setShowGhostLandState] = useState(() => loadSettings().showGhostLand);
+  const setShowGhostLand = useCallback((v: boolean) => { setShowGhostLandState(v); saveSettings({ showGhostLand: v }); }, []);
+  const [ghostEpoch, setGhostEpoch] = useState(0);
+  const setGhostPick = useCallback((seed: number | null) => {
+    invoke("set_ghost_pick", { seed }).then(() => setGhostEpoch(n => n + 1)).catch(() => {});
+  }, []);
   const [showExpandModal, setShowExpandModal] = useState(false);
-  const [expandFullExtent, setExpandFullExtent] = useState(true);
-  const [expandInProgress, setExpandInProgress] = useState(false);
-  const [expandProgress, setExpandProgress] = useState(0);
-  const [expandResult, setExpandResult] = useState<{ chunksAdded: number; totalChunks: number } | null>(null);
 
   // Texture pack state
   const [texturePackPath, setTexturePackPath] = useState<string | null>(() => loadSettings().texturePackPath);
@@ -1468,6 +1516,39 @@ function App() {
   const [rawBounds, setRawBounds] = useState<SelectionBounds | null>(null);
   const rawBoundsRef = useRef<SelectionBounds | null>(null);
   useEffect(() => { rawBoundsRef.current = rawBounds; }, [rawBounds]);
+
+  // Symmetry drawing (42.6): session-only, so it starts off at launch and resets whenever a world opens or closes.
+  const [symmetry, setSymmetry] = useState<SymmetryConfig>(DEFAULT_SYMMETRY);
+  const symmetryRef = useRef(symmetry);
+  symmetryRef.current = symmetry;
+  const symAxisPlacedRef = useRef(false);
+  const hasWorld = world !== null;
+  useEffect(() => { setSymmetry(DEFAULT_SYMMETRY); symAxisPlacedRef.current = false; }, [worldEpoch, hasWorld]);
+  const toggleSymmetry = useCallback(() => {
+    const c = symmetryRef.current;
+    const w = worldRef.current;
+    if (c.on || !w) { setSymmetry({ ...c, on: false }); return; }
+    // First turn-on of the session: put the axis at the view centre (half-block snapped).
+    if (symAxisPlacedRef.current) { setSymmetry({ ...c, on: true }); return; }
+    const vc = mapCanvasRef.current?.viewCenter();
+    const mapW = chunkToWorld(w.width_chunks), mapH = chunkToWorld(w.height_chunks);
+    symAxisPlacedRef.current = true;
+    setSymmetry(axisAt({ ...c, on: true }, vc?.x ?? mapW / 2, vc?.y ?? mapH / 2, mapW, mapH));
+  }, []);
+  const centreSymmetryOnSelection = useCallback(() => {
+    const b = rawBoundsRef.current, w = worldRef.current;
+    if (!b || !w) return;
+    symAxisPlacedRef.current = true;
+    // The selection's centre in world coordinates: its cells run x1..x2 inclusive, so the edge-to-edge middle is (x1 + x2 + 1) / 2.
+    setSymmetry(c => axisAt(c, (b.x1 + b.x2 + 1) / 2, (b.y1 + b.y2 + 1) / 2, chunkToWorld(w.width_chunks), chunkToWorld(w.height_chunks)));
+  }, []);
+  const centreSymmetryOnView = useCallback(() => {
+    const vc = mapCanvasRef.current?.viewCenter(), w = worldRef.current;
+    if (!vc || !w) return;
+    symAxisPlacedRef.current = true;
+    setSymmetry(c => axisAt(c, vc.x, vc.y, chunkToWorld(w.width_chunks), chunkToWorld(w.height_chunks)));
+  }, []);
+  const moveSymmetryAxis = useCallback((cx2: number, cy2: number) => { symAxisPlacedRef.current = true; setSymmetry(c => ({ ...c, cx2, cy2 })); }, []);
   // Non-rectangular selection (magic wand / lasso). The mask itself lives on the Rust WorldState;
   // the frontend only needs to (a) know one is active for UI, and (b) drop it the instant the
   // selection is reshaped by anything other than the wand/lasso. `selectionMaskRectRef` records the
@@ -1486,6 +1567,7 @@ function App() {
   // SelStatusHud leaf instead (no App re-render per pointer-move). See handleSelectDragUpdate below.
   const [dragSelectRect, setDragSelectRect] = useState<SelectionBounds | null>(null);
   const selStatusHudRef = useRef<SelStatusHudHandle>(null);
+  const shapeSizeHudRef = useRef<ShapeSizeHudHandle>(null);
   const marqueeRafRef = useRef<number | null>(null);
   const marqueePendingRef = useRef<SelectionBounds | null>(null);
   const handleSelectDragUpdate = (rect: SelectionBounds | null) => {
@@ -1908,16 +1990,20 @@ function App() {
     }
     // Stage 26.4/26.5: an `.emod` opens through a private `.eden` copy and Save appends back to
     // it; the game itself can't open `.emod`, so say where a playable copy comes from.
-    if (data.container === "emod") {
+    if (data.container === "emod" && !data.unsaved_copy) {
       if (data.emod_damage.length > 0) {
         pushToast(
           `This .emod file has damaged records (${data.emod_damage.length}). What could be read is shown; `
           + "unreadable chunks show as air. Saving keeps the damaged records; Save As makes a clean .eden copy.",
           "error",
         );
+      } else if (data.native) {
+        showToast("Opened an Eden CE world with the experimental native reader. Save writes back to the .emod; use “Save a Copy as .eden…” to make a file for the game.");
       } else {
-        showToast("Opened an Emod world. Save writes back to the .emod; Save As makes a .eden copy for the game.");
+        showToast("Opened an Eden CE world. Save writes back to the .emod; Save As makes a .eden copy for the game.");
       }
+      // 37.N2c: the native open made a real (not cloned) working copy of a big world.
+      if (data.emod_notice) pushToast(data.emod_notice, "info");
     }
     if (path && !opts?.skipRecent) addRecentWorld(path, data.name);
     lastAutosavedEpochRef.current = editEpochRef.current;
@@ -1940,7 +2026,7 @@ function App() {
       applyLoadedWorld(data, path, opts);
       return true;
     } catch (e) {
-      reportError(e);
+      reportExportError(e); // a user Cancel (37.1) is not an error
       return false;
     } finally {
       loadingRef.current = false;
@@ -2733,7 +2819,79 @@ function App() {
     }
   }, [saveCompressed, showToast, pushToast, reportError]);
 
+  /** 37.N4c: "Save a Copy as .eden…" for a native `.emod` session. Writes a `.eden` (or `.zip`) and
+   *  leaves the window on the `.emod`: no `sourcePath`, dirty-state, recents or layout changes. */
+  const saveWorldCopy = useCallback(async (): Promise<boolean> => {
+    if (loadingRef.current || savingRef.current) return false;
+    const chosen = await save({
+      filters: [{ name: "Eden World", extensions: ["eden", "zip"] }],
+      defaultPath: sourcePath?.replace(/\.emod$/i, ".eden") ?? undefined,
+    });
+    if (!chosen) return false;
+    const ext = chosen.slice(chosen.lastIndexOf(".") + 1).toLowerCase();
+    const compressed = ext === "zip";
+    const path = ext === "eden" || compressed ? chosen : `${chosen.replace(/\.emod$/i, "")}.eden`;
+    if (path !== chosen && await invoke<boolean>("path_exists", { path })) {
+      const ok = await confirmDialog(
+        `${path.slice(path.lastIndexOf("/") + 1)} already exists. Overwrite it?`,
+        { title: "Confirm overwrite", kind: "danger", okLabel: "Overwrite" },
+      );
+      if (!ok) return false;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setError(null);
+    try {
+      const pre = await invoke<{ total: number; occupied: number }>("preflight_save_copy");
+      const GIB = 1024 ** 3;
+      if (pre.total > 4 * GIB) {
+        const fmt = (n: number) => `${(n / GIB).toFixed(1)} GB`;
+        const ok = await confirmDialog(
+          `This copy is ${fmt(pre.total)} as a .eden (about ${fmt(pre.occupied)} of that holds data, the rest is empty space). `
+          + "Make sure the drive has room, and note that some file systems and tools can't handle files over 4 GB.",
+          { title: "Large copy", okLabel: "Save Copy" },
+        );
+        if (!ok) return false;
+      }
+      await invoke("save_world_copy", { path, compressed });
+      const name = sourcePath?.split(/[\\/]/).pop() ?? "the .emod";
+      pushToast(`Saved a copy as ${path.split(/[\\/]/).pop()}. You're still editing ${name}.`, "info");
+      sfx.play("save");
+      return true;
+    } catch (e) {
+      if (e !== "Cancelled") reportError(e);
+      return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [sourcePath, pushToast, reportError]);
+
   const saveWorldAs = useCallback(async (): Promise<boolean> => {
+    // 37.N4e: a native `.emod` session (or its recovered copy) saves as a `.emod` only; a `.eden`
+    // is "Save a Copy as .eden…". Every other world keeps the `.eden`/zip picker.
+    if (world?.native) {
+      const picked = await save({
+        filters: [{ name: "Eden CE World", extensions: ["emod"] }],
+        defaultPath: sourcePath ?? (world.name ? `${world.name}.emod` : undefined),
+      });
+      if (!picked) return false;
+      const emodPath = /\.emod$/i.test(picked) ? picked : `${picked}.emod`;
+      if (emodPath !== picked && await invoke<boolean>("path_exists", { path: emodPath })) {
+        const ok = await confirmDialog(
+          `${emodPath.slice(emodPath.lastIndexOf("/") + 1)} already exists. Overwrite it?`,
+          { title: "Confirm overwrite", kind: "danger", okLabel: "Overwrite" },
+        );
+        if (!ok) return false;
+      }
+      const saved = await saveWorld(emodPath);
+      if (saved) {
+        setSourcePath(emodPath);
+        addRecentWorld(emodPath, emodPath.split(/[\\/]/).pop()!.replace(/\.emod$/i, ""));
+        saveWindowLayoutAs(normalizePath(emodPath, IS_WINDOWS)!);
+      }
+      return saved;
+    }
     const chosen = await save({
       filters: [{ name: "Eden World", extensions: ["eden", "zip"] }],
       // An `.emod` source suggests the same name as a `.eden` (never write `.eden` bytes to `.emod`).
@@ -2766,7 +2924,7 @@ function App() {
       saveWindowLayoutAs(normalizePath(finalPath, IS_WINDOWS)!); // the copy inherits the window layout
     }
     return ok;
-  }, [sourcePath, saveWorld, saveCompressed, addRecentWorld]);
+  }, [sourcePath, world?.native, world?.name, saveWorld, saveCompressed, addRecentWorld]);
 
   // 21.15: the root error boundary's Save (RootErrorBoundary.tsx) reaches this after App unmounts.
   // Registered, never cleared: surviving the unmount is the point.
@@ -2789,6 +2947,12 @@ function App() {
     return p ? saveWorld(p) : saveWorldAs();
   }
 
+  /** The ⌘S route for the Materialize/Expand save-first gate (41.7b): true = saved. */
+  const saveForOutput = useCallback(async (): Promise<boolean> => {
+    const p = sourcePathRef.current;
+    return p ? saveWorld(p) : saveWorldAs();
+  }, [saveWorld, saveWorldAs]);
+
   // Upload sends `sourcePath` — the file on disk, not the in-memory world — so unsaved edits
   // would silently upload a stale version. Gate opening the modal on the same `isDirty()` check
   // the close/quit/open-new-world guards use, offering a Save first.
@@ -2797,7 +2961,7 @@ function App() {
     // Stage 26.4: uploads send the file on disk, and the servers take `.eden` only.
     if (sourcePath && /\.emod$/i.test(sourcePath)) {
       const ok = await confirmDialog(
-        "The world servers only accept .eden files. Save a .eden copy of this Emod world first?",
+        "The world servers only accept .eden files. Save a .eden copy of this Eden CE world first?",
         { title: "Save as .eden", icon: "save", okLabel: "Save As…", cancelLabel: "Cancel" },
       );
       if (ok) await saveWorldAs();
@@ -2885,13 +3049,15 @@ function App() {
         }
         if (!(await ensureSavedOrDiscarded())) return;
       }
-      await win.destroy();
+      await destroyWindowAndQuit(win, (armed) => invoke("set_quit_guard", { armed }));
     } finally {
       quitBusyRef.current = false;
     }
   }, [isDirty, reportError]);
   const requestQuitRef = useRef(requestQuit);
   requestQuitRef.current = requestQuit;
+  const pushToastRef = useRef(pushToast);
+  pushToastRef.current = pushToast;
 
   useEffect(() => {
     const win = getCurrentWindow();
@@ -2900,7 +3066,25 @@ function App() {
       void requestQuitRef.current();
     });
     const unQuit = listen("quit-requested", () => { void requestQuitRef.current(); });
-    return () => { unClose.then((f) => f()); unQuit.then((f) => f()); };
+    // 37.N2c: the native `.emod` reader's background verify pass found unreadable chunks (it only
+    // emits when it did, and never after the world was closed or replaced).
+    const unVerify = listen<{ damaged: number }>("emod-verify", (e) => {
+      const n = e.payload.damaged;
+      pushToastRef.current(
+        `${n} chunk${n === 1 ? "" : "s"} in this Eden CE world can't be read and show${n === 1 ? "s" : ""} as air. `
+        + "Nothing was changed; Save As makes a clean .eden copy once saving is available.",
+        "error",
+      );
+    });
+    // 37.N4a (save plan §6.3): the autosave tick found the open `.emod` changed by another program
+    // since it was opened or last saved, so Save would be refused. Sent once per world; the backend
+    // words it for native vs staged sessions.
+    const unChanged = listen<string>("emod-changed-elsewhere", (e) => {
+      pushToastRef.current(e.payload, "error");
+    });
+    return () => {
+      unClose.then((f) => f()); unQuit.then((f) => f()); unVerify.then((f) => f()); unChanged.then((f) => f());
+    };
   }, []);
 
   // Arm the Rust quit guard while a world is open (clean → requestQuit quits at once). Disarmed
@@ -2919,13 +3103,22 @@ function App() {
     try {
       // Base+journal recovery doesn't go through load_world at all — the sidecars aren't a
       // loadable file on their own, so this resolves and replays them directly.
-      const data = await invoke<WorldMeta>("load_autosave");
+      const data = await invoke<WorldMeta | null>("load_autosave");
+      if (!data) {
+        // Stage 37.N4b: a native Eden CE session's autosave whose work is already in its `.emod`
+        // (a crash right after Save). The backend deleted it and loaded nothing.
+        setRecoveryInfo(null);
+        showToast("Nothing to recover: the autosaved work is already in the saved file.");
+        return;
+      }
       // Stage 26.6: an `.emod` autosave recovered as a copy (another program saved the file since)
       // isn't that `.emod` session any more, so it opens unsaved and ⌘S asks for a `.eden` name.
       const src = recoveryInfo.source_path ?? null;
-      const asCopy = data.container !== "emod" && !!src && /\.emod$/i.test(src);
+      const asCopy = data.unsaved_copy || (data.container !== "emod" && !!src && /\.emod$/i.test(src));
       applyLoadedWorld(data, asCopy ? null : src, { skipRecent: true });
-      if (asCopy) showToast("Recovered as an unsaved copy. Use Save As to keep it as a .eden file.");
+      if (asCopy) showToast(data.unsaved_copy
+        ? "Recovered as an unsaved copy. Use Save As to keep it as a .emod file."
+        : "Recovered as an unsaved copy. Use Save As to keep it as a .eden file.");
       // The recovery path above marks the freshly-loaded autosave "clean" (savedEpochRef = current
       // edit epoch), but the in-memory world differs from the file at sourcePath — nothing has
       // actually been saved there yet. Force dirty so the close/quit prompt guards this until a
@@ -2972,7 +3165,7 @@ function App() {
   // When one is up it owns the keyboard, so editor shortcuts must not fire underneath it.
   const confirmOpen = useConfirmOpen();
   const anyModalOpen =
-    showAbout || showSettings || showWorldInfo || showWorldBrowser || showUploadModal ||
+    showAbout || showSettings || showWorldInfo || showWorldBrowser || showEmodWorlds || showUploadModal ||
     showNewWorld || showExpandModal || !!recoveryInfo || prefabNameModal ||
     tourOpen || confirmOpen || showDiagnostics || showMaterializeModal || !!goToFrom || !!longOp;
   const anyModalOpenRef = useRef(false);
@@ -2993,12 +3186,14 @@ function App() {
     "app.new": { run: () => setShowNewWorld(true), enabled: true },
     "app.open": { run: () => { void openFileRef.current(); }, enabled: true },
     "app.download": { run: () => setShowWorldBrowser(true), enabled: true },
+    // No world: the splash has no modal for it, so switch its right pane to the Emod list.
+    "app.emodWorlds": { run: () => setSplashPane("emod"), enabled: true },
     "app.settings": { run: () => setShowSettings(true), enabled: true },
     "app.about": { run: () => setShowAbout(true), enabled: true },
     // No world to close: ⌘W closes the window, as in any Mac app.
     "app.close": { run: quitApp, enabled: true },
     "app.quit": { run: quitApp, enabled: true },
-  } satisfies Partial<Record<CommandId, CommandBinding>>), [quitApp, setShowNewWorld, setShowWorldBrowser, setShowSettings, setShowAbout]);
+  } satisfies Partial<Record<CommandId, CommandBinding>>), [quitApp, setShowNewWorld, setShowWorldBrowser, setSplashPane, setShowSettings, setShowAbout]);
   const menuBinding = useCallback((id: CommandId): CommandBinding | undefined =>
     ribbonBindingsRef.current ? ribbonBindingsRef.current[id] : SPLASH_SAFE.has(id) ? splashBindings[id] : undefined,
   [splashBindings]);
@@ -3330,6 +3525,7 @@ function App() {
       }
       if (k === "d") { e.preventDefault(); setRawBounds(null); }
       if (k === "g" && !e.shiftKey) { e.preventDefault(); openGoTo(); }
+      if (e.key === "'" && !e.shiftKey && !e.altKey) { e.preventDefault(); setShowBlockGrid(!showBlockGridRef.current); }
       // Zoom: ⌘0 fit map, ⌘+/⌘− step, ⌘⇧0 zoom to selection. (⌘= is the unshifted "+" key.)
       if (k === "0" && e.shiftKey) {
         e.preventDefault();
@@ -3421,6 +3617,7 @@ function App() {
   async function loadTemplateFile(path: string) {
     try {
       await invoke<number>("load_eden_template", { path });
+      setGhostEpoch(n => n + 1); // a bundled-map world's ghost comes from the template
       setTemplateLoaded(true);
       setTemplatePath(path);
       setShowTemplateOverlay(true);
@@ -3433,14 +3630,6 @@ function App() {
     if (!selected || Array.isArray(selected)) return;
     await loadTemplateFile(selected);
   }
-
-  // Expand progress event listener
-  useEffect(() => {
-    const unlisten = listen<number>("expand_progress", (e) => {
-      setExpandProgress(e.payload);
-    });
-    return () => { unlisten.then(f => f()); };
-  }, []);
 
   // Shared long-operation progress (audit C6/M14). The backend emits one `long-op` stream for
   // every long command: a `begin` event carrying `label`/`cancellable`, throttled progress events
@@ -3462,30 +3651,6 @@ function App() {
   const cancelLongOp = useCallback(() => {
     if (longOp) void invoke("cancel_long_op", { id: longOp.id });
   }, [longOp]);
-
-  async function runExpand() {
-    const outPath = await save({ filters: [{ name: "Eden World", extensions: ["eden"] }], defaultPath: "world_expanded.eden" });
-    if (!outPath) return;
-    setExpandInProgress(true);
-    setExpandProgress(0);
-    setExpandResult(null);
-    try {
-      const res = await invoke<{ chunks_added: number; total_chunks: number }>("expand_world_from_template", {
-        outputPath: outPath,
-        fullExtent: expandFullExtent,
-      });
-      setExpandResult({ chunksAdded: res.chunks_added, totalChunks: res.total_chunks });
-    } catch (e) {
-      if (String(e) !== "Cancelled") reportError(e);
-    } finally {
-      setExpandInProgress(false);
-      setExpandProgress(100);
-    }
-  }
-
-  function cancelExpand() {
-    invoke("cancel_expand").catch(() => {});
-  }
 
 const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
     setRawBounds(bounds);
@@ -3594,6 +3759,17 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
     }
   }
 
+  /** Insert ▸ Reset Land (40.3): every column of the selection (all z, a lasso's shape honoured)
+   *  back to the land the world's generator makes there, as one undoable edit. */
+  async function resetLand() {
+    if (!rawBounds) return;
+    try {
+      await applyEditResult(await invoke<ArrayBuffer>("reset_land", { ...rawBounds }));
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
   // Stable ref so the keyboard handler (which reads rawBounds via rawBoundsRef, not state) can
   // always call the latest deleteBlocks closure without re-registering on every selection change.
   const deleteBlocksRef = useRef(deleteBlocks);
@@ -3674,6 +3850,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
     const win = getCurrentWindow();
     const unlisten = win.onDragDropEvent((event) => {
       if (event.payload.type !== "drop") return;
+      if (anyModalOpenRef.current) return; // 45.0: a drop must not open a world under an open dialog (stopgap until 49.3)
       if (fileOpBusyRef.current()) {
         showToast("Another load or save is running. Drop the file again when it finishes.");
         return;
@@ -3829,8 +4006,16 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
       // Off in cutaway: the template is a surface map, so overlaying it under a cutaway would put
       // roof-level terrain behind the cave interior you're trying to see.
       showTemplateOverlay={showTemplateOverlay && templateLoaded && viewMode === "topdown"}
+      showGhost={showGhostLand && viewMode === "topdown"}
+      ghostEpoch={ghostEpoch}
+      showBlockGrid={showBlockGrid}
+      showChunkGrid={showChunkGrid}
+      showCrosshair={showCrosshair}
+      symmetry={symmetry}
+      onSymmetryAxisChange={moveSymmetryAxis}
       onMapContextMenu={(wx, wy, x, y) => { sfx.play("menu"); setCtxMenu({ wx, wy, x, y }); }}
       onSelectDragUpdate={handleSelectDragUpdate}
+      onShapeSizeUpdate={(l) => shapeSizeHudRef.current?.set(l)}
       onSelectionCommitted={flashSelection}
       onMoveSelection={nudgeSelection}
       moveWithContents={moveWithContents}
@@ -3926,6 +4111,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
         </StatusSeg>
       )}
       <CursorHud ref={cursorHudRef} />
+      <ShapeSizeHud ref={shapeSizeHudRef} />
       <SelStatusHud ref={selStatusHudRef} selection={selection} zMin={zMin} zMax={zMax} />
       {/* Paste Z — only while the paste tool is armed (§5.11): the elevation offset a click will
           stamp at, independent of the "locked/unlocked" hint segment below it. */}
@@ -4366,8 +4552,21 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           templatePath={templatePath}
           showTemplateOverlay={showTemplateOverlay}
           setShowTemplateOverlay={setShowTemplateOverlay}
+          showGhostLand={showGhostLand}
+          setShowGhostLand={setShowGhostLand}
           showSigns={showSigns}
           setShowSigns={commitShowSigns}
+          showBlockGrid={showBlockGrid}
+          setShowBlockGrid={setShowBlockGrid}
+          showChunkGrid={showChunkGrid}
+          setShowChunkGrid={setShowChunkGrid}
+          showCrosshair={showCrosshair}
+          setShowCrosshair={setShowCrosshair}
+          symmetry={symmetry}
+          setSymmetry={setSymmetry}
+          toggleSymmetry={toggleSymmetry}
+          centreSymmetryOnSelection={centreSymmetryOnSelection}
+          centreSymmetryOnView={centreSymmetryOnView}
           hasSigns={signs.length > 0 || (records?.cmds.length ?? 0) > 0}
           openTemplateFile={openTemplateFile}
           texturePackPath={texturePackPath}
@@ -4446,6 +4645,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           openFileAt={openFileAt}
           saveWorld={saveWorld}
           saveWorldAs={saveWorldAs}
+          saveWorldCopy={saveWorldCopy}
           exportPng={exportPng}
           loadPrefab={loadPrefab}
           showPrefabLibrary={sidebarOpen && sidebarTab === "prefabs"}
@@ -4464,9 +4664,10 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           onNudgeSelection={nudgeSelection}
           setShowNewWorld={setShowNewWorld}
           setShowWorldBrowser={setShowWorldBrowser}
+          setShowEmodWorlds={setShowEmodWorlds}
           setShowUploadModal={requestShowUploadModal}
           setShowExpandModal={setShowExpandModal}
-          setExpandResult={setExpandResult}
+          onResetLand={resetLand}
           closeWorld={closeWorld}
           quitApp={quitApp}
           onBindings={onRibbonBindings}
@@ -4663,6 +4864,12 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
             onOpenWorld={(path) => { setShowWorldBrowser(false); openFileAt(path); }}
           /></PanelBoundary>
         )}
+        {showEmodWorlds && (
+          <PanelBoundary kind="dialog" label="Eden CE worlds" onClose={() => setShowEmodWorlds(false)}><EmodWorldsModal
+            onClose={() => setShowEmodWorlds(false)}
+            onOpenWorld={(path) => { openFileAt(path); }}
+          /></PanelBoundary>
+        )}
         {showUploadModal && (
           <PanelBoundary kind="dialog" label="Upload" onClose={() => setShowUploadModal(false)}><UploadModal
             sourcePath={sourcePath}
@@ -4692,6 +4899,9 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
             world={world}
             bounds={materializeSelection}
             onClose={() => setShowMaterializeModal(false)}
+            onGhostPick={setGhostPick}
+            isDirty={isDirty}
+            saveWorld={saveForOutput}
             onMaterialized={async (path) => {
               if (!(await swapToWorldFile(path, { skipRecent: true }))) return;
               setMaterializeSelection(null);
@@ -4700,57 +4910,11 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           /></PanelBoundary>
         )}
 
-        {/* Expand from Template — on the shared Dialog chrome (it was the last hand-rolled
-            pre-r3 dialog: warm-glass literals, blue buttons, native radios). */}
-        {showExpandModal && (
-          <Dialog
-            size="sm" icon="template" title="Expand from Template"
-            onClose={() => setShowExpandModal(false)} busy={expandInProgress}
-            footer={expandInProgress ? (
-              <DialogButton onClick={cancelExpand}>Cancel</DialogButton>
-            ) : expandResult !== null ? (
-              <DialogButton onClick={() => setShowExpandModal(false)}>Close</DialogButton>
-            ) : (<>
-              <DialogButton onClick={() => setShowExpandModal(false)}>Cancel</DialogButton>
-              <DialogButton variant="primary" onClick={runExpand}>Choose Output File &amp; Expand</DialogButton>
-            </>)}
-          >
-            {!expandInProgress && expandResult === null && (
-              <>
-                <div style={{ fontSize: FONT.body, color: MODAL_TEXT.secondary, marginBottom: 16, lineHeight: 1.5 }}>
-                  Fills missing chunks from Eden.eden into a new file (up to ~1 GB). Your edits are kept.
-                </div>
-                <Segmented
-                  ariaLabel="Expand extent"
-                  value={expandFullExtent ? "full" : "bounds"}
-                  onChange={v => setExpandFullExtent(v === "full")}
-                  options={[
-                    { id: "full", label: "Full world", title: "All 180×180 template chunks (~1 GB)" },
-                    { id: "bounds", label: "Current bounds", title: "Only fill gaps within the world's current extent" },
-                  ]}
-                />
-                <div style={{ fontSize: FONT.label, color: MODAL_TEXT.label, marginTop: 8 }}>
-                  {expandFullExtent ? "180×180 chunks, ~1 GB." : "Only the gaps inside the world's current extent."}
-                </div>
-              </>
-            )}
-            {expandInProgress && (
-              <>
-                <div style={{ fontSize: FONT.body, color: MODAL_TEXT.secondary, marginBottom: 12 }}>
-                  Writing chunks… {expandProgress}%
-                </div>
-                <div style={{ background: RAMP.mbtn1, borderRadius: 4, height: 8, overflow: "hidden" }}>
-                  <div style={{ height: "100%", background: ACCENTS.warm, borderRadius: 4, width: `${expandProgress}%`, transition: "width 0.2s" }} />
-                </div>
-              </>
-            )}
-            {expandResult !== null && !expandInProgress && (
-              <div style={{ fontSize: FONT.tab, color: armedRecipe(ACCENTS.clipboard).text }}>
-                Done. {expandResult.chunksAdded.toLocaleString()} chunks added
-                ({expandResult.totalChunks.toLocaleString()} total).
-              </div>
-            )}
-          </Dialog>
+        {showExpandModal && world && (
+          <PanelBoundary kind="dialog" label="Expand" onClose={() => setShowExpandModal(false)}>
+            <ExpandModal world={world} onClose={() => setShowExpandModal(false)} onGhostPick={setGhostPick}
+              isDirty={isDirty} saveWorld={saveForOutput} />
+          </PanelBoundary>
         )}
 
         {/* Map right-click context menu — a data-driven item list rendered through the generic,
@@ -4926,7 +5090,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
     >
       <style>{SPLASH_CSS}</style>
       {windowChrome.customControls && (
-        <WindowControls style={{ position: "fixed", top: (TOP_BAR_HEIGHT - TOPBAR_BTN_H) / 2, right: 6, zIndex: 10 }} />
+        <WindowControls fixed />
       )}
 
       {/* The launcher is a centred, size-capped card rather than a full-bleed screen: at the
@@ -5003,6 +5167,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           <SplashCommand icon="new" label="New World" onClick={() => setShowNewWorld(true)} disabled={loading} />
           <SplashCommand icon="open" label={loading ? "Loading…" : "Open World…"} onClick={openFile} disabled={loading} />
           <SplashCommand icon="download" label="Browse Worlds…" onClick={() => setShowWorldBrowser(true)} disabled={loading} />
+          <SplashCommand icon="world" label="Eden CE Worlds" onClick={() => setSplashPane("emod")} disabled={loading} />
 
           <div style={{ height: 1, background: BORDER.hairline, margin: `${SPACE.md}px ${SPACE.lg}px` }} />
 
@@ -5044,9 +5209,22 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           padding: `${SPACE.lg * 2}px ${SPACE.lg * 2}px ${SPACE.lg}px`,
           background: "rgba(0,0,0,.16)",
         }}>
-          <SplashCaption>Recent Worlds</SplashCaption>
+          <SplashCaption>
+            <span style={{ display: "flex", gap: SPACE.lg * 2 }}>
+              {([["recent", "Recent Worlds"], ["emod", "Eden CE Worlds"]] as const).map(([k, label]) => (
+                <button
+                  key={k}
+                  className="spl-tab"
+                  aria-pressed={splashPane === k}
+                  onClick={() => setSplashPane(k)}
+                >{label}</button>
+              ))}
+            </span>
+          </SplashCaption>
 
-          {recentWorlds.length === 0 ? (
+          {splashPane === "emod" ? (
+            <EmodWorldList onOpen={(p) => { void openFileAt(p); }} disabled={loading} />
+          ) : recentWorlds.length === 0 ? (
             <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
               <span style={{ color: TEXT_META, fontSize: FONT.tab }}>No recent worlds</span>
             </div>

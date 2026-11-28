@@ -169,7 +169,7 @@ pub(crate) fn test_failed_edit_restores_the_trailer_exactly() {
 /// `records_seq`, and the next save writes the new trailer. Undo puts the old text back.
 #[test]
 pub(crate) fn test_text_only_edit_is_undoable_and_saved() {
-    let mut ws = rec_ws();
+    let mut ws = ws_with_mapped(trailer_world()); // E: ends in a .eden save
     let before = tail(&ws);
     let rseq = ws.dirty.records_seq;
     let r = with_edit(&mut ws, "Edit sign", (0, 0, 0, 0), |w| {
@@ -207,7 +207,7 @@ pub(crate) fn test_text_only_edit_is_undoable_and_saved() {
 pub(crate) fn test_opaque_trailer_never_blocks_an_edit() {
     let mut b = trailer_world();
     b.extend_from_slice(&[1, 2, 3]); // a ragged row: unreadable, kept verbatim
-    let mut ws = ws_with(b);
+    let mut ws = ws_with_mapped(b); // a ragged trailer can't live in an .emod (SIGN_TRAILER is a multiple of 16)
     assert!(!tr(&ws).parsed());
     let before = tail(&ws);
     let rseq = ws.dirty.records_seq;
@@ -331,12 +331,14 @@ pub(crate) fn test_trailer_mutators_stay_in_the_funnel() {
     let mutators = ["add_sign(", "add_cmd(", "insert_sign_at(", "insert_cmd_at(", "remove_sign(", "remove_cmd(",
         "replace_sign(", "replace_cmd(", "set_sign_text(", "set_sign_colour(", "set_cmd_script(", "remove_many(",
         "insert_many(", "mark_saved("];
-    for (name, src) in [("lib.rs", include_str!("../lib.rs")), ("emod.rs", include_str!("../emod.rs")),
+    for (name, src) in [("lib.rs", include_str!("../lib.rs")), ("world.rs", include_str!("../world.rs")), ("emod.rs", include_str!("../emod.rs")),
                         ("signs.rs", include_str!("../signs.rs")), ("journal.rs", include_str!("../journal.rs"))] {
         // Production code only: each file's tests live in its `#[cfg(test)] mod tests`, last.
         let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         let (outside, inside) = match (prod.find(BEGIN), prod.find(END)) {
             (Some(b), Some(e)) => (format!("{}{}", &prod[..b], &prod[e..]), &prod[b..e]),
+            // 37.N1a: the block opens in world.rs and closes in lib.rs (continuation banner there).
+            (Some(b), None) => (prod[..b].to_string(), &prod[b..]),
             _ => (prod.to_string(), ""),
         };
         if name == "lib.rs" {

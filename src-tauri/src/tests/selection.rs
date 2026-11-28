@@ -155,7 +155,7 @@ pub(crate) fn test_terrain_paste_base_matches_paste_terrain() {
     let heights = |lx: usize, ly: usize| 4 + ((lx * 3 + ly * 5) % 11) as i32;
     for (ignore_air, above_surface, offset) in [(true, true, -2), (false, false, -1), (false, true, -3)] {
         let pre_bytes = make_bumpy_world(2, heights);
-        let pre = parse_world_inner(mmap_from_bytes(pre_bytes.clone())).expect("parse");
+        let pre = world_from(pre_bytes.clone());
         let mut ws = ws_with(pre_bytes);
         ws.clipboard = Some(lens_test_clipboard(0));
         let (px, py) = (6, 7);
@@ -1050,11 +1050,13 @@ pub(crate) fn test_hydro_erodes_a_peak() {
 /// safe (§4 "commit inside footprint only").
 #[test]
 pub(crate) fn test_hydro_commit_stays_in_footprint() {
+    // Where chunk (0,0) starts in the world's image (the same in both images below).
+    let c0 = chunk0(ws_with(make_bumpy_world(2, |_, _| 1)).world.as_ref().unwrap());
     // Column's full block+paint byte column (all 64 z levels), single-chunk layout.
     let col_bytes = |bytes: &[u8], lx: usize, ly: usize| -> Vec<u8> {
         let mut v = Vec::with_capacity(128);
         for z in 0..64usize {
-            let off = 4096 + (z / 16) * 8192 + lx * 256 + ly * 16 + (z % 16);
+            let off = c0 + (z / 16) * 8192 + lx * 256 + ly * 16 + (z % 16);
             v.push(bytes[off]);
             v.push(bytes[off + 4096]);
         }
@@ -1066,7 +1068,7 @@ pub(crate) fn test_hydro_commit_stays_in_footprint() {
         15 + (18.0 - 3.0 * d).max(0.0).round() as i32
     };
     let base = make_bumpy_world(2, cone);
-    let before = base.clone();
+    let before = world_bytes(&ws_with(base.clone())); // same layout as `after` (not the raw .eden)
 
     // Footprint bbox is x,y ∈ 5..=11. (2,2) is outside it but well inside the workspace
     // (footprint − 16 .. footprint + 16); (8,8) is the centre and must change.

@@ -17,7 +17,7 @@ import { accentFamily, v } from "../theme/cssVars";
 // ── Geometry ──────────────────────────────────────────────────────────────────
 
 /** Top bar: menu button · undo/redo · tabs · world pill · help · collapse, all in one row. */
-export const TOP_BAR_HEIGHT = 34;
+export const TOP_BAR_HEIGHT = 28;
 /** Fixed — the drag-resize handle is gone (see the plan's §8 deletions). Density D.F (Stage 14.7):
  *  96 = `GROUP_PAD_TOP` 3 + `GROUP_CONTENT_H` 76 + `GROUP_LABEL_H` 15 + `GROUP_PAD_BOTTOM` 2. */
 export const RIBBON_BODY_HEIGHT = 96;
@@ -26,7 +26,7 @@ export const RIBBON_HEIGHT_COLLAPSED = TOP_BAR_HEIGHT;
 
 /**
  * macOS only: `tauri.conf.json`'s `titleBarStyle: "Overlay"` removes the native title bar and
- * floats the traffic lights over our own content at `trafficLightPosition` (12,11) — so the top
+ * floats the traffic lights over our own content at `trafficLightPosition` (12,9) — so the top
  * bar itself doubles as the window's title bar there. Windows is frameless too (its own config,
  * `tauri.windows.conf.json`) and Linux keeps its OS title bar: which platform gets the drag region,
  * this clearance, or our own window controls is decided in one place, `src/windowChrome.ts`.
@@ -86,8 +86,18 @@ export const RIBBON_TRAIL_RESERVE = 64;
  *  which is exactly the kind of 1px mismatch that made the two read as different controls. */
 export const RAIL_W = 15;
 /** Top-bar control height (Undo/Redo/world pill/Help/collapse). Was an undeclared literal `23`. */
-export const TOPBAR_BTN_H = 24;
+export const TOPBAR_BTN_H = 22;
 
+/** Tab faces (Stage 36.1): the selected tab sits flush with the body with 4 px headroom; idle tabs
+ *  are a shorter 20 px face lifted 2 px, so they read as recessed behind the selected one. */
+export const TAB_H_SELECTED = TOP_BAR_HEIGHT - 4;
+export const TAB_H_IDLE = 20;
+export const TAB_IDLE_LIFT = 2;
+
+// Density guard (Stage 36.1): the top bar must not creep back up, and a button needs 3 px above and below.
+if (TOP_BAR_HEIGHT > 28 || TOPBAR_BTN_H + 6 > TOP_BAR_HEIGHT) {
+  throw new Error("ribbon/tokens: top bar is 28 px and its buttons need 3 px above and below");
+}
 // Compile-time-ish sanity: keeps the two ways of deriving the body height from drifting.
 if (GROUP_PAD_TOP + GROUP_CONTENT_H + GROUP_LABEL_H + GROUP_PAD_BOTTOM !== RIBBON_BODY_HEIGHT) {
   throw new Error("ribbon/tokens: body height does not equal pad + content + label");

@@ -83,7 +83,7 @@ pub(crate) fn test_write_world_file_round_trips_boundary_chunk_coords() {
     let bytes = fs::read(&path).expect("read back failed");
     let _ = fs::remove_file(&path);
 
-    let world = parse_world_inner(mmap_from_bytes(bytes)).expect("parse failed");
+    let world = mapped_world_from(bytes);
     assert_eq!(world.chunk_map.len(), 2);
     assert_eq!(world.chunk_map.get(&(32766, 4096)), Some(&192),
         "the first chunk must land at exactly byte 192 (the real header size)");
@@ -114,6 +114,16 @@ pub(crate) fn test_parse_rejects_negative_chunk_coords_the_game_cannot_index() {
         "a negative chunk X is unaddressable in-game (twoToOne returns 0) and must be rejected");
 }
 
+/// A directory that starts exactly at EOF is a world with no stored columns (an Eden CE Classic world
+/// nothing was built in): refused, but with a message that says so, not "corrupt".
+#[test]
+pub(crate) fn test_parse_empty_directory_says_no_stored_terrain() {
+    let mut bytes = vec![0u8; 24192];
+    bytes[32..40].copy_from_slice(&24192u64.to_le_bytes());
+    let err = parse_world_inner(mmap_from_bytes(bytes)).err().expect("must refuse");
+    assert!(err.contains("no stored terrain"), "{err}");
+}
+
 /// §5.1.2 — an entry whose chunk would run past EOF is excluded from `chunk_map` rather than
 /// admitted and left to produce out-of-bounds (silently-air) reads later.
 #[test]
@@ -122,7 +132,7 @@ pub(crate) fn test_parse_rejects_entry_running_past_eof() {
     let dir_off = HEADER + 2 * 32768;
     let len = b.len() as u64;
     set_entry_offset(&mut b, dir_off, 1, len - 1000); // 1000 bytes of a 32768-byte chunk
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert!(world.chunk_map.contains_key(&(0, 0)), "the valid chunk must load");
     assert!(!world.chunk_map.contains_key(&(1, 0)), "an entry running past EOF must be dropped");
 }
@@ -139,7 +149,7 @@ pub(crate) fn test_parse_rejects_short_tail_entry_on_256z_world() {
     assert!(off + 32768 <= len, "fixture must pass the old hardcoded 32 KB guard");
     assert!(off + 131072 > len, "fixture must fail the correct chunk_size guard");
     set_entry_offset(&mut b, dir_off, 1, off);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.chunk_size, 131072);
     assert!(world.chunk_map.contains_key(&(0, 0)), "the valid chunk must load");
     assert!(!world.chunk_map.contains_key(&(1, 0)),
@@ -151,8 +161,7 @@ pub(crate) fn test_parse_rejects_short_tail_entry_on_256z_world() {
 /// to Pass A's `u64` offsets. Two chunks 32768 B apart must still resolve to a 4-band 64z world.
 #[test]
 pub(crate) fn test_parse_min_gap_fallback_detects_64z() {
-    let world = parse_world_inner(mmap_from_bytes(make_multi_chunk_world(2, 32768, 0)))
-        .expect("parse failed");
+    let world = mapped_world_from(make_multi_chunk_world(2, 32768, 0));
     assert_eq!(world.chunk_size, 32768, "min-gap 32768 must detect a 64z world");
     assert_eq!(world.num_bands, 4);
     assert_eq!(world.chunk_map.len(), 2);
@@ -162,8 +171,7 @@ pub(crate) fn test_parse_min_gap_fallback_detects_64z() {
 /// still resolve to a 16-band 256z world.
 #[test]
 pub(crate) fn test_parse_min_gap_fallback_detects_256z() {
-    let world = parse_world_inner(mmap_from_bytes(make_multi_chunk_world(2, 131072, 0)))
-        .expect("parse failed");
+    let world = mapped_world_from(make_multi_chunk_world(2, 131072, 0));
     assert_eq!(world.chunk_size, 131072, "min-gap 131072 must detect a 256z world");
     assert_eq!(world.num_bands, 16);
     assert_eq!(world.chunk_map.len(), 2);
@@ -219,7 +227,7 @@ pub(crate) fn set_entry_coords(b: &mut [u8], dir_off: usize, i: usize, cx: i32, 
 #[test]
 pub(crate) fn test_parse_ignores_post_directory_sign_trailer() {
     let b = make_world_with_sign_trailer(2, 32768, 0, &QUARRY_SIGN_TRAILER);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.chunk_map.len(), 2, "only the two real chunks may be admitted");
     assert_eq!(world.w_chunks, 2, "the trailer's bogus X=-1 rows must not widen the bbox");
     assert_eq!(world.h_chunks, 1);
@@ -232,7 +240,7 @@ pub(crate) fn test_parse_ignores_post_directory_sign_trailer() {
 #[test]
 pub(crate) fn test_parse_preserves_sign_trailer_bytes() {
     let b = make_world_with_sign_trailer(2, 32768, 0, &QUARRY_SIGN_TRAILER);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.trailer_bytes(), QUARRY_SIGN_TRAILER);
 }
 
@@ -244,7 +252,7 @@ pub(crate) fn test_parse_min_gap_fallback_ignores_sign_trailer_offsets() {
     // version 0 forces the min-gap fallback; two real chunks 131072 B apart should read 256z
     // regardless of the trailer rows' tiny (0- and 132-byte) fake offsets.
     let b = make_world_with_sign_trailer(2, 131072, 0, &QUARRY_SIGN_TRAILER);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.chunk_size, 131072, "the trailer's fake offsets must not poison min-gap");
     assert_eq!(world.chunk_map.len(), 2);
 }
@@ -256,7 +264,7 @@ pub(crate) fn test_parse_drops_interior_out_of_range_entry() {
     let mut b = make_multi_chunk_world(3, 32768, 0);
     let dir_off = HEADER + 3 * 32768;
     set_entry_coords(&mut b, dir_off, 1, -1, 999); // middle entry, not the trailing one
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.chunk_map.len(), 2, "chunks 0 and 2 must still load");
     assert!(world.chunk_map.contains_key(&(0, 0)));
     assert!(world.chunk_map.contains_key(&(2, 0)));
@@ -272,14 +280,14 @@ pub(crate) fn test_parse_drops_entry_pointing_into_header() {
     let mut b = make_multi_chunk_world(2, 32768, 0);
     let dir_off = HEADER + 2 * 32768;
     set_entry_offset(&mut b, dir_off, 1, 0); // in-range coord, but offset 0 < 192
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert!(world.chunk_map.contains_key(&(0, 0)));
     assert!(!world.chunk_map.contains_key(&(1, 0)),
         "an entry whose offset lands inside the header must be rejected");
 }
 
 /// The template-directory reader (1f) must apply the same coordinate gate as the world reader,
-/// so a corrupt/foreign row in `Eden.eden` can't make `expand_world_from_template` write a
+/// so a corrupt/foreign row in `Eden.eden` can't make `expand_world` write a
 /// garbage-RLE chunk at an unaddressable coordinate.
 #[test]
 pub(crate) fn test_template_dir_skips_out_of_range_entries() {
@@ -303,31 +311,27 @@ pub(crate) fn test_template_dir_skips_out_of_range_entries() {
 }
 
 /// Full round trip: a world carrying the real quarry sign trailer, materialized to a sibling
-/// file, must reload with that trailer intact — proving `materialize_flat_chunks_inner` re-emits
+/// file, must reload with that trailer intact — proving Materialize's writer (`worldgen::rebuild`) re-emits
 /// it instead of silently dropping the world's inline sign data (1g).
 #[test]
 pub(crate) fn test_materialize_preserves_post_directory_trailer() {
     let b = make_world_with_sign_trailer(1, 32768, 0, &QUARRY_SIGN_TRAILER);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = world_from(b);
     let chunk_size = world.chunk_size;
-    let header = world.bytes[..192.min(world.bytes.len())].to_vec();
-    let (coords, src) = materialize_src(&world);
     let params = FlatChunkParams { chunk_size, stone_depth: 1, dirt_depth: 2, surface_z: 4 };
     let out_path = std::env::temp_dir()
         .join(format!("vuencedit_materialize_trailer_test_{}.eden", std::process::id()));
-    materialize_flat_chunks_inner(
-        out_path.to_str().unwrap(), chunk_size, &header, &coords, src, &[], &params,
-        &world.trailer_bytes(), &[], || false, |_, _| {},
-    ).expect("materialize must succeed");
+    crate::worldgen::rebuild::materialize(out_path.to_str().unwrap(), &world, &[], &params, || false, |_, _, _| {})
+        .expect("materialize must succeed");
     let out_bytes = fs::read(&out_path).expect("read output");
     let _ = fs::remove_file(&out_path);
-    let reloaded = parse_world_inner(mmap_from_bytes(out_bytes)).expect("output must parse");
+    let reloaded = world_from(out_bytes);
     assert_eq!(reloaded.trailer_bytes(), QUARRY_SIGN_TRAILER);
 }
 
 /// 27.1: the adder specimen's post-directory trailer (80,480 B: `CMB1` then `SGN1`, to EOF)
 /// must survive a normal save *and* both rebuilding writers. It used to be captured capped at
-/// 64 KiB, so `expand_world_inner` and `materialize_flat_chunks_inner` wrote a truncated
+/// 64 KiB, so the old expand and materialize writers wrote a truncated
 /// trailer (data loss). The specimen is private; the test skips when it's absent.
 #[test]
 pub(crate) fn test_adder_trailer_survives_save_expand_and_materialize() {
@@ -357,7 +361,7 @@ pub(crate) fn test_adder_trailer_survives_save_expand_and_materialize() {
         let _ = fs::remove_file(out);
         assert!(bytes.len() >= ADDER_TRAILER_LEN && &bytes[bytes.len() - ADDER_TRAILER_LEN..] == expected,
             "{what}: the file must end with the full 80,480-byte trailer");
-        let reloaded = parse_world_inner(mmap_from_bytes(bytes)).expect("output must parse");
+        let reloaded = world_from(bytes);
         assert_eq!(reloaded.trailer_bytes(), expected, "{what}: trailer reloads intact");
         assert_eq!(reloaded.chunk_map.len(), world.chunk_map.len(), "{what}: chunks kept");
     };
@@ -367,22 +371,16 @@ pub(crate) fn test_adder_trailer_survives_save_expand_and_materialize() {
     save_world_inner(&world, out.to_str().unwrap(), false).expect("save");
     check(&out, "save");
 
-    // Template expand with an empty template: only the rebuild path runs.
+    // Expand with an empty template (a seed-0 world, so the template fill): only the rebuild path runs.
     let out = tmp("expand");
-    expand_world_inner(out.to_str().unwrap(), &world, &[], &FxHashMap::default(), false,
-        || false, |_| {}).expect("expand");
+    crate::worldgen::rebuild::expand(out.to_str().unwrap(), &world, Some((&[], &FxHashMap::default())), crate::worldgen::rebuild::ExpandShape::Holes,
+        || false, |_, _, _| {}).expect("expand");
     check(&out, "expand");
 
     // Materialize with nothing to add: same.
     let out = tmp("materialize");
-    let header = world.bytes[..192].to_vec();
-    let (coords, src) = materialize_src(&world);
     let params = FlatChunkParams { chunk_size: world.chunk_size, stone_depth: 1, dirt_depth: 2, surface_z: 4 };
-    let (cb_start, cb_end) = creature_block_range(&world);
-    materialize_flat_chunks_inner(
-        out.to_str().unwrap(), world.chunk_size, &header, &coords, src, &[], &params,
-        &world.trailer_bytes(), &world.bytes[cb_start..cb_end], || false, |_, _| {},
-    ).expect("materialize");
+    crate::worldgen::rebuild::materialize(out.to_str().unwrap(), &world, &[], &params, || false, |_, _, _| {}).expect("materialize");
     check(&out, "materialize");
 }
 
@@ -410,7 +408,7 @@ pub(crate) fn make_single_chunk_world_with_gap(chunk_size: usize, gap: usize, ve
 #[test]
 pub(crate) fn test_creature_gap_detects_256z_on_legacy_version() {
     let b = make_single_chunk_world_with_gap(131072, 24_000, 2); // 400 slots, the max
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.chunk_size, 131072);
     assert_eq!(world.num_bands, 16);
 }
@@ -419,7 +417,7 @@ pub(crate) fn test_creature_gap_detects_256z_on_legacy_version() {
 #[test]
 pub(crate) fn test_creature_gap_detects_64z_with_200_slots() {
     let b = make_single_chunk_world_with_gap(32768, 12_000, 0);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.chunk_size, 32768);
     assert_eq!(world.num_bands, 4);
 }
@@ -442,7 +440,7 @@ pub(crate) fn test_creature_gap_falls_back_to_min_gap_when_neither_matches() {
         b[dst..dst + 16].copy_from_slice(&encode_dir_entry(cx, cy, off));
     }
     b[32..40].copy_from_slice(&(new_dir_off as u64).to_le_bytes());
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     assert_eq!(world.chunk_size, 131072, "min-gap fallback must still resolve this correctly");
 }
 
@@ -471,7 +469,7 @@ pub(crate) fn make_world_with_creature_block(n: usize, chunk_size: usize, creatu
 pub(crate) fn test_creature_block_range_detects_reserved_gap() {
     let creature_bytes: Vec<u8> = (0..120u8).cycle().take(180).collect(); // 3 slots × 60 B
     let b = make_world_with_creature_block(1, 32768, &creature_bytes);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     let (start, end) = creature_block_range(&world);
     assert_eq!(end - start, creature_bytes.len());
     assert_eq!(&world.bytes[start..end], &creature_bytes[..]);
@@ -482,35 +480,29 @@ pub(crate) fn test_creature_block_range_detects_reserved_gap() {
 #[test]
 pub(crate) fn test_creature_block_range_empty_when_no_gap() {
     let b = make_multi_chunk_world(2, 131072, 5);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = mapped_world_from(b);
     let (start, end) = creature_block_range(&world);
     assert_eq!(start, end, "no gap between last chunk and directory");
 }
 
-/// `materialize_flat_chunks_inner` must re-emit the source world's creature block verbatim,
+/// Materialize's writer (`worldgen::rebuild`) must re-emit the source world's creature block verbatim,
 /// directly before the new directory — mirroring `test_materialize_preserves_post_directory_trailer`
-/// on the other side of the directory. Before this fix the two rebuilding writers silently
+/// on the other side of the directory. Before this fix the two old rebuilding writers silently
 /// dropped this reserved space, closing the gap between the last chunk and the directory.
 #[test]
 pub(crate) fn test_materialize_preserves_creature_block() {
     let creature_bytes: Vec<u8> = (0..255u8).cycle().take(600).collect(); // 10 slots × 60 B
     let b = make_world_with_creature_block(1, 32768, &creature_bytes);
-    let world = parse_world_inner(mmap_from_bytes(b)).expect("parse failed");
+    let world = world_from(b);
     let chunk_size = world.chunk_size;
-    let header = world.bytes[..192.min(world.bytes.len())].to_vec();
-    let (coords, src) = materialize_src(&world);
     let params = FlatChunkParams { chunk_size, stone_depth: 1, dirt_depth: 2, surface_z: 4 };
-    let (cb_start, cb_end) = creature_block_range(&world);
-    let creature_block = world.bytes[cb_start..cb_end].to_vec();
     let out_path = std::env::temp_dir()
         .join(format!("vuencedit_materialize_creature_test_{}.eden", std::process::id()));
-    materialize_flat_chunks_inner(
-        out_path.to_str().unwrap(), chunk_size, &header, &coords, src, &[], &params,
-        &[], &creature_block, || false, |_, _| {},
-    ).expect("materialize must succeed");
+    crate::worldgen::rebuild::materialize(out_path.to_str().unwrap(), &world, &[], &params, || false, |_, _, _| {})
+        .expect("materialize must succeed");
     let out_bytes = fs::read(&out_path).expect("read output");
     let _ = fs::remove_file(&out_path);
-    let reloaded = parse_world_inner(mmap_from_bytes(out_bytes)).expect("output must parse");
+    let reloaded = world_from(out_bytes);
     let (rs, re) = creature_block_range(&reloaded);
     assert_eq!(&reloaded.bytes[rs..re], &creature_bytes[..], "creature block must survive materialize");
 }
@@ -578,8 +570,7 @@ pub(crate) fn make_short_span_world() -> Vec<u8> {
 #[test]
 pub(crate) fn test_short_chunk_span_clamps_writes() {
     const SHORT: usize = 107_072;
-    let mut world = parse_world_inner(mmap_from_bytes(make_short_span_world()))
-        .expect("parse failed");
+    let mut world = mapped_world_from(make_short_span_world());
     assert_eq!(world.chunk_size, 131072);
     assert_eq!(world.span_of(0, 0), SHORT, "the truncated chunk owns only up to its successor");
     assert_eq!(world.span_of(1, 0), 131072, "the last chunk still runs to the directory");
@@ -610,7 +601,7 @@ pub(crate) fn test_short_chunk_span_clamps_writes() {
 #[test]
 pub(crate) fn test_column_bulk_matches_scalar_band_crossing() {
     let base = make_multi_chunk_world(1, 131072, 5);
-    let mut world = parse_world_inner(mmap_from_bytes(base.clone())).expect("parse failed");
+    let mut world = world_from(base.clone());
     assert_eq!(world.num_bands, 16, "256z world for a real band boundary at z=16");
 
     // Scribble a distinct (type, paint) at every z in a column spanning two bands (10..=25
@@ -634,15 +625,15 @@ pub(crate) fn test_column_bulk_matches_scalar_band_crossing() {
 
     // Write side: bulk-write a band-crossing run to a fresh column and diff the resulting bytes
     // against an independently-parsed world written the old (scalar) way.
-    let mut bulk_world = parse_world_inner(mmap_from_bytes(base.clone())).expect("parse failed");
-    let mut scalar_world = parse_world_inner(mmap_from_bytes(base)).expect("parse failed");
+    let mut bulk_world = world_from(base.clone());
+    let mut scalar_world = world_from(base);
     let pattern_bt: Vec<u8> = (0..20).map(|i| (i * 11 % 250 + 1) as u8).collect();
     let pattern_paint: Vec<u8> = (0..20).map(|i| (i * 5 % 52 + 1) as u8).collect();
     for (i, (&bt, &pt)) in pattern_bt.iter().zip(pattern_paint.iter()).enumerate() {
         set_block_abs(&mut scalar_world, 7, 7, 8 + i as i32, bt, pt);
     }
     write_column_bulk(&mut bulk_world, 7, 7, 8, 20, &pattern_bt, &pattern_paint);
-    assert_eq!(&bulk_world.bytes[..], &scalar_world.bytes[..],
+    assert!(bulk_world.bytes.to_vec() == scalar_world.bytes.to_vec(),
         "bulk write must match the scalar set_block_abs loop byte-for-byte");
 }
 
@@ -652,8 +643,7 @@ pub(crate) fn test_column_bulk_matches_scalar_band_crossing() {
 #[test]
 pub(crate) fn test_column_bulk_respects_short_chunk_span() {
     const SHORT: usize = 107_072;
-    let mut world = parse_world_inner(mmap_from_bytes(make_short_span_world()))
-        .expect("parse failed");
+    let mut world = mapped_world_from(make_short_span_world());
     let neighbour_before = world.bytes[HEADER + SHORT..HEADER + SHORT + 24_000].to_vec();
 
     // z=250 (band 15) starts past the short span for chunk (0,0); a bulk write covering it
@@ -679,8 +669,7 @@ pub(crate) fn test_column_bulk_respects_short_chunk_span() {
 #[test]
 pub(crate) fn test_snapshot_uses_real_chunk_span() {
     const SHORT: usize = 107_072;
-    let world = parse_world_inner(mmap_from_bytes(make_short_span_world()))
-        .expect("parse failed");
+    let world = mapped_world_from(make_short_span_world());
     let snaps = snapshot_chunks_full(&world, &[(0, 0), (1, 0)], None);
     let short = snaps.iter().find(|&(cx, cy, _, _)| (*cx, *cy) == (0, 0)).unwrap();
     let full  = snaps.iter().find(|&(cx, cy, _, _)| (*cx, *cy) == (1, 0)).unwrap();
@@ -695,7 +684,7 @@ pub(crate) fn test_save_round_trip() {
     let original = make_test_world();
 
     // ── parse ──────────────────────────────────────────────────────────
-    let mut world = parse_world_inner(mmap_from_bytes(original.clone())).expect("parse failed");
+    let mut world = mapped_world_from(original.clone());
     assert_eq!(world.w_chunks, 1);
     assert_eq!(world.h_chunks, 1);
 
@@ -725,7 +714,7 @@ pub(crate) fn test_save_round_trip() {
 
     // ── reload saved file ───────────────────────────────────────────────
     let saved_bytes = fs::read(&tmp).expect("read back failed");
-    let world2 = parse_world_inner(mmap_from_bytes(saved_bytes.clone())).expect("re-parse failed");
+    let world2 = mapped_world_from(saved_bytes.clone());
 
     // Deleted column reads as air
     assert_eq!(world2.bytes[blk(3, 5,  0)], 0, "Wood air after reload");
@@ -756,10 +745,11 @@ pub(crate) fn test_save_round_trip() {
 /// uniformly-filled chunk (the ⌘A-fill shape) is the case that has to compress hard.
 #[test]
 pub(crate) fn test_full_delta_is_deflated_and_round_trips() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
+    let c0 = chunk0(&world);
     let pre_full = snapshot_chunks_full(&world, &[(0, 0)], None);
     let original = pre_full[0].3.clone();
-    for b in world.bytes[HEADER..HEADER + 32768].iter_mut() { *b = 0x2A; } // "fill with Stone"
+    for b in world.bytes[c0..c0 + 32768].iter_mut() { *b = 0x2A; } // "fill with Stone"
     let snap = diff_chunk(&world, 0, 0, pre_full[0].2, &pre_full[0].3).expect("dense change diffs");
     let raw_bytes = chunk_snapshot_bytes(&snap);
 
@@ -776,7 +766,7 @@ pub(crate) fn test_full_delta_is_deflated_and_round_trips() {
 
     // …and undo still restores the chunk byte-for-byte through the compressed form.
     restore_and_invert(&mut world, &entry);
-    assert_eq!(&world.bytes[HEADER..HEADER + 32768], &original[..],
+    assert_eq!(&world.bytes[c0..c0 + 32768], &original[..],
                "inflating a FullZ delta must restore the exact pre-edit bytes");
 }
 
@@ -806,12 +796,13 @@ pub(crate) fn test_incompressible_delta_stays_uncompressed() {
 #[test]
 pub(crate) fn test_oversized_undo_entry_drops_history() {
     let mut ws = ws_with(make_test_world());
+    let c0 = chunk0(ws.world.as_ref().unwrap());
     let rect = (0, 0, 15, 15);
     // A first edit establishes some history to lose — and fills the chunk with noise, so the next
     // edit's pre-image is incompressible (a zero pre-image would deflate to almost nothing).
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     with_edit(&mut ws, "first", rect, |w| {
-        for i in HEADER..HEADER + 32768 {
+        for i in c0..c0 + 32768 {
             seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
             w.set_byte(i, (seed >> 24) as u8 | 1);
         }
@@ -823,13 +814,13 @@ pub(crate) fn test_oversized_undo_entry_drops_history() {
     // but its ~32 KiB incompressible delta can't fit the budget.
     ws.undo_budget = 8192;
     let r = with_edit(&mut ws, "huge", rect, |w| {
-        for i in HEADER..HEADER + 32768 { w.set_byte(i, 0x2A); }
+        for i in c0..c0 + 32768 { w.set_byte(i, 0x2A); }
         Ok(())
     }).expect("edit itself still applies");
     assert!(r.undo_dropped, "an over-budget edit must report that its undo was dropped");
     assert_eq!(r.undo_depth, 0, "…and the whole stack goes with it");
     assert!(ws.undo_stack.is_empty() && ws.redo_stack.is_empty());
     assert_eq!(ws.undo_bytes, 0, "the byte counter must be cleared with the stack");
-    assert_eq!(ws.world.as_ref().unwrap().bytes[blk(1, 1, 0)], 0x2A, "the edit itself is not rolled back");
+    assert_eq!(ws.world.as_ref().unwrap().bytes[at(ws.world.as_ref().unwrap(), blk(1, 1, 0))], 0x2A, "the edit itself is not rolled back");
 }
 

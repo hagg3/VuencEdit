@@ -12,6 +12,7 @@ import type { Tool } from "../MapCanvas";
 import type { PickerKind } from "../ribbon/context";
 import type { CommandId } from "./meta";
 import type { CommandBinding } from "./types";
+import { drawSymmetryApplies } from "../ribbon/optionsBar";
 
 /** Ribbon-shell state that used to live inside a single tab and that a binding needs. */
 export interface RibbonUiState {
@@ -48,6 +49,8 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
   const choose = <T,>(cur: T, v: T, set: (v: T) => void, enabled: true | string = true): CommandBinding =>
     ({ run: () => set(v), armed: cur === v, enabled });
   const act = (run: () => void, enabled: true | string = true): CommandBinding => ({ run, enabled });
+  /** Symmetry applies to the freehand and shape tools; fill, eyedropper and sculpt are excluded. */
+  const symOk: true | string = drawSymmetryApplies(p.tool) ? true : "Symmetry applies to the draw and shape tools";
   /** Settings/menus: ⌘K reveals them; `run` is never called but must exist. */
   const reveal: CommandBinding = { run: () => {}, enabled: true };
   // Baked shadows: GPU Shadows overrides them (the backend forces them off), and the style pair is
@@ -82,8 +85,11 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "app.open": act(() => p.openFile()),
     "app.goto": act(() => p.onGoTo()),
     "app.download": act(() => p.setShowWorldBrowser(true)),
+    "app.emodWorlds": act(() => p.setShowEmodWorlds(true)),
     "app.save": act(() => { if (p.sourcePath) p.saveWorld(p.sourcePath); else p.saveWorldAs(); }, p.saving ? "Saving…" : true),
     "app.saveAs": act(() => p.saveWorldAs(), p.saving ? "Saving…" : true),
+    "app.saveCopy": act(() => p.saveWorldCopy(),
+      !p.world?.native ? "For Eden CE worlds opened with the native reader" : p.saving ? "Saving…" : true),
     "app.exportPng": act(() => p.exportPng(), p.longOpKind ? "Another long operation is running" : true),
     "app.upload": act(() => p.setShowUploadModal(true)),
     "app.properties": act(() => p.onShowWorldInfo()),
@@ -163,6 +169,10 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "draw.brush.shape": reveal,
     "draw.options.filled": reveal,
     "draw.options.height": reveal,
+    "draw.symmetry.toggle": { ...flip(p.symmetry.on, p.toggleSymmetry, symOk) },
+    "draw.symmetry.mode": { ...reveal, enabled: symOk },
+    "draw.symmetry.centreSelection": act(() => p.centreSymmetryOnSelection(), !symOk ? symOk : hasSel ? true : NO_SEL),
+    "draw.symmetry.centreView": act(() => p.centreSymmetryOnView(), symOk),
     "draw.mask.toggle": flip(p.maskEnabled, p.setMaskEnabled),
     "draw.block.pick": picker("block-draw", "draw.block.pick"),
 
@@ -244,8 +254,12 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
         : p.materializeSelection ? true : "Drag a selection in the map first",
       titleOverride: "Turn the selected chunk space into real terrain",
     },
-    "insert.extent.expand": act(() => { p.setShowExpandModal(true); p.setExpandResult(null); },
-      p.templateLoaded ? true : "Load the Eden.eden template first (View ▸ Template)"),
+    // Always available: a Classic world generates its own land (39.2), any other world fills from
+    // Eden.eden or a seed picked in the dialog (39.4). A void world opens too, so the dialog can say
+    // why it's refused.
+    "insert.extent.expand": act(() => p.setShowExpandModal(true)),
+    // An undoable edit like a sculpt (40.3): no confirm dialog.
+    "insert.extent.resetLand": act(() => p.onResetLand(), sel),
 
     // ── View ─────────────────────────────────────────────────────────────────────────────────
     "view.mapview.topdown": choose(p.viewMode, "topdown", p.setViewMode),
@@ -276,7 +290,11 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
       run: () => p.setShowSigns(!p.showSigns), armed: p.showSigns && p.hasSigns,
       enabled: p.hasSigns ? true : "This world has no signs. Signs can only be placed in the game.",
     },
+    "view.guides.blockGrid": flip(p.showBlockGrid, p.setShowBlockGrid),
+    "view.guides.chunkGrid": flip(p.showChunkGrid, p.setShowChunkGrid),
+    "view.guides.crosshair": flip(p.showCrosshair, p.setShowCrosshair),
     "view.template.load": { ...act(() => p.openTemplateFile()), labelOverride: p.templateLoaded ? "Change Template…" : undefined, shortOverride: p.templateLoaded ? "Change…" : undefined },
+    "view.template.ghost": flip(p.showGhostLand, p.setShowGhostLand),
     "view.template.overlay": {
       ...flip(p.showTemplateOverlay, p.setShowTemplateOverlay, p.templateLoaded ? true : "Load the template first"),
       labelOverride: p.showTemplateOverlay ? "Overlay" : undefined,

@@ -1,6 +1,6 @@
 /**
  * The ribbon's top bar: application-menu button · Undo/Redo · tab strip · world pill · Help ·
- * collapse. One row, 34px, matching the mockup.
+ * collapse. One row, 28px (Stage 36.1).
  *
  * Tabs are real tabs — `role="tablist"` with arrow-key navigation. The selected tab's bottom stop
  * is exactly `SURFACE.body`'s top stop, so it *merges* into the ribbon body rather than floating
@@ -15,6 +15,7 @@ import type { RibbonTab } from "./props";
 import {
   BORDER, CTX_ACCENT, FONT, HAIRLINE, ICON, MOD,
   RADIUS, SHIFT,
+  TAB_H_IDLE, TAB_H_SELECTED, TAB_IDLE_LIFT,
   TEXT, TEXT_DIM, TEXT_LABEL, TOPBAR_BTN_H, TOP_BAR_HEIGHT, btnBase,
   btnDisabled, hexToRgbTriplet, lighten,
 } from "./tokens";
@@ -44,8 +45,7 @@ const PERMANENT: { id: RibbonTab; label: string }[] = [
  * whole tab strip sideways each time you drew a block. The count is clamped to "99+" so it can
  * never outgrow the box either.
  */
-const QAT_W_LABELLED = 74;
-const QAT_W_ICON = 46;
+const QAT_W = 46;
 
 export default function TopBar({
   menuOpen, onToggleMenu, selFlash, clipFlash, onOpenSearch,
@@ -102,9 +102,9 @@ export default function TopBar({
         title="Application menu"
         aria-haspopup="menu" aria-expanded={menuOpen} aria-label="VuencEdit application menu"
         style={{
-          display: "flex", alignItems: "center", gap: 7, padding: "0 12px",
+          display: "flex", alignItems: "center", gap: 7, padding: "0 10px",
           border: "none", cursor: "default", outline: "none", flexShrink: 0,
-          margin: "3px 6px 3px 4px", borderRadius: RADIUS.md,
+          margin: "0 6px 0 4px", alignSelf: "center", height: TOPBAR_BTN_H, borderRadius: RADIUS.md,
           // gloss-lite (Stage 14.2): an opaque accent face with a soft highlight; the glow widens
           // while the menu is open. `filter` in RIBBON_CSS handles hover/press.
           background: BRAND.bg,
@@ -123,8 +123,10 @@ export default function TopBar({
         </svg>
       </button>
 
-      {/* Undo / Redo — always visible, per the mockup, and fixed-width (see QAT_W_*). */}
-      <QatButton icon="undo" label="Undo" showLabel count={p.undoDepth}
+      {/* Undo / Redo — always visible, per the mockup, and fixed-width (see QAT_W). */}
+      <QatButton icon="save" label="Save" title={`Save (${MOD}S)`} disabled={!p.world || p.saving}
+        onClick={() => { if (p.sourcePath) p.saveWorld(p.sourcePath); else p.saveWorldAs(); }} />
+      <QatButton icon="undo" label="Undo" count={p.undoDepth}
         title={`Undo (${MOD}Z) · ${p.undoDepth} available`} onClick={p.handleUndo} disabled={p.undoDepth === 0} />
       <QatButton icon="redo" label="Redo" count={p.redoDepth}
         title={`Redo (${MOD}${SHIFT}Z) · ${p.redoDepth} available`} onClick={p.handleRedo} disabled={p.redoDepth === 0} />
@@ -156,7 +158,7 @@ export default function TopBar({
           display: "flex", alignItems: "center", gap: 6, padding: "0 6px 0 8px", alignSelf: "center",
           // Shrinks long before the tab strip does (15.4): at the 900px minimum it goes down to its
           // icon, which is what keeps every tab on screen (the strip used to clip Insert/View/3D).
-          height: TOPBAR_BTN_H, width: 176, minWidth: 34, flexShrink: 50, marginRight: 4,
+          height: TOPBAR_BTN_H, width: 140, minWidth: 34, flexShrink: 50, marginRight: 4,
           fontSize: FONT.body, color: TEXT_DIM, overflow: "hidden",
         })}
       >
@@ -171,12 +173,11 @@ export default function TopBar({
         className="rbn-btn" type="button" onClick={() => p.setShowHelp(true)}
         title="Help & shortcuts (?)" aria-label="Help"
         style={btnBase({
-          display: "flex", alignItems: "center", gap: 5, padding: "0 9px", alignSelf: "center",
-          height: TOPBAR_BTN_H, fontSize: FONT.body, color: TEXT,
+          display: "flex", alignItems: "center", justifyContent: "center", alignSelf: "center",
+          width: 26, height: TOPBAR_BTN_H, color: TEXT, flexShrink: 0,
         })}
       >
-        <Icon name="help" size={ICON.xs} />
-        Help
+        <Icon name="help" size={ICON.sm} />
       </button>
       <button
         className="rbn-btn" type="button" onClick={() => p.onCollapse(!p.collapsed)}
@@ -191,20 +192,20 @@ export default function TopBar({
         <Icon name={p.collapsed ? "expandBar" : "collapse"} size={ICON.sm} tone="inherit" />
       </button>
       {/* Frameless window (Windows, or the macOS preview): our own min/max/close in the corner. */}
-      {chrome.customControls && <><Sep /><WindowControls style={{ marginLeft: -2 }} /></>}
+      {chrome.customControls && <><Sep /><WindowControls /></>}
     </div>
   );
 }
 
 function Sep() {
-  return <div aria-hidden="true" style={{ width: 1, background: HAIRLINE, margin: "7px 5px", flexShrink: 0 }} />;
+  return <div aria-hidden="true" style={{ width: 1, background: HAIRLINE, margin: "6px 4px", flexShrink: 0 }} />;
 }
 
 function QatButton({
-  icon, label, title, onClick, disabled, count, showLabel,
+  icon, label, title, onClick, disabled, count,
 }: {
-  icon: "undo" | "redo"; label: string; title: string; onClick: () => void;
-  disabled: boolean; count: number; showLabel?: boolean;
+  icon: "save" | "undo" | "redo"; label: string; title: string; onClick: () => void;
+  disabled: boolean; count?: number;
 }) {
   return (
     <button
@@ -212,21 +213,20 @@ function QatButton({
       aria-disabled={disabled || undefined} tabIndex={disabled ? -1 : undefined}
       style={btnBase({
         display: "flex", alignItems: "center", justifyContent: "center", gap: 4, padding: 0,
-        width: showLabel ? QAT_W_LABELLED : QAT_W_ICON,
+        width: count === undefined ? 30 : QAT_W,
         height: TOPBAR_BTN_H, alignSelf: "center", flexShrink: 0,
         fontSize: FONT.body, overflow: "hidden",
         ...(disabled ? btnDisabled : null),
       })}
     >
       <Icon name={icon} size={ICON.sm} tone={disabled ? "inherit" : "default"} />
-      {showLabel && label}
       {/* Fixed box + tabular figures: the count changes on every edit and must not resize the button. */}
-      <span style={{
+      {count !== undefined && <span style={{
         fontSize: FONT.micro, color: TEXT_LABEL, fontVariantNumeric: "tabular-nums",
         width: 18, textAlign: "left",
       }}>
         {count > 0 ? (count > 99 ? "99+" : count) : ""}
-      </span>
+      </span>}
     </button>
   );
 }
@@ -281,8 +281,8 @@ function Tab({
     border: "none", cursor: "default", outline: "none", flexShrink: 1, minWidth: 40,
     overflow: "hidden", textOverflow: "ellipsis",
     alignSelf: "flex-end", position: "relative",
-    height: selected || contextual ? TOP_BAR_HEIGHT - 3 : TOP_BAR_HEIGHT - 10,
-    marginBottom: selected || contextual ? 0 : 3,
+    height: selected || contextual ? TAB_H_SELECTED : TAB_H_IDLE,
+    marginBottom: selected || contextual ? 0 : TAB_IDLE_LIFT,
     // 13px sides from a ~1040px window up, tightening to 6px at the 900px minimum — at 900 the
     // strip has ~300px, and six tabs' padding alone was 156px of it.
     padding: "0 clamp(6px, calc((100vw - 900px) / 20 + 6px), 13px)", fontSize: FONT.tab, fontWeight: selected ? 600 : 500,

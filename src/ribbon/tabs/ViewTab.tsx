@@ -52,6 +52,16 @@ export default function ViewTab() {
       </Group>
       <GroupDivider />
 
+      {/* ── Guides (Stage 42.1) ───────────────────────────────────────────── */}
+      <Group id="guides" label="Guides" tier={tier.guides} declaredWidth={W("guides")} icon="tiled">
+        <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
+          <CmdSmall id="view.guides.blockGrid" full check />
+          <CmdSmall id="view.guides.chunkGrid" full check />
+          <CmdSmall id="view.guides.crosshair" full check />
+        </Col>
+      </Group>
+      <GroupDivider />
+
       {/* ── Layout (Stage 14.4) ───────────────────────────────────────────── */}
       <Group id="layout" label="Layout" tier={tier.layout} declaredWidth={W("layout")} icon="windows">
         <Cmd id="view.layout.swap" tier={contentTier(tier.layout)} />
@@ -81,6 +91,7 @@ export default function ViewTab() {
           <CmdSmall id="view.template.load" full
             badge={p.templateLoaded ? <Badge tone="ok" style={{ marginLeft: "auto" }} /> : undefined} />
           {p.templateLoaded && <CmdSmall id="view.template.overlay" full check />}
+          <CmdSmall id="view.template.ghost" full check />
         </Col>
       </Group>
       <GroupDivider />

@@ -8,8 +8,8 @@ import { putPatchPixels } from "./viewportUtils";
 // `data.length === 4 * width * height` exactly (Chromium/WebKit both enforce this per spec). A
 // bug that hands the constructor the *whole* IPC envelope buffer instead of just the pixel slice
 // therefore throws synchronously — which is exactly what crashed New World's "Preview terrain"
-// (NewWorldModal.tsx's `PreviewCanvas` effect, pre-existing in the code before the 14.15 colour
-// migration). Stubbing just this one invariant lets that class of bug be caught here without a
+// (the old NewWorldModal.tsx's `PreviewCanvas` effect, pre-existing in the code before the 14.15 colour
+// migration; its successor `newWorld/Preview.tsx` goes through `putPatchPixels` too). Stubbing just this one invariant lets that class of bug be caught here without a
 // real DOM.
 class FakeImageData {
   readonly data: Uint8ClampedArray;
@@ -89,7 +89,7 @@ describe("putPatchPixels (regression for the New World preview-terrain crash)", 
     const buf = buildEnvelope({ width, height }, pixels);
     const { body } = decodeEnvelope<{ width: number; height: number }>(buf);
 
-    // This is the exact pattern NewWorldModal.tsx used before the fix:
+    // This is the exact pattern the old NewWorldModal.tsx used before the fix:
     //   new ImageData(new Uint8ClampedArray(preview.pixels.buffer), preview.width, preview.height)
     expect(() => new FakeImageData(new Uint8ClampedArray(body.buffer), width, height)).toThrow(
       /input data length/,

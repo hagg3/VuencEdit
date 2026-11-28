@@ -8,6 +8,7 @@ import type { SelectionInfo, ClipboardInfo, ExtrudeAxis, WorldMeta, RecentWorld,
 import type { SettingsTab } from "../SettingsModal";
 import type { CommandId } from "../commands/meta";
 import type { CommandBinding } from "../commands/types";
+import type { SymmetryConfig } from "../symmetry";
 
 export type RibbonTab =
   | "home" | "draw" | "sculpt" | "insert" | "view"
@@ -121,9 +122,20 @@ export interface RibbonProps {
   // Template
   templateLoaded: boolean; templatePath: string | null;
   showTemplateOverlay: boolean; setShowTemplateOverlay: (v: boolean) => void;
+  showGhostLand: boolean; setShowGhostLand: (v: boolean) => void;
   /** Sign markers on the 2D map. Re-arms to ON for every world opened (App.applyLoadedWorld);
    *  `hasSigns` is false for the overwhelming majority of worlds, which grey the toggle out. */
   showSigns: boolean; setShowSigns: (v: boolean) => void; hasSigns: boolean;
+  /** Map grids (42.1) — persisted settings, View ▸ Guides. */
+  showBlockGrid: boolean; setShowBlockGrid: (v: boolean) => void;
+  showChunkGrid: boolean; setShowChunkGrid: (v: boolean) => void;
+  showCrosshair: boolean; setShowCrosshair: (v: boolean) => void;
+  /** Symmetry drawing (42.6): session-only; the axis centre is placed on first turn-on. */
+  symmetry: SymmetryConfig; setSymmetry: (v: SymmetryConfig) => void;
+  /** Turn symmetry on/off (placing the axis at the view centre the first time). */
+  toggleSymmetry: () => void;
+  centreSymmetryOnSelection: () => void;
+  centreSymmetryOnView: () => void;
   openTemplateFile: () => void;
   // Texture pack
   texturePackPath: string | null;
@@ -210,13 +222,18 @@ export interface RibbonProps {
   recentWorlds: RecentWorld[];
   openFile: () => void; openFileAt: (path: string) => void;
   saveWorld: (path: string) => void; saveWorldAs: () => void;
+  /** 37.N4c: Save a Copy as .eden/.zip from a native `.emod` session. */
+  saveWorldCopy: () => void;
   exportPng: () => void;
   loadPrefab: () => void;
   showPrefabLibrary: boolean; onTogglePrefabLibrary: () => void;
   moveWithContents: boolean; setMoveWithContents: (fn: (v: boolean) => boolean) => void;
   setShowNewWorld: (v: boolean) => void; setShowWorldBrowser: (v: boolean) => void;
+  setShowEmodWorlds: (v: boolean) => void;
   setShowUploadModal: (v: boolean) => void;
-  setShowExpandModal: (v: boolean) => void; setExpandResult: (v: null) => void;
+  setShowExpandModal: (v: boolean) => void;
+  /** Insert ▸ Reset Land (40.3): the selection's columns back to the generator's land, undoably. */
+  onResetLand: () => void;
   closeWorld: () => void;
   /** ⌘Q / Quit VuencEdit: closes the window through its close guard (unsaved-changes prompt, autosave-on-quit). */
   quitApp: () => void;

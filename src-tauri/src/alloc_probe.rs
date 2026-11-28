@@ -169,7 +169,7 @@ mod tests {
             let w = ws.world.as_ref().unwrap();
             w.chunk_map.len() as u64 * w.chunk_size as u64
         };
-        let (r, extra) = measure(|| with_edit_inner(&mut ws, name, rect, None, |w| { edit(w); Ok(()) }));
+        let (r, extra) = measure(|| with_edit_inner(&mut ws, name, rect, None, None, |w| { edit(w); Ok(()) }));
         r.expect("edit ok");
         let kept = ws.undo_bytes as u64;
         let changed = changed_band_bytes(&ws);

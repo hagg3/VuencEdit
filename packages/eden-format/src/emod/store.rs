@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::container::*;
+use super::index::{ColumnIndex, Version};
 use super::fsutil::{read_exact_at, replace_file, with_suffix, write_all_at};
 
 // ---- errors ---------------------------------------------------------------------------------
@@ -329,7 +330,8 @@ impl Store {
         s.bands = bands;
         s.created_unix = created;
         // 2–6. Scan, commits, apply, tail, truncation point
-        let (recs, spans) = s.scan()?;
+        let (recs, spans, notes) = s.scan()?;
+        s.damage.extend(notes);
         s.evaluate(&recs, &spans);
         // 7. No valid commit: the file holds no world
         if s.last_commit.is_none() && !s.torn {
@@ -368,7 +370,15 @@ impl Store {
 
     /// Framing (step 2): the tag matches, `payload_len` ≤ 16 MiB, the record plus its padding lies
     /// within the file, and the CRC matches.
-    fn frame(&self, p: u64, buf: &mut Vec<u8>) -> io::Result<Option<Rec>> {
+    ///
+    /// `resync` (QA.13): a candidate that gets as far as the CRC is first charged `32 + payload_len`
+    /// against `budget`; one that doesn't fit sets `*spent` and is not tried.
+    fn frame(
+        &self,
+        p: u64,
+        buf: &mut Vec<u8>,
+        mut resync: Option<(&mut u64, &mut bool)>,
+    ) -> io::Result<Option<Rec>> {
         if p + RECORD_HEADER_LEN > self.size {
             return Ok(None);
         }
@@ -384,6 +394,14 @@ impl Store {
         let end = p + record_size(plen);
         if end > self.size {
             return Ok(None);
+        }
+        if let Some((left, spent)) = resync.as_mut() {
+            let charge = RECORD_HEADER_LEN + plen as u64;
+            if charge > **left {
+                **spent = true;
+                return Ok(None);
+            }
+            **left -= charge;
         }
         let padn = (end - p - RECORD_HEADER_LEN - plen as u64) as usize;
         buf.resize(plen as usize + padn, 0);
@@ -426,29 +444,42 @@ impl Store {
 
     /// Step 2: frame from offset 64; on failure `[p, q)` is a damaged span, `q` being the next
     /// 8-aligned offset at which a record frames, or EOF.
-    fn scan(&self) -> io::Result<(Vec<Rec>, Vec<Span>)> {
+    fn scan(&self) -> io::Result<(Vec<Rec>, Vec<Span>, Vec<String>)> {
+        let mut notes = Vec::new();
         let mut recs = Vec::new();
         let mut spans = Vec::new();
         let mut buf = Vec::new();
         let mut win = Vec::new();
         let mut p = FILE_HEADER_LEN;
+        let mut left = resync_budget(self.size);
+        let mut spent = false;
         while p < self.size {
-            if let Some(r) = self.frame(p, &mut buf)? {
+            if let Some(r) = self.frame(p, &mut buf, None)? {
                 recs.push(r);
                 p = r.end;
                 continue;
             }
             const W: u64 = 1 << 16;
             let (mut q, mut found) = (p + 8, self.size);
-            while q + 4 <= self.size && found == self.size {
+            while q + 4 <= self.size && found == self.size && !spent {
                 let n = W.min(self.size - q) as usize;
                 win.resize(n, 0);
                 read_exact_at(self.f(), q, &mut win)?;
                 let mut i = 0usize;
                 while i + 4 <= n {
-                    if win[i..i + 4] == TAG && self.frame(q + i as u64, &mut buf)?.is_some() {
-                        found = q + i as u64;
-                        break;
+                    if win[i..i + 4] == TAG {
+                        let at = q + i as u64;
+                        if self.frame(at, &mut buf, Some((&mut left, &mut spent)))?.is_some() {
+                            found = at;
+                            break;
+                        }
+                        if spent {
+                            notes.push(format!(
+                                "resync budget spent at @{at}: [{p}, {}) is one damaged span",
+                                self.size
+                            ));
+                            break;
+                        }
                     }
                     i += 8;
                 }
@@ -459,7 +490,7 @@ impl Store {
             spans.push((p, found));
             p = found;
         }
-        Ok((recs, spans))
+        Ok((recs, spans, notes))
     }
 
     /// Steps 3–6, exactly as `emod.py` `Store._evaluate` / `EdenWorldStore::evaluate`.
@@ -556,7 +587,7 @@ impl Store {
             if !r.pad_ok && r.off < end {
                 self.damage.push(format!("non-zero padding after record @{}", r.off));
             }
-            // 0 and 10–255 (INDEX is a known, never-written type: ignored without a report)
+            // 0, 10 and 15–255 (INDEX is a known, never-written type: ignored without a report)
             if RecordType::from_u8(r.rtype).is_none() && r.off < self.truncate_at {
                 self.warnings.push(format!("record @{} has reserved type {}", r.off, r.rtype));
             }
@@ -665,6 +696,37 @@ impl Store {
         v.into_iter().map(|e| ColumnInfo { x: e.x, z: e.z, ord: e.aux, mask: e.mask }).collect()
     }
 
+    /// An owned, `Send + Sync` snapshot of the live state for lazy, off-store decoding
+    /// ([`ColumnIndex::decode_sparse`]): per live column its ord and version chain (newest →
+    /// oldest), and the chain of every singleton record type. Reads nothing from the file.
+    pub fn column_index(&self) -> ColumnIndex {
+        let ver = |e: &Entry| Version { off: e.off, plen: e.plen, aux: e.aux, mask: e.mask, codec: e.codec };
+        let chain = |head: u32| -> Vec<Version> {
+            let mut v = Vec::new();
+            let mut cur = Some(head);
+            while let Some(i) = cur {
+                let e = &self.entries[i as usize];
+                v.push(ver(e));
+                cur = e.prev;
+            }
+            v
+        };
+        let mut heads: Vec<&Entry> = self.columns.values().map(|&i| &self.entries[i as usize]).collect();
+        heads.sort_by(|a, b| col_key_sort(a, b));
+        let mut idx = ColumnIndex::new(self.bands);
+        for h in heads {
+            idx.push_column(h.x, h.z, h.aux, &chain(self.columns[&(h.x, h.z)]));
+        }
+        for t in 0..256usize {
+            if t != RecordType::Column as usize {
+                if let Some(i) = self.latest[t] {
+                    idx.set_single(t as u8, &chain(i));
+                }
+            }
+        }
+        idx
+    }
+
     /// Live keys in ord order.
     pub fn column_keys(&self) -> Vec<(i32, i32)> {
         self.columns().into_iter().map(|c| (c.x, c.z)).collect()
@@ -695,7 +757,7 @@ impl Store {
         } else {
             e.aux as usize
         };
-        if expect > MAX_PAYLOAD as usize * 64 {
+        if expect > decoded_max(e.rtype) {
             return Ok(false);
         }
         let mut raw = vec![0u8; e.plen as usize];
@@ -896,6 +958,12 @@ impl Store {
             RecordType::Generator if n != GENERATOR_LEN => return bad("GENERATOR must be 28 bytes"),
             RecordType::SkyClock if n != SKY_CLOCK_LEN => return bad("SKY_CLOCK must be 16 bytes"),
             RecordType::Weather if n != WEATHER_LEN => return bad("WEATHER must be 32 bytes"),
+            RecordType::Lighting if n != LIGHTING_LEN => return bad("LIGHTING must be 8 bytes"),
+            RecordType::ModData => {
+                if let Err(why) = parse_mod_data(data) {
+                    return Err(Error::Invalid(format!("MOD_DATA breaks its framing: {why}")));
+                }
+            }
             _ => {}
         }
         let raw = is_raw_singleton(t);
@@ -1028,12 +1096,19 @@ impl Store {
     /// Rewrites the live state as one batch (seq 1) into `<path>.compact`, fsyncs, renames it over
     /// `path` and reopens. Same `bands` and `created_unix`; ords kept (possibly sparse). Order:
     /// `WORLD_HEADER`, `CREATURES`, a non-empty `SIGN_TRAILER`, `PROVENANCE`, `GENERATOR`,
-    /// `SKY_CLOCK`, `WEATHER`, `COLUMN`s by ord, `SUMMARY`, `COMMIT` — conversion's order, so compacting a fresh conversion
-    /// reproduces it byte for byte. zstd payloads are copied verbatim after they decode; anything
-    /// else is re-encoded with the store's codec. Refused while damaged, read-only, mid-batch,
-    /// before the first commit, or while the store holds a record type this build doesn't know
-    /// (types 0, 10 and 13–255: dropping them would lose a newer writer's data; incremental saves keep
-    /// them). `INDEX` (8) is known and never written, so it is still dropped.
+    /// `SKY_CLOCK`, `WEATHER`, then (K.6-5a) the newest `MOD_DATA` (13), `LIGHTING` (14) and the
+    /// newest record of each type 15–255 in ascending type order, then `COLUMN`s by ord, `SUMMARY`,
+    /// `COMMIT` — conversion's order, so compacting a fresh conversion reproduces it byte for byte,
+    /// and `emod.py compact`'s, byte for byte (the `f64-reserved.emod` gate).
+    ///
+    /// zstd payloads are copied verbatim after they decode; anything else is re-encoded with the
+    /// store's codec. Types 13–255 are copied **verbatim** whatever their codec (codec, `band_mask`,
+    /// `x`, `z`, `aux` and stored bytes; only `seq` and the CRC are new), a malformed `MOD_DATA`
+    /// included, so a newer writer's records survive; one that doesn't decode is damage, as for any
+    /// live record. Older versions of them are dropped like any singleton's. Types 0, 8 (`INDEX`,
+    /// never written) and 10 (a stray `BLOCK_PALETTE`: flagged files are refused on open) are
+    /// dropped, as Emod drops them. Refused while damaged, read-only, mid-batch or before the first
+    /// commit.
     pub fn compact(&mut self) -> Result<()> {
         self.check_writable()?;
         if self.creating.is_some() || self.last_commit.is_none() {
@@ -1044,11 +1119,6 @@ impl Store {
         }
         if self.damaged() {
             return Err(Error::Damaged("store is damaged: compaction is blocked (export first)".into()));
-        }
-        if let Some(t) = (0..=255u8).find(|&t| RecordType::from_u8(t).is_none() && self.latest[t as usize].is_some()) {
-            return Err(Error::Invalid(format!(
-                "compaction refused: the store holds record type {t}, which this build doesn't know (it would be lost)"
-            )));
         }
         let tmp = with_suffix(&self.path, ".compact");
         let res = self.write_compacted(&tmp);
@@ -1069,6 +1139,31 @@ impl Store {
         Ok(())
     }
 
+    /// Writes the compacted state (exactly [`Store::compact`]'s bytes) to a **new file** `dest`
+    /// and fsyncs it, leaving this store and its file untouched (37.N4d: a session file can't be
+    /// renamed over while it is mapped on Windows). Works on a read-only store, including one
+    /// opened with `len_limit`. `dest` must not exist; on any error it is removed. The caller
+    /// opens `dest` itself. Refused while damaged, mid-batch or before the first commit.
+    pub fn compact_to(&mut self, dest: &Path) -> Result<()> {
+        if self.creating.is_some() || self.last_commit.is_none() {
+            return Err(Error::Invalid("compaction needs a committed store".into()));
+        }
+        if !self.pending.is_empty() {
+            return Err(Error::Invalid("compaction mid-batch".into()));
+        }
+        if self.damaged() {
+            return Err(Error::Damaged("store is damaged: compaction is blocked (export first)".into()));
+        }
+        if dest.exists() {
+            return Err(Error::Invalid("compaction destination exists".into()));
+        }
+        let res = self.write_compacted(dest);
+        if res.is_err() {
+            let _ = fs::remove_file(dest);
+        }
+        res
+    }
+
     fn write_compacted(&mut self, tmp: &Path) -> Result<()> {
         let out_file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(tmp)?;
         let mut out: Vec<u8> = Vec::with_capacity(1 << 20);
@@ -1077,7 +1172,8 @@ impl Store {
         let mut crcs: Vec<u32> = Vec::new();
         let mut data = Vec::new();
         let mut enc = Vec::new();
-        let mut order: Vec<(u32, bool)> = Vec::new(); // (entry, stored raw)
+        // (entry, Some(stored raw) = copy zstd / re-encode the rest, None = copy verbatim)
+        let mut order: Vec<(u32, Option<bool>)> = Vec::new();
         for t in [
             RecordType::WorldHeader,
             RecordType::Creatures,
@@ -1091,11 +1187,14 @@ impl Store {
             if t == RecordType::SignTrailer && self.entries[i as usize].aux == 0 {
                 continue; // an empty trailer = none
             }
-            order.push((i, is_raw_singleton(t)));
+            order.push((i, Some(is_raw_singleton(t))));
         }
+        // K.6-5a: MOD_DATA, LIGHTING, then each reserved type 15–255, ascending — verbatim (`None`)
+        let carried = (RecordType::ModData as usize..256).filter_map(|t| self.latest[t]);
+        order.extend(carried.map(|i| (i, None)));
         let mut cols: Vec<u32> = self.columns.values().copied().collect();
         cols.sort_by(|&a, &b| col_key_sort(&self.entries[a as usize], &self.entries[b as usize]));
-        order.extend(cols.into_iter().map(|i| (i, false)));
+        order.extend(cols.into_iter().map(|i| (i, Some(false))));
         for (i, raw) in order {
             let e = self.entries[i as usize];
             // decode to prove it is intact; copy zstd verbatim, re-encode anything else
@@ -1103,11 +1202,16 @@ impl Store {
                 self.damage.push(format!("compaction: live record @{} does not decode", e.off));
                 return Err(Error::Damaged("compaction found damage; nothing was replaced".into()));
             }
-            let codec = if e.codec == Codec::Zstd as u8 || (e.codec == Codec::None as u8 && (raw || data.is_empty())) {
+            let verbatim = match raw {
+                None => true,
+                Some(raw) => e.codec == Codec::Zstd as u8 || (e.codec == Codec::None as u8 && (raw || data.is_empty())),
+            };
+            let codec = if verbatim {
                 enc.resize(e.plen as usize, 0);
                 read_exact_at(self.f(), e.off + RECORD_HEADER_LEN, &mut enc)?;
                 e.codec
             } else {
+                let raw = raw == Some(true);
                 self.codecs.encode(self.codec, &data, !raw, &mut enc).map_err(Error::Codec)? as u8
             };
             crcs.push(append_record(&mut out, e.rtype, codec, e.mask, e.x, e.z, e.aux, 1, &enc));
@@ -1180,7 +1284,9 @@ impl Store {
                 errs.push(format!("GENERATOR raw length {n} is not {GENERATOR_LEN}"));
             }
         }
-        for (t, len) in [(RecordType::SkyClock, SKY_CLOCK_LEN), (RecordType::Weather, WEATHER_LEN)] {
+        for (t, len) in
+            [(RecordType::SkyClock, SKY_CLOCK_LEN), (RecordType::Weather, WEATHER_LEN), (RecordType::Lighting, LIGHTING_LEN)]
+        {
             if let Some(i) = self.latest[t as usize] {
                 let e = self.entries[i as usize];
                 if e.aux as usize != len {
@@ -1199,6 +1305,8 @@ impl Store {
             RecordType::Generator,
             RecordType::SkyClock,
             RecordType::Weather,
+            RecordType::ModData,
+            RecordType::Lighting,
         ] {
             let Some(i) = self.latest[t as usize] else { continue };
             let e = self.entries[i as usize];
@@ -1213,6 +1321,12 @@ impl Store {
                 Some(_) => {
                     if t == RecordType::Provenance && !provenance_parses(&d) {
                         errs.push("PROVENANCE does not parse".into());
+                    }
+                    if t == RecordType::ModData {
+                        // K.6-5: Emod ignores a MOD_DATA that breaks its framing (kept, never repaired)
+                        if let Err(why) = parse_mod_data(&d) {
+                            errs.push(format!("{why} (the game ignores this MOD_DATA)"));
+                        }
                     }
                 }
             }
@@ -1355,7 +1469,67 @@ fn provenance_parses(d: &[u8]) -> bool {
     o == d.len()
 }
 
-/// Singletons stored raw (codec 0): `WORLD_HEADER`, `GENERATOR`, `SKY_CLOCK`, `WEATHER`.
+/// Singletons stored raw (codec 0): `WORLD_HEADER`, `GENERATOR`, `SKY_CLOCK`, `WEATHER`, `LIGHTING`.
 fn is_raw_singleton(t: RecordType) -> bool {
-    matches!(t, RecordType::WorldHeader | RecordType::Generator | RecordType::SkyClock | RecordType::Weather)
+    matches!(
+        t,
+        RecordType::WorldHeader | RecordType::Generator | RecordType::SkyClock | RecordType::Weather | RecordType::Lighting
+    )
+}
+
+/// K.6-5's `MOD_DATA` framing (`emod.py parse_mod_data` / `EdenWorldStore.cpp mod_data_parse`):
+/// `u32 version` 1, `u32 count` ≤ 64, then per entry `char id[24]` (`[a-z0-9_]{1,24}`, NUL padded,
+/// strictly ascending), `u32 len` ≤ 65,536 and `len` bytes, ending exactly at the end; ≤ 1 MiB in
+/// all. Returns the `(id, bytes)` entries, or the first broken rule in Emod's words. The entries'
+/// bytes are opaque (the scripting runtime's encoding).
+pub fn parse_mod_data(p: &[u8]) -> std::result::Result<Vec<(String, &[u8])>, String> {
+    let n = p.len();
+    if n > MOD_DATA_MAX {
+        return Err(format!("MOD_DATA is {n} B, over {MOD_DATA_MAX}"));
+    }
+    if n < 8 {
+        return Err(format!("MOD_DATA is {n} B, shorter than its 8-byte head"));
+    }
+    let (version, count) = (rd32(p), rd32(&p[4..]));
+    if version != MOD_DATA_VERSION {
+        return Err(format!("MOD_DATA version {version} (this reader knows {MOD_DATA_VERSION})"));
+    }
+    if count > MOD_DATA_MAX_PACKS {
+        return Err(format!("MOD_DATA count {count} > {MOD_DATA_MAX_PACKS}"));
+    }
+    let (mut o, mut out) = (8usize, Vec::new());
+    let mut last: Option<&[u8]> = None;
+    for i in 0..count {
+        if n - o < MOD_DATA_ID + 4 {
+            return Err(format!("MOD_DATA entry {i}: the record ends inside its head"));
+        }
+        let raw = &p[o..o + MOD_DATA_ID];
+        let pid = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(MOD_DATA_ID)];
+        if !all_zero(&raw[pid.len()..]) {
+            return Err(format!("MOD_DATA entry {i}: id not NUL-padded"));
+        }
+        let name: String = pid.iter().map(|&b| b as char).collect(); // latin-1, as emod.py prints it
+        if pid.is_empty() || !pid.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+            return Err(format!("MOD_DATA entry {i}: id '{name}' breaks [a-z0-9_]{{1,24}}"));
+        }
+        if let Some(l) = last.filter(|&l| l >= pid) {
+            let prev: String = l.iter().map(|&b| b as char).collect();
+            return Err(format!("MOD_DATA entry {i}: id '{name}' not after '{prev}' (ascending, distinct)"));
+        }
+        let dl = rd32(&p[o + MOD_DATA_ID..]);
+        if dl > MOD_DATA_ENTRY_MAX {
+            return Err(format!("MOD_DATA entry {i} ('{name}'): {dl} B > {MOD_DATA_ENTRY_MAX}"));
+        }
+        o += MOD_DATA_ID + 4;
+        if n - o < dl as usize {
+            return Err(format!("MOD_DATA entry {i} ('{name}'): {dl} B run past the record"));
+        }
+        out.push((name, &p[o..o + dl as usize]));
+        o += dl as usize;
+        last = Some(pid);
+    }
+    if o != n {
+        return Err(format!("MOD_DATA has {} trailing byte(s) after entry {count}", n - o));
+    }
+    Ok(out)
 }

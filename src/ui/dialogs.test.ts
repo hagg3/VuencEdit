@@ -21,7 +21,7 @@ const NOT_YET_MIGRATED = new Set<string>([]);
 const BANNED_IMPORT = /\b(glassPanel|glassTab|chromeButtonAccent|chromeButton)\b/;
 
 describe("modal dialogs migrated onto the shared Dialog chrome", () => {
-  const files = import.meta.glob<string>(["../*Modal.tsx"], { query: "?raw", import: "default", eager: true });
+  const files = import.meta.glob<string>(["../*Modal.tsx", "../newWorld/*Modal.tsx"], { query: "?raw", import: "default", eager: true });
   const entries = Object.entries(files).map(([f, text]) => [f.replace(/^\.\.\/?src/, "").replace(/^\.\./, ""), text] as const);
 
   it("found the expected modal files (glob sanity check)", () => {

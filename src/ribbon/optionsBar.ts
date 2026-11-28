@@ -62,6 +62,8 @@ export const ROCK_INLINE = ["rockNoisiness", "rockNoiseRadius", "rockFlatten"] a
 export const drawSizeApplies = (t: Tool): boolean => t === "brush" || t === "spray" || t === "line";
 export const drawShapeApplies = (t: Tool): boolean => !isSculpt(t) && t !== "fill" && t !== "eyedropper";
 export const drawFilledApplies = (t: Tool): boolean => t === "rect" || t === "ellipse" || t === "polygon";
+/** Symmetry (42.6): every drawing tool except Fill (would need a backend group param) and the eyedropper. Sculpt is excluded. */
+export const drawSymmetryApplies = (t: Tool): boolean => DRAW_TOOLS.includes(t) && t !== "fill" && t !== "eyedropper";
 export const drawHeightApplies = (t: Tool): boolean => DRAW_TOOLS.includes(t) && t !== "fill" && t !== "eyedropper";
 
 // ── Items and their declared widths ──────────────────────────────────────────────────────────
@@ -76,6 +78,8 @@ export interface BarItem {
   end?: true;
   /** The command id this item renders (checked against the registry by the test), if it is one. */
   cmd?: string;
+  /** Further command ids the item renders (inside its popover), checked for reachability by the test. */
+  cmds?: readonly string[];
 }
 
 /** Declared widths, px. Buttons: icon 14 + label ≈ 6.4/char + 14 padding + 4 gap. Sliders: label +
@@ -90,6 +94,7 @@ export const W = {
   segShape: 66,
   segFill: 118, segHeight: 150,
   segNoise: 130,
+  symmetry: 180,       // Mirror check (~83) + the "Sym: XY" popover button (~91) + gaps. Declared, not yet harvested.
   toolMenu: 96,
   more: 34,
 } as const;
@@ -150,6 +155,7 @@ export function leftItems(ctx: BarContext, o: { tool: Tool; hasClipboard: boolea
       if (drawShapeApplies(t)) items.push({ key: "shape", w: W.segShape, cmd: "draw.brush.shape" });
       if (drawFilledApplies(t)) items.push({ key: "filled", w: W.segFill, cmd: "draw.options.filled" });
       if (drawHeightApplies(t)) items.push({ key: "height", w: W.segHeight, cmd: "draw.options.height" });
+      if (drawSymmetryApplies(t)) items.push({ key: "symmetry", w: W.symmetry, cmd: "draw.symmetry.toggle", cmds: ["draw.symmetry.mode", "draw.symmetry.centreSelection", "draw.symmetry.centreView"] });
       return items;
     }
     case "selection":

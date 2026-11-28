@@ -3,7 +3,7 @@
  * controls (Open recent, Save toggles, Export, Properties, About). Other rows are plain commands
  * whose one-sentence description lives in their tooltip (`TIPS`).
  *
- * ⚠️ **The panel is a fixed size** (`MENU_W`×`MENU_H`). Hovering a pane-less row keeps the last
+ * ⚠️ **The panel is a fixed size** (`MENU_W` × a height derived from the row list). Hovering a pane-less row keeps the last
  * pane showing instead of blanking or resizing the panel.
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -15,7 +15,7 @@ import WorldInfoPanel from "./panels/WorldInfoPanel";
 import { Icon, type IconName } from "./ribbon/icons";
 import { useRibbon } from "./ribbon/context";
 import {
-  ACCENT, BORDER, CUR_ICON, FONT, MOD, RADIUS, SHIFT, SURFACE, TEXT, TEXT_ARMED, TEXT_DANGER, TEXT_DIM, TEXT_LABEL,
+  ACCENT, BORDER, CUR_ICON, FONT, IS_MAC, MOD, RADIUS, SHIFT, SURFACE, TEXT, TEXT_ARMED, TEXT_DANGER, TEXT_DIM, TEXT_LABEL,
   currentRow,
 } from "./ribbon/tokens";
 import { Check, Keycap, TextField } from "./ribbon/primitives";
@@ -25,16 +25,23 @@ import { SectionHeading } from "./ui/SettingRow";
 import { timeAgo } from "./useRecentWorlds";
 
 export type AppMenuRow =
-  | "new" | "open" | "download"
-  | "save" | "saveas"
+  | "new" | "open" | "download" | "emod"
+  | "save" | "saveas" | "savecopy"
   | "export" | "upload"
   | "properties"
   | "settings" | "help" | "about"
-  | "close";
+  | "close" | "quit";
 
 /** Fixed panel geometry — see the ⚠️ note in the file header. */
 const MENU_W = 600;
-const MENU_H = 420;
+/** Row geometry (Stage 36.3). The panel height is derived from the command column's content, so it
+ *  is still fixed for a given build (never changes with the selected row) but tracks the row list;
+ *  `MENU_MIN_H` keeps room for the tallest pane (Export / Properties). */
+const ROW_H = 26;
+const LIST_PAD_Y = 6;
+const ROW_GAP = 1;
+const SEP_H = 1 + 2 * 5;
+const MENU_MIN_H = 360;
 const LIST_W = 260;
 
 /** Rows that own a pane (data or controls). Every other row is a plain command with its sentence
@@ -43,9 +50,12 @@ const PANE_ROWS: readonly AppMenuRow[] = ["open", "save", "saveas", "export", "p
 const TIPS: Partial<Record<AppMenuRow, string>> = {
   new: "Create a new world (Flat, Natural, Classic or TG2). Your open world isn't touched until you confirm.",
   download: "Browse and download worlds from the Eden servers (2.0+). Browsing uploads nothing.",
+  emod: "List the worlds Eden Community Edition (Eden CE) keeps on this computer and open one.",
+  savecopy: "Write this Eden CE world to a .eden (or .zip) file the game can open. You keep editing the .emod.",
   upload: "Publish the last saved version of this world on the Eden server. Uploads can't be deleted.",
   settings: "Open Settings.",
   help: "Shortcuts and tool guides (Help, Guided tour and Diagnostics are in the Help window).",
+  quit: "Quit VuencEdit. You'll be asked first if there are unsaved changes.",
   close: "Close this world and free its memory. You'll be asked first if there are unsaved changes.",
 };
 
@@ -85,24 +95,29 @@ export default function AppMenu({
 
   const rows: ({ kind: "sep" } | { kind: "row"; id: AppMenuRow; label: string; icon: IconName; accel?: string; danger?: boolean; disabled?: boolean; onActivate?: () => void })[] =
     useMemo(() => [
-      { kind: "row", id: "new", label: "New", icon: "new", accel: `${MOD}N`, onActivate: () => { onClose(); p.setShowNewWorld(true); } },
-      { kind: "row", id: "open", label: "Open", icon: "open", accel: `${MOD}O`, onActivate: () => { onClose(); p.openFile(); } },
-      { kind: "row", id: "download", label: "Download", icon: "download", onActivate: () => { onClose(); p.setShowWorldBrowser(true); } },
+      { kind: "row", id: "new", label: "New World…", icon: "new", accel: `${MOD}N`, onActivate: () => { onClose(); p.setShowNewWorld(true); } },
+      { kind: "row", id: "open", label: "Open…", icon: "open", accel: `${MOD}O`, onActivate: () => { onClose(); p.openFile(); } },
+      { kind: "row", id: "download", label: "Download from Server…", icon: "download", onActivate: () => { onClose(); p.setShowWorldBrowser(true); } },
+      { kind: "row", id: "emod", label: "Eden CE Worlds…", icon: "world", onActivate: () => { onClose(); p.setShowEmodWorlds(true); } },
       { kind: "sep" },
       { kind: "row", id: "save", label: "Save", icon: "save", accel: `${MOD}S`, disabled: p.saving, onActivate: () => { if (!p.saving) { onClose(); if (p.sourcePath) p.saveWorld(p.sourcePath); else p.saveWorldAs(); } } },
-      { kind: "row", id: "saveas", label: "Save As", icon: "saveAs", accel: `${MOD}${SHIFT}S`, disabled: p.saving, onActivate: () => { if (!p.saving) { onClose(); p.saveWorldAs(); } } },
+      { kind: "row", id: "saveas", label: "Save As…", icon: "saveAs", accel: `${MOD}${SHIFT}S`, disabled: p.saving, onActivate: () => { if (!p.saving) { onClose(); p.saveWorldAs(); } } },
+      ...(p.world?.native ? [{ kind: "row" as const, id: "savecopy" as const, label: "Save a Copy as .eden…", icon: "saveAs" as const, disabled: p.saving, onActivate: () => { if (!p.saving) { onClose(); p.saveWorldCopy(); } } }] : []),
       { kind: "sep" },
-      { kind: "row", id: "export", label: "Export", icon: "export" },
-      { kind: "row", id: "upload", label: "Upload", icon: "upload", disabled: !p.world, onActivate: () => { onClose(); p.setShowUploadModal(true); } },
+      { kind: "row", id: "export", label: "Export PNG…", icon: "export" },
+      { kind: "row", id: "upload", label: "Upload to Server…", icon: "upload", disabled: !p.world, onActivate: () => { onClose(); p.setShowUploadModal(true); } },
       { kind: "sep" },
-      { kind: "row", id: "properties", label: "Properties", icon: "properties" },
+      { kind: "row", id: "properties", label: "World Properties", icon: "properties" },
       { kind: "sep" },
-      { kind: "row", id: "settings", label: "Settings", icon: "settings", accel: `${MOD},`, onActivate: () => { onClose(); p.setShowSettings(true); } },
-      { kind: "row", id: "help", label: "Help", icon: "help", accel: "?" },
+      { kind: "row", id: "settings", label: "Settings…", icon: "settings", accel: `${MOD},`, onActivate: () => { onClose(); p.setShowSettings(true); } },
+      { kind: "row", id: "help", label: "Help", icon: "help", accel: "?", onActivate: () => { onClose(); p.setShowHelp(true); } },
       { kind: "row", id: "about", label: "About", icon: "about" },
       { kind: "sep" },
       { kind: "row", id: "close", label: "Close World", icon: "close", accel: `${MOD}W`, danger: true, disabled: !p.world, onActivate: () => { onClose(); p.closeWorld(); } },
+      { kind: "row", id: "quit", label: "Quit VuencEdit", icon: "close", accel: IS_MAC ? `${MOD}Q` : undefined, onActivate: () => { onClose(); p.quitApp(); } },
     ], [p, onClose]);
+
+  const menuH = Math.max(MENU_MIN_H, 2 * LIST_PAD_Y + rows.reduce((h, r) => h + (r.kind === "sep" ? SEP_H : ROW_H), 0) + (rows.length - 1) * ROW_GAP);
 
   const rowIds = rows.filter(r => r.kind === "row").map(r => (r as { id: AppMenuRow }).id);
 
@@ -131,7 +146,7 @@ export default function AppMenu({
         boxShadow: `inset 0 0 0 1px ${BORDER.outline}, inset 0 1px 0 ${BORDER.bevel}, ${v("pop-shadow")}`,
         borderRadius: RADIUS.lg,
         // Fixed, not elastic: the panel must not resize as the selected row changes.
-        width: MENU_W, height: MENU_H,
+        width: MENU_W, height: menuH,
         maxWidth: "96vw", maxHeight: `calc(100vh - ${anchorTop + 12}px)`,
         display: "flex", overflow: "hidden", color: TEXT,
       }}
@@ -139,7 +154,7 @@ export default function AppMenu({
       {/* ── Left: command column ──────────────────────────────────────────── */}
       <div ref={listRef} onKeyDown={onListKeyDown}
         style={{
-          width: LIST_W, flexShrink: 0, padding: "8px 6px", display: "flex", flexDirection: "column", gap: 1,
+          width: LIST_W, flexShrink: 0, padding: `${LIST_PAD_Y}px 6px`, display: "flex", flexDirection: "column", gap: ROW_GAP,
           background: SURFACE.body,
           borderRight: `1px solid ${BORDER.hairline}`, overflowY: "auto",
         }}>
@@ -155,7 +170,7 @@ export default function AppMenu({
             onClick={() => { setRow(r.id); r.onActivate?.(); }}
             style={{
               display: "flex", alignItems: "center", gap: 9, textAlign: "left",
-              padding: "0 10px", height: 34, borderRadius: 5, border: "none", outline: "none",
+              padding: "0 10px", height: ROW_H, borderRadius: 5, border: "none", outline: "none",
               cursor: "default", fontSize: FONT.tab,
               opacity: r.disabled ? 0.4 : 1,
               color: r.danger ? TEXT_DANGER : TEXT,
@@ -175,7 +190,7 @@ export default function AppMenu({
       </div>
 
       {/* ── Right: contextual pane ────────────────────────────────────────── */}
-      <div data-pane style={{ flex: 1, padding: "14px 16px", overflowY: "auto", minWidth: 0 }}>
+      <div data-pane style={{ flex: 1, padding: "10px 12px", overflowY: "auto", minWidth: 0 }}>
         <Pane row={paneRow} onClose={onClose} infoKey={infoKey} bumpInfo={() => setInfoKey(k => k + 1)} />
       </div>
     </div>
@@ -263,7 +278,7 @@ function Pane({ row, onClose, infoKey, bumpInfo }: { row: AppMenuRow; onClose: (
               <button key={r.path} type="button" title={r.path} className="vx-row"
                 onClick={() => { onClose(); p.openFileAt(r.path); }}
                 style={{
-                  display: "flex", alignItems: "center", gap: 10, padding: "0 10px", height: 34,
+                  display: "flex", alignItems: "center", gap: 10, padding: "0 10px", height: ROW_H,
                   background: "none", border: "none", outline: "none", cursor: "default",
                   textAlign: "left", color: TEXT, fontSize: FONT.tab,
                 }}>
@@ -308,9 +323,15 @@ function Pane({ row, onClose, infoKey, bumpInfo }: { row: AppMenuRow; onClose: (
         <PaneHead title="Save As"
           sub="Write the world to a new file and continue editing that copy." />
         <div style={{ marginBottom: 12 }}>
-          <CheckRow checked={p.saveCompressed} onChange={p.setSaveCompressed}
-            label="Compressed (.zip container)"
-            hint="The file extension is set to match." />
+          {p.world?.native ? (
+            <div style={{ fontSize: FONT.label, color: TEXT_LABEL, marginBottom: 12, lineHeight: 1.5 }}>
+              This Eden CE world saves as a new .emod. For a file the game can open, use “Save a Copy as .eden…”.
+            </div>
+          ) : (
+            <CheckRow checked={p.saveCompressed} onChange={p.setSaveCompressed}
+              label="Compressed (.zip container)"
+              hint="The file extension is set to match." />
+          )}
           <CheckRow checked={p.backupCompressed} onChange={p.setBackupCompressed}
             label="Compress the one-time backup"
             hint="Only applies if you save over a file that already exists. A plain .bak is the full size of that file." />

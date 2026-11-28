@@ -79,9 +79,9 @@ describe("sculptVariant / draw predicates (§3.2, §3.3)", () => {
   });
   it("the draw item lists omit what doesn't apply", () => {
     const keys = (t: Tool) => leftItems("draw", { tool: t, hasClipboard: false }).map(i => i.key);
-    expect(keys("pen")).toEqual(["tag", "shape", "height"]);
-    expect(keys("spray")).toEqual(["tag", "density", "shape", "height"]);
-    expect(keys("rect")).toEqual(["tag", "shape", "filled", "height"]);
+    expect(keys("pen")).toEqual(["tag", "shape", "height", "symmetry"]);
+    expect(keys("spray")).toEqual(["tag", "density", "shape", "height", "symmetry"]);
+    expect(keys("rect")).toEqual(["tag", "shape", "filled", "height", "symmetry"]);
     expect(keys("fill")).toEqual(["tag", "hint"]);
   });
   it("Rock / Carve show three inline sliders + Shape; Radius is a `must`", () => {
@@ -176,7 +176,7 @@ describe("fitBar (the specs.test.ts analogue — declared widths)", () => {
 });
 
 describe("registry", () => {
-  const ids = (c: { ctx: BarContext; tool: Tool; hasClipboard: boolean }) => leftItems(c.ctx, c).flatMap(i => (i.cmd ? [i.cmd] : []));
+  const ids = (c: { ctx: BarContext; tool: Tool; hasClipboard: boolean }) => leftItems(c.ctx, c).flatMap(i => [...(i.cmd ? [i.cmd] : []), ...(i.cmds ?? [])]);
   it("every command id an item list names exists in COMMAND_META", () => {
     for (const c of CASES) for (const id of ids(c)) expect(COMMAND_IDS as readonly string[], `${c.name}: ${id}`).toContain(id);
   });

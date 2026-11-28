@@ -270,12 +270,13 @@ pub(crate) fn touch_trailer(ws: &mut WorldState) -> Vec<u8> {
 
 /// The file a world saves as: head + tail.
 pub(crate) fn image_bytes(w: &LoadedWorld) -> Vec<u8> {
-    let i = w.file_image();
+    let i = w.file_image().expect(".eden image");
     [i.head, &i.tail].concat()
 }
 
 pub(crate) fn reload(path: &std::path::Path) -> LoadedWorld {
-    parse_world_inner(mmap_from_bytes(fs::read(path).expect("read output"))).expect("output must parse")
+    // E: a saved `.eden` re-read to compare its image; mapped by nature
+    mapped_world_from(fs::read(path).expect("read output"))
 }
 
 /// The load capture keeps a ragged last row (< 16 bytes) instead of dropping it: the trailer is
@@ -284,7 +285,7 @@ pub(crate) fn reload(path: &std::path::Path) -> LoadedWorld {
 pub(crate) fn test_trailer_capture_keeps_a_ragged_last_row() {
     let mut b = trailer_world();
     b.extend_from_slice(&[1, 2, 3, 4, 5]);
-    let world = parse_world_inner(mmap_from_bytes(b.clone())).expect("parse");
+    let world = mapped_world_from(b.clone());
     assert_eq!(world.chunk_map.len(), 4);
     assert_eq!(world.trailer_start as usize, b.len() - 192 - 5);
     assert_eq!(world.trailer_bytes(), b[b.len() - 197..].to_vec(), "the ragged row is part of the trailer");
@@ -297,7 +298,7 @@ pub(crate) fn test_trailer_capture_keeps_a_ragged_last_row() {
     // No tagged rows at all, just a few stray bytes after the directory: still kept.
     let mut b = make_bumpy_world_grid(2, 8, |_, _| 20);
     b.extend_from_slice(&[9; 7]);
-    let world = parse_world_inner(mmap_from_bytes(b.clone())).expect("parse");
+    let world = mapped_world_from(b.clone());
     assert_eq!(world.chunk_map.len(), 4);
     assert_eq!(world.trailer_bytes(), vec![9; 7]);
     let _ = fs::remove_dir_all(&dir);
@@ -306,10 +307,10 @@ pub(crate) fn test_trailer_capture_keeps_a_ragged_last_row() {
 /// The untouched trailer is the file's own bytes; the quarry trailer parses to its one sign.
 #[test]
 pub(crate) fn test_untouched_trailer_is_the_files_own_bytes() {
-    let world = parse_world_inner(mmap_from_bytes(trailer_world())).expect("parse");
+    let world = mapped_world_from(trailer_world());
     assert!(world.trailer.parsed() && !world.tail_rewritten());
     assert_eq!(world.trailer.signs().len(), 1);
-    assert!(matches!(world.file_image().tail, Cow::Borrowed(_)), "borrowed from the mapping while untouched");
+    assert!(matches!(world.file_tail(), Cow::Borrowed(_)), "borrowed from the mapping while untouched");
     assert_eq!(image_bytes(&world), trailer_world());
     let r = records_info(&world, None);
     assert_eq!((r.status, r.signs.len(), r.cmds.len(), r.bytes), ("parsed", 1, 0, 192));
@@ -322,7 +323,7 @@ pub(crate) fn test_untouched_trailer_is_the_files_own_bytes() {
 #[test]
 pub(crate) fn test_record_overlay_order_hiding_and_caps() {
     // The grid world is solid up to z = 20 (stone-ish, opaque); the quarry sign's anchor is air.
-    let mut world = parse_world_inner(mmap_from_bytes(trailer_world())).expect("parse");
+    let mut world = world_from(trailer_world());
     let (mx, my) = (world.min_x * 16, world.min_y * 16);
     let abs = |x: i32, y: i32, z: i32| trailer::Pos::new(mx + x, my + y, z);
     // Standing signs on the surface (z = 20, open sky above), at growing distance on x.
@@ -360,7 +361,7 @@ pub(crate) fn test_record_overlay_order_hiding_and_caps() {
     // Opaque trailer: empty, not an error.
     let mut b = trailer_world();
     b.extend_from_slice(&[1, 2, 3, 4, 5]);
-    let opaque = parse_world_inner(mmap_from_bytes(b)).expect("parse");
+    let opaque = mapped_world_from(b); // a ragged trailer can't be a SIGN_TRAILER (whole 16-byte rows)
     assert!(!opaque.trailer.parsed());
     let e = record_overlay(&opaque, 0.0, 0.0, 0.0, 32, 64);
     assert!(e.signs.is_empty() && e.cmds.is_empty() && !e.truncated);
@@ -371,7 +372,7 @@ pub(crate) fn test_record_overlay_order_hiding_and_caps() {
 #[test]
 pub(crate) fn test_touched_trailer_reaches_every_full_writer() {
     let dir = stage4_dir("trailer_writers");
-    let mut ws = ws_with(trailer_world());
+    let mut ws = ws_with_mapped(trailer_world());
     let tail = touch_trailer(&mut ws);
     let world = ws.world.as_ref().unwrap();
     let head = world.bytes[..world.trailer_start as usize].to_vec();
@@ -398,14 +399,12 @@ pub(crate) fn test_touched_trailer_reaches_every_full_writer() {
 
     // The rebuilding writers.
     let out = dir.join("expand.eden");
-    expand_world_inner(out.to_str().unwrap(), world, &[], &FxHashMap::default(), false, || false, |_| {})
+    crate::worldgen::rebuild::expand(out.to_str().unwrap(), world, Some((&[], &FxHashMap::default())), crate::worldgen::rebuild::ExpandShape::Holes, || false, |_, _, _| {})
         .expect("expand");
     check(&reload(&out), "expand");
     let out = dir.join("materialize.eden");
-    let (coords, src) = materialize_src(world);
     let params = FlatChunkParams { chunk_size: world.chunk_size, stone_depth: 1, dirt_depth: 2, surface_z: 4 };
-    materialize_flat_chunks_inner(out.to_str().unwrap(), world.chunk_size, &world.bytes[..192], &coords, src,
-        &[], &params, &world.file_image().tail, &[], || false, |_, _| {}).expect("materialize");
+    crate::worldgen::rebuild::materialize(out.to_str().unwrap(), world, &[], &params, || false, |_, _, _| {}).expect("materialize");
     check(&reload(&out), "materialize");
 
     // The MAP_SHARED clone path (18.11): clone the temp, then patch its tail. The temp itself
@@ -528,7 +527,7 @@ pub(crate) fn test_autosave_tail_record_recovers_the_trailer() {
         let src = dir.join("w.eden");
         fs::write(&src, trailer_world()).unwrap();
         let state: AppState = RwLock::new(WorldState::new());
-        load_world_inner(src.to_str().unwrap().into(), &state).expect("load");
+        load_world_inner(src.to_str().unwrap().into(), &state, None).expect("load");
         if clone {
             write_ws(&state).disk_image = None; // no Source base: the tick clones the temp
         }
@@ -580,7 +579,7 @@ pub(crate) fn test_sidecar_adoption_and_rename_on_save() {
     fs::write(dir.join("cmd_w.eden.dat"), section(b"CMB1", trailer::CMD_LEN, 3)).unwrap();
 
     let state: AppState = RwLock::new(WorldState::new());
-    let meta = load_world_inner(src.to_str().unwrap().into(), &state).expect("load");
+    let meta = load_world_inner(src.to_str().unwrap().into(), &state, None).expect("load");
     assert_eq!(meta.records_adopted, RecordCounts { signs: 0, cmds: 3 }, "the world's own SGN1 wins");
     {
         let ws = read_ws(&state);
@@ -610,7 +609,7 @@ pub(crate) fn test_sidecar_adoption_and_rename_on_save() {
 
     // Reload: the records are the world's own now, nothing adopted.
     let state2: AppState = RwLock::new(WorldState::new());
-    let meta = load_world_inner(src.to_str().unwrap().into(), &state2).expect("reload");
+    let meta = load_world_inner(src.to_str().unwrap().into(), &state2, None).expect("reload");
     assert_eq!(meta.records_adopted, RecordCounts::default());
     let ws = read_ws(&state2);
     assert_eq!((ws.world.as_ref().unwrap().trailer.signs().len(), ws.world.as_ref().unwrap().trailer.cmds().len()), (1, 3));
@@ -698,7 +697,7 @@ pub(crate) fn test_academy_specimen_adopts_and_saves() {
         fs::copy(root.join(f), dir.join(f)).unwrap();
     }
     let state: AppState = RwLock::new(WorldState::new());
-    let meta = load_world_inner(src.to_str().unwrap().into(), &state).expect("load academy");
+    let meta = load_world_inner(src.to_str().unwrap().into(), &state, None).expect("load academy");
     assert_eq!(meta.records_adopted, RecordCounts { signs: 109, cmds: 45 });
     {
         let ws = read_ws(&state);
@@ -709,7 +708,7 @@ pub(crate) fn test_academy_specimen_adopts_and_saves() {
     assert!(dir.join("signs_Command Block Academy.eden.dat.adopted").exists());
     assert!(dir.join("cmd_Command Block Academy.eden.dat.adopted").exists());
     let state2: AppState = RwLock::new(WorldState::new());
-    let meta = load_world_inner(src.to_str().unwrap().into(), &state2).expect("reload");
+    let meta = load_world_inner(src.to_str().unwrap().into(), &state2, None).expect("reload");
     assert_eq!(meta.records_adopted, RecordCounts::default());
     {
         let ws = read_ws(&state2);
@@ -724,7 +723,7 @@ pub(crate) fn test_academy_specimen_adopts_and_saves() {
         let e = dir.join("academy.emod");
         fs::copy(&emod_path, &e).unwrap();
         let state3: AppState = RwLock::new(WorldState::new());
-        let meta = load_world_inner(e.to_str().unwrap().into(), &state3).expect("load the .emod");
+        let meta = load_world_inner(e.to_str().unwrap().into(), &state3, None).expect("load the .emod");
         assert_eq!(meta.container, "emod");
         assert_eq!(meta.records_adopted, RecordCounts::default());
         let ws = read_ws(&state3);
@@ -755,7 +754,14 @@ pub(crate) fn test_no_file_writer_takes_the_raw_mapping() {
     let forbidden = ["&world.bytes[..]", "&*world.bytes", "write_all(&world.bytes", "(&world.bytes)",
         "&w.bytes[..]", ", &world.bytes,", "&mut &world.bytes"];
     for (name, src) in [("lib.rs", include_str!("../lib.rs")), ("emod.rs", include_str!("../emod.rs")),
-        ("worldgen.rs", include_str!("../worldgen.rs")), ("network.rs", include_str!("../network.rs"))] {
+        ("worldgen/mod.rs", include_str!("../worldgen/mod.rs")),
+        ("worldgen/flat.rs", include_str!("../worldgen/flat.rs")),
+        ("worldgen/legacy/mod.rs", include_str!("../worldgen/legacy/mod.rs")),
+        ("worldgen/legacy/classic_noise.rs", include_str!("../worldgen/legacy/classic_noise.rs")),
+        ("worldgen/legacy/natural.rs", include_str!("../worldgen/legacy/natural.rs")),
+        ("worldgen/spec.rs", include_str!("../worldgen/spec.rs")),
+        ("worldgen/writer.rs", include_str!("../worldgen/writer.rs")),
+        ("worldgen/legacy/tg2.rs", include_str!("../worldgen/legacy/tg2.rs")), ("network.rs", include_str!("../network.rs"))] {
         let shipping = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         for (n, line) in shipping.lines().enumerate() {
             let code = line.trim_start();

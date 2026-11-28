@@ -200,6 +200,8 @@ pub(crate) fn get_chunk_geometry(
         res.wire_bytes() as f64 / (1 << 20) as f64,
         t0.elapsed(),
     );
+    drop(ws);
+    crate::emod_native::arena_trim(&state); // safe point 2 (37.N5b): never waits
     Ok(res)
 }
 
@@ -278,6 +280,85 @@ mod tests {
         crate::undo_edit_only(&mut ws, None).unwrap();
         assert_eq!(mesh_hash(&ws, 0, 0, ShadowMode::Classic), h0, "removing the canopy restores the mesh");
         assert_eq!(mesh_hash(&ws, 0, 0, ShadowMode::Smooth), h0_smooth);
+    }
+
+    /// 37.P5c's payload breakdown: what a render-distance stream-in actually sends, by section. Run by
+    /// hand: `GEOM_PAYLOAD_WORLD=x.emod|x.eden GEOM_PAYLOAD_RADIUS=22 cargo test -p eden-world-editor
+    /// geom_payload_breakdown -- --ignored --nocapture`. Meshes the chunk disc around the spawn (else
+    /// the populated centroid), whole columns, day, Classic shadows, no texture pack (UVs are then
+    /// estimated at 4 B per vertex). Stages an `.emod` into a sparse temp and deletes it after.
+    #[test]
+    #[ignore]
+    fn geom_payload_breakdown() {
+        let Ok(path) = std::env::var("GEOM_PAYLOAD_WORLD") else { return };
+        let r: i32 = std::env::var("GEOM_PAYLOAD_RADIUS").ok().and_then(|s| s.parse().ok()).unwrap_or(22);
+        let src = std::path::Path::new(&path);
+        let temp = crate::temp_world_path();
+        if crate::emod::is_emod_path(src) { crate::emod::stage_emod(src, &temp).unwrap(); } else { std::fs::copy(src, &temp).unwrap(); }
+        let loaded = crate::parse_world_inner(crate::map_staged_temp_ex(&temp).unwrap().0).unwrap();
+        let _ = std::fs::remove_file(&temp); // the mapping keeps it alive; unlinked now so it can't leak
+        let mut ws = crate::WorldState::new();
+        ws.world = Some(loaded);
+        let world = ws.world.as_ref().unwrap();
+        let meta = world.meta();
+        let (px, py) = crate::read_spawn(world).unwrap_or_else(|| {
+            let n = world.chunk_map.len() as f32;
+            let (sx, sy) = world.chunk_map.keys().fold((0f32, 0f32), |(ax, ay), &(cx, cy)| {
+                (ax + ((cx - world.min_x) * 16 + 8) as f32, ay + ((cy - world.min_y) * 16 + 8) as f32)
+            });
+            (sx / n, sy / n)
+        });
+        let (ccx, ccy) = ((px / 16.0).floor() as i32, (py / 16.0).floor() as i32);
+        // GEOM_PAYLOAD_PACK=1: mesh with the bundled default pack (UVs real, greedy merging U-only).
+        let pack = (std::env::var("GEOM_PAYLOAD_PACK").as_deref() == Ok("1")).then(|| crate::texturepack::load_pack(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../default-textures/default.zip")).unwrap());
+        let mode = LightMode::resolve(false, ShadowMode::Classic, 0.5, false, None, LightingProfile::default());
+        let mut disc = Vec::new();
+        for dy in -r..=r { for dx in -r..=r {
+            if dx * dx + dy * dy > r * r { continue; }
+            let (cx, cy) = (ccx + dx, ccy + dy);
+            if cx >= 0 && cy >= 0 && cx < meta.w_chunks as i32 && cy < meta.h_chunks as i32 { disc.push((cx, cy)); }
+        } }
+        // [positions, colours, uvs, indices] per stream, + vertex / index counts, + chunk counts.
+        let (mut sec, mut verts, mut idx) = ([[0u64; 4]; 3], [0u64; 3], [0u64; 3]);
+        let (mut non_empty, mut u32_streams, mut max_chunk, mut sizes) = (0u32, 0u32, 0usize, Vec::new());
+        let (mut max_u, mut max_v) = (0u16, 0u16);
+        for &(cx, cy) in &disc {
+            let g = geometry::chunk_geometry_compact(world, meta, pack.as_ref(), &[], cx, cy, mode, None, None, None);
+            let wb = g.wire_bytes();
+            if wb > 0 { non_empty += 1; sizes.push(wb); }
+            max_chunk = max_chunk.max(wb);
+            for (i, s) in g.streams.iter().enumerate() {
+                for (j, b) in [&s.positions, &s.colors, &s.uvs, &s.indices].iter().enumerate() { sec[i][j] += b.len() as u64; }
+                verts[i] += s.vertex_count as u64;
+                idx[i] += s.index_count as u64;
+                u32_streams += s.index_u32 as u32;
+                for c in s.uvs.chunks_exact(4) {
+                    max_u = max_u.max(u16::from_le_bytes([c[0], c[1]]));
+                    max_v = max_v.max(u16::from_le_bytes([c[2], c[3]]));
+                }
+            }
+        }
+        sizes.sort_unstable();
+        let mib = |b: u64| b as f64 / (1 << 20) as f64;
+        let total: u64 = sec.iter().flatten().sum();
+        let v: u64 = verts.iter().sum();
+        println!("{path}: radius {r} around chunk ({ccx},{ccy}), {} chunks in the disc, {non_empty} non-empty, max_z {}",
+            disc.len(), voxel_core::view::world_max_z(world));
+        println!("  total {:.1} MiB, {v} verts, {} indices ({u32_streams} Uint32 streams); per non-empty chunk: median {:.1} KiB, p95 {:.1} KiB, max {:.1} KiB",
+            mib(total), idx.iter().sum::<u64>(),
+            sizes.get(sizes.len() / 2).copied().unwrap_or(0) as f64 / 1024.0,
+            sizes.get(sizes.len() * 95 / 100).copied().unwrap_or(0) as f64 / 1024.0,
+            max_chunk as f64 / 1024.0);
+        for (i, name) in ["opaque", "transparent", "emissive"].iter().enumerate() {
+            println!("  {name:12} {:>8} verts  pos {:.1} / col {:.1} / uv {:.1} / idx {:.1} MiB",
+                verts[i], mib(sec[i][0]), mib(sec[i][1]), mib(sec[i][2]), mib(sec[i][3]));
+        }
+        if let Some(p) = &pack { println!("  uv range: U ≤ {max_u} half-tiles, V ≤ {max_v} (atlas_rows {})", p.atlas_rows); }
+        let col: [u64; 4] = std::array::from_fn(|j| sec.iter().map(|s| s[j]).sum());
+        let pct = |b: u64| 100.0 * b as f64 / total as f64;
+        println!("  share: pos {:.0}% (of which the Int16x4 pad {:.0}%), col {:.0}%, uv {:.0}%, idx {:.0}%",
+            pct(col[0]), pct(2 * v), pct(col[1]), pct(col[2]), pct(col[3]));
     }
 
     /// Plan §5.3's Off / Classic / Smooth cost table on real worlds (27.4b). Not a gate — run by hand:

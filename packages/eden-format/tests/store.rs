@@ -1,11 +1,13 @@
 //! The store's own contract: create → first commit → rename, ords and SUMMARY, compaction, the
-//! decode fallback, refusals, reserved types and GENERATOR. Ports Emod's `section_writer`,
+//! decode fallback, refusals, reserved types (kept by compaction, K.6-5a), MOD_DATA, LIGHTING and GENERATOR. Ports Emod's `section_writer`,
 //! `section_fallback` and `section_errors` (the store half; the converter half is 26.2's).
 
 mod common;
 
 use common::*;
-use eden_format::emod::{Codec, EncodedColumn, Error, OpenOptions, ReadStatus, RecordType, Store, BAND};
+use eden_format::emod::{
+    parse_mod_data, Codec, EncodedColumn, Error, OpenOptions, ReadStatus, RecordType, Store, BAND,
+};
 
 fn ords(s: &Store) -> Vec<((i32, i32), u32)> {
     s.columns().into_iter().map(|c| ((c.x, c.z), c.ord)).collect()
@@ -311,27 +313,156 @@ fn a_length_limited_open_reads_the_earlier_state() {
 }
 
 /// A reserved type is a member of its batch (the batch check counts it) and otherwise ignored;
-/// `verify` reports it; compaction refuses while it is present (29.11).
+/// `verify` reports it; compaction keeps it verbatim (K.6-5a, 37.6 — was refused by 29.11).
 #[test]
-fn reserved_types_are_counted_ignored_reported_and_block_compaction() {
+fn reserved_types_are_counted_ignored_reported_and_kept_by_compaction() {
     let tmp = TempDir::new("reserved");
     let p = tmp.path("r.emod");
     let mut f = fixture("f256-trailer.2batch.emod");
     let prov = walk(&f).into_iter().find(|q| q.rtype == 5).unwrap();
-    f[prov.off + 4] = 13;
+    f[prov.off + 4] = 200;
     reseal(&mut f, prov);
+    let frame = f[prov.off + 4..prov.off + 20].to_vec();
+    let payload = f[prov.poff..prov.poff + prov.plen].to_vec();
     std::fs::write(&p, &f).unwrap();
     let mut s = Store::open_rw(&p).unwrap();
     assert!(!s.damaged() && !s.torn(), "the batch still checks: the reserved record is a member");
     assert!(!s.has_record(RecordType::Provenance));
-    assert_eq!(s.state_digest().unwrap(), expected_for("f256-trailer.2batch.emod").digest, "ignored");
+    let digest = expected_for("f256-trailer.2batch.emod").digest;
+    assert_eq!(s.state_digest().unwrap(), digest, "ignored");
     let v = s.verify().unwrap();
-    assert!(v.len() == 1 && v[0].contains("reserved type 13"), "verify reports it: {v:?}");
-    // 29.11: compaction refuses (file unchanged) rather than dropping an unknown record.
-    let before = std::fs::read(&p).unwrap();
-    assert!(matches!(s.compact(), Err(Error::Invalid(m)) if m.contains("type 13")));
-    assert_eq!(std::fs::read(&p).unwrap(), before, "file unchanged");
+    assert!(v.len() == 1 && v[0].contains("reserved type 200"), "verify reports it: {v:?}");
+    s.compact().unwrap();
+    assert_eq!(s.state_digest().unwrap(), digest);
     assert!(!with_suffix_exists(&p), "no .compact temp left");
+    drop(s);
+    let out = std::fs::read(&p).unwrap();
+    let kept: Vec<_> = walk(&out).into_iter().filter(|q| q.rtype == 200).collect();
+    assert_eq!(kept.len(), 1, "the type-200 record survives compaction");
+    assert_eq!(out[kept[0].off + 4..kept[0].off + 20], frame[..], "header fields verbatim");
+    assert_eq!(out[kept[0].poff..kept[0].poff + kept[0].plen], payload[..], "payload verbatim");
+    // and a later incremental save keeps it too
+    let mut s = Store::open_rw(&p).unwrap();
+    s.begin_batch();
+    s.put_record(RecordType::Creatures, &[]).unwrap();
+    s.commit().unwrap();
+    s.compact().unwrap();
+    drop(s);
+    assert_eq!(walk(&std::fs::read(&p).unwrap()).iter().filter(|q| q.rtype == 200).count(), 1);
+}
+
+/// A reserved-type record that doesn't decode is damage like any live record: compaction refuses.
+#[test]
+fn an_undecodable_reserved_record_blocks_compaction() {
+    let tmp = TempDir::new("reserved-bad");
+    let p = tmp.path("r.emod");
+    let mut f = fixture("f256-trailer.2batch.emod");
+    let prov = walk(&f).into_iter().find(|q| q.rtype == 5).unwrap();
+    f[prov.off + 4] = 77;
+    f[prov.off + 16] ^= 1; // aux no longer matches the stored length: never decodes
+    reseal(&mut f, prov);
+    std::fs::write(&p, &f).unwrap();
+    let mut s = Store::open_rw(&p).unwrap();
+    assert!(!s.damaged(), "reserved types aren't decoded on open");
+    let before = std::fs::read(&p).unwrap();
+    assert!(matches!(s.compact(), Err(Error::Damaged(_))));
+    assert!(s.damaged());
+    assert_eq!(std::fs::read(&p).unwrap(), before, "file unchanged");
+    assert!(!with_suffix_exists(&p));
+}
+
+/// K.6-5 `MOD_DATA` framing, in Emod's words (emod.py selftest's MOD_DATA section).
+#[test]
+fn mod_data_framing() {
+    let good = mod_data(&[("a_pack", &[1, 2, 3]), ("wires", &[]), ("z9", &[7; 300])]);
+    let es = parse_mod_data(&good).unwrap();
+    assert_eq!(es.iter().map(|e| (e.0.as_str(), e.1.len())).collect::<Vec<_>>(), [("a_pack", 3), ("wires", 0), ("z9", 300)]);
+    let err = |b: &[u8]| parse_mod_data(b).unwrap_err();
+    assert_eq!(err(&good[..5]), "MOD_DATA is 5 B, shorter than its 8-byte head");
+    let mut v2 = good.clone();
+    v2[0] = 2;
+    assert_eq!(err(&v2), "MOD_DATA version 2 (this reader knows 1)");
+    let many: Vec<(String, Vec<u8>)> = (0..65).map(|i| (format!("p{i:03}"), vec![])).collect();
+    let many: Vec<(&str, &[u8])> = many.iter().map(|(a, b)| (a.as_str(), b.as_slice())).collect();
+    assert_eq!(err(&mod_data(&many)), "MOD_DATA count 65 > 64");
+    assert_eq!(err(&mod_data(&[("Bad-Id", &[])])), "MOD_DATA entry 0: id 'Bad-Id' breaks [a-z0-9_]{1,24}");
+    assert_eq!(err(&mod_data(&[("b", &[]), ("a", &[])])), "MOD_DATA entry 1: id 'a' not after 'b' (ascending, distinct)");
+    assert_eq!(err(&mod_data(&[("a", &[]), ("a", &[])])), "MOD_DATA entry 1: id 'a' not after 'a' (ascending, distinct)");
+    assert_eq!(err(&mod_data(&[("big", &vec![0; 65_537])])), "MOD_DATA entry 0 ('big'): 65537 B > 65536");
+    let mut trail = good.clone();
+    trail.push(0);
+    assert_eq!(err(&trail), "MOD_DATA has 1 trailing byte(s) after entry 3");
+    let mut pad = mod_data(&[("ab", &[])]);
+    pad[8 + 5] = b'x'; // a byte after the NUL that ends the id
+    assert_eq!(err(&pad), "MOD_DATA entry 0: id not NUL-padded");
+    let mut short = mod_data(&[("ab", &[1, 2, 3])]);
+    short.truncate(short.len() - 1);
+    assert_eq!(err(&short), "MOD_DATA entry 0 ('ab'): 3 B run past the record");
+}
+
+/// `MOD_DATA` (13) and `LIGHTING` (14) are known types: written by `put_record` (MOD_DATA
+/// compressed, LIGHTING raw), read back, checked by `verify`, kept by compaction after the
+/// singletons and before the columns (MOD_DATA first), and not part of the state digest.
+#[test]
+fn mod_data_and_lighting_round_trip() {
+    let tmp = TempDir::new("moddata");
+    let p = tmp.path("m.emod");
+    let md = mod_data(&[("wires", &[1, 2].repeat(300)), ("zz", b"x")]);
+    let li = [1u8, 0, 1, 1, 1, 0, 0, 0];
+    let mut s = new_world(&p, 4);
+    s.put_column(10, 10, &make_column(&mut Rng(5), 4, 2)).unwrap();
+    s.commit().unwrap();
+    let digest = s.state_digest().unwrap();
+    s.begin_batch();
+    assert!(matches!(s.put_record(RecordType::ModData, &md[..md.len() - 1]), Err(Error::Invalid(_))), "refuses bad framing");
+    assert!(matches!(s.put_record(RecordType::Lighting, &li[..7]), Err(Error::Invalid(_))));
+    s.put_record(RecordType::ModData, &md).unwrap();
+    s.put_record(RecordType::Lighting, &li).unwrap();
+    s.commit().unwrap();
+    assert_eq!(s.state_digest().unwrap(), digest, "neither is in the state digest");
+    assert!(s.verify().unwrap().is_empty(), "known types: verify is clean");
+    assert_eq!(s.read_record(RecordType::ModData).unwrap(), (ReadStatus::Ok, md.clone()));
+    assert_eq!(s.read_record(RecordType::Lighting).unwrap(), (ReadStatus::Ok, li.to_vec()));
+    s.compact().unwrap();
+    assert_eq!(s.read_record(RecordType::ModData).unwrap().1, md);
+    assert_eq!(s.read_record(RecordType::Lighting).unwrap().1, li);
+    drop(s);
+    let f = std::fs::read(&p).unwrap();
+    let recs = walk(&f);
+    let at = |t: u8| recs.iter().position(|r| r.rtype == t).unwrap();
+    assert!(at(3) < at(13) && at(13) < at(14) && at(14) < at(1), "after the singletons, MOD_DATA first, before the columns");
+    assert_eq!(f[recs[at(13)].off + 5], Codec::Zstd as u8, "MOD_DATA compressed");
+    assert_eq!(f[recs[at(14)].off + 5], Codec::None as u8, "LIGHTING raw");
+}
+
+/// `verify` names a malformed `MOD_DATA` (which Emod ignores, whole) in Emod's words, and
+/// compaction still keeps it verbatim (only a pack storing something replaces it).
+#[test]
+fn verify_reports_a_malformed_mod_data_and_compaction_keeps_it() {
+    let tmp = TempDir::new("moddata-bad");
+    let p = tmp.path("m.emod");
+    let mut s = new_world(&p, 4);
+    s.set_codec(Codec::None); // stored raw, so the test can edit it in place
+    s.put_record(RecordType::ModData, &mod_data(&[("ok", b"1")])).unwrap();
+    s.commit().unwrap();
+    drop(s);
+    // put_record refuses a malformed one, so break the good one and reseal its batch
+    let mut f = std::fs::read(&p).unwrap();
+    let md = *walk(&f).iter().find(|r| r.rtype == 13).unwrap();
+    assert_eq!(f[md.off + 5], Codec::None as u8);
+    f[md.poff] = 2; // version 2
+    reseal(&mut f, md);
+    let bad = f[md.poff..md.poff + md.plen].to_vec();
+    std::fs::write(&p, &f).unwrap();
+    let mut s = Store::open_rw(&p).unwrap();
+    assert!(!s.damaged(), "malformed framing is not damage");
+    let v = s.verify().unwrap();
+    assert_eq!(v, ["MOD_DATA version 2 (this reader knows 1) (the game ignores this MOD_DATA)"]);
+    s.compact().unwrap();
+    drop(s);
+    let f = std::fs::read(&p).unwrap();
+    let md = *walk(&f).iter().find(|r| r.rtype == 13).unwrap();
+    assert_eq!(f[md.poff..md.poff + md.plen], bad[..], "kept verbatim, malformed");
 }
 
 #[test]
@@ -444,4 +575,40 @@ fn with_suffix_exists(p: &std::path::Path) -> bool {
     let mut o = p.as_os_str().to_owned();
     o.push(".compact");
     std::path::Path::new(&o).exists()
+}
+
+#[test]
+fn compact_to_matches_compact_and_leaves_the_source_alone() {
+    let tmp = TempDir::new("compact-to");
+    let p = tmp.path("w.emod");
+    let mut s = new_world(&p, 16);
+    s.set_codec(Codec::None);
+    let mut c = make_column(&mut Rng(9), 16, 16);
+    for i in 0..4 {
+        c[i] ^= 1;
+        if i > 0 {
+            s.begin_batch();
+        }
+        s.put_column(40, 40, &c).unwrap();
+        s.commit().unwrap();
+    }
+    let before = std::fs::read(&p).unwrap();
+    let limit = s.truncation_point();
+    let dest = tmp.path("w.compacted.emod");
+    // read-only store at the commit, as the session tick opens it
+    let mut ro = Store::open_with(&p, OpenOptions { len_limit: Some(limit), ..OpenOptions::default() }).unwrap();
+    ro.set_codec(Codec::None);
+    ro.compact_to(&dest).unwrap();
+    assert!(matches!(ro.compact_to(&dest), Err(Error::Invalid(_))), "dest must not exist");
+    assert_eq!(std::fs::read(&p).unwrap(), before, "the source is untouched");
+    let out = std::fs::read(&dest).unwrap();
+    s.compact().unwrap();
+    let inplace = std::fs::read(&p).unwrap();
+    assert_eq!(out.len(), inplace.len());
+    let at = out.iter().zip(&inplace).position(|(a, b)| a != b);
+    assert_eq!(at, None, "same bytes as in-place compaction");
+    let mut d = Store::open(&dest).unwrap();
+    let mut got = vec![0u8; 16 * BAND];
+    d.read_column(40, 40, &mut got).unwrap();
+    assert_eq!(got, c);
 }

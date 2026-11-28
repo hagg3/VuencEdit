@@ -333,7 +333,7 @@ pub(crate) fn stage4_dir(name: &str) -> std::path::PathBuf {
 pub(crate) fn ws_with_disk_image(bytes: Vec<u8>, dest: &std::path::Path) -> WorldState {
     fs::write(dest, &bytes).expect("write test destination");
     let md = fs::metadata(dest).expect("stat test destination");
-    let mut ws = ws_with(bytes);
+    let mut ws = ws_with_mapped(bytes); // E: the world is a .eden on disk
     ws.disk_image = Some(DiskImage::from_metadata(dest, &md, false));
     ws
 }
@@ -807,7 +807,7 @@ pub(crate) fn test_wal_bound_to_its_destination() {
     newer[4096..4096 + 32768].fill(0x33);
     let held = dir.join("held"); // keep the old inode alive so the new file can't reuse it
     fs::hard_link(&dest, &held).unwrap();
-    save_world_inner(&parse_world_inner(mmap_from_bytes(newer.clone())).unwrap(), dest.to_str().unwrap(), false)
+    save_world_inner(&mapped_world_from(newer.clone()), dest.to_str().unwrap(), false)
         .expect("full save");
     assert_eq!(fs::metadata(&dest).unwrap().len(), base_len, "same length: only identity can tell");
     assert!(!has_committed_wal(&dest), "a log for a replaced file must not count as committed");
@@ -914,7 +914,7 @@ pub(crate) fn test_full_write_establishes_disk_image_for_next_incremental() {
     let dir = stage4_dir("save_as");
     let original = make_bumpy_world_grid(2, 8, |_, _| 20);
     let dest = dir.join("saved-as.eden");
-    let state: AppState = RwLock::new(ws_with(original.clone())); // no disk image: nothing loaded from a file
+    let state: AppState = RwLock::new(ws_with_mapped(original.clone())); // no disk image: nothing loaded from a file (E: a .eden writer follows)
 
     {
         let mut ws = write_ws(&state);
@@ -1014,18 +1014,18 @@ pub(crate) fn test_record_full_write_ignores_a_stale_capture() {
 /// whose own face (along the same normal) isn't exposed, since that's a different visible run.
 #[test]
 pub(crate) fn test_face_fill_connected_cells() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
 
     // A 3-cell Stone floor at z=10, all with an exposed top face (air at z=11) — one connected run.
     for lx in 3..=5 {
-        world.bytes[blk(lx, 5, 10)] = 2; // Stone
+        put(&mut world, blk(lx, 5, 10), 2); // Stone
     }
     // Disconnected Stone cell elsewhere — must NOT be swept in.
-    world.bytes[blk(10, 10, 10)] = 2;
+    put(&mut world, blk(10, 10, 10), 2);
     // Adjacent Stone cell (lx=6) whose top face is covered by another block — same type, but not
     // the same visible face, so the BFS must stop before it even though it's 4-connected in-plane.
-    world.bytes[blk(6, 5, 10)] = 2;
-    world.bytes[blk(6, 5, 11)] = 2;
+    put(&mut world, blk(6, 5, 10), 2);
+    put(&mut world, blk(6, 5, 11), 2);
 
     let mut cells = find_connected_face_cells(&world, 3, 5, 10, 0, 0, 1, false, 4_000);
     cells.sort();
@@ -1040,7 +1040,7 @@ pub(crate) fn test_face_fill_connected_cells() {
 /// full-map RGBA buffer (the Rust-side replacement for the old JS canvas→base64 path).
 #[test]
 pub(crate) fn test_export_png_encodes_valid() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
     let w = (world.w_chunks * 16) as i32;
     let h = (world.h_chunks * 16) as i32;
     let patch = render_pixels_patch(&world, 0, 0, w - 1, h - 1, None);
@@ -1056,7 +1056,7 @@ pub(crate) fn test_export_png_encodes_valid() {
 /// the cap. The fixture column (3,5) has wood@z0, stone@z17, dirt@z48.
 #[test]
 pub(crate) fn test_cutaway_cap_render_and_surface() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
 
     assert_eq!(surface_z(&world, 3, 5), Some(48), "uncapped surface = the true top block");
     assert_eq!(surface_z_capped(&world, 3, 5, Some(63)), Some(48), "cap above everything = no change");
@@ -1078,7 +1078,7 @@ pub(crate) fn test_cutaway_cap_render_and_surface() {
 /// position" would silently move the respawn point too (and vice versa).
 #[test]
 pub(crate) fn test_set_point_home_and_start_are_independent_fields() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
 
     // Neither field is set in the fixture (all-zero header), so both readers say None.
     assert_eq!(read_spawn(&world), None, "fresh fixture has no home");
@@ -1158,7 +1158,7 @@ pub(crate) fn test_ipc_envelope_framing() {
 /// would shift the zoomed-out map against the tile grid it's drawn into.
 #[test]
 pub(crate) fn test_render_lod_matches_sampled_full_render() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
     let w = (world.w_chunks * 16) as i32;
     let h = (world.h_chunks * 16) as i32;
     let full = render_pixels_patch(&world, 0, 0, w - 1, h - 1, None);
@@ -1205,7 +1205,7 @@ pub(crate) fn test_render_lod_matches_sampled_full_render() {
 /// second save does NOT overwrite an already-present .bak.
 #[test]
 pub(crate) fn test_backup_semantics() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = mapped_world_from(make_test_world());
 
     let tmp     = std::env::temp_dir().join("eden_test_backup.eden");
     let tmp_bak = std::env::temp_dir().join("eden_test_backup.eden.bak");
@@ -1239,7 +1239,7 @@ pub(crate) fn test_backup_semantics() {
 /// toggling the setting mid-session doesn't produce two backups.
 #[test]
 pub(crate) fn test_compressed_backup_semantics() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = mapped_world_from(make_test_world());
 
     let tmp = std::env::temp_dir().join(format!("eden_test_zbackup_{}.eden", std::process::id()));
     let tmp_bak_zip = std::env::temp_dir().join(format!("eden_test_zbackup_{}.eden.bak.zip", std::process::id()));
@@ -1568,10 +1568,16 @@ pub(crate) fn natural_preview_renders() {
 /// no longer a constant (a mountainous biome must vary in brightness).
 #[test]
 pub(crate) fn classic_and_tg2_previews_render() {
-    let img = preview_classic_world(16, 16, false, 7, 2, 32, 64).expect("classic preview");
-    assert!(img.width <= 64 && img.height <= 64);
+    let spec = classic_spec(7);
+    let p = preview_world(spec, 64, AreaArg { w: 16, h: 16 }).expect("classic preview");
+    let (img, marks) = (p.image, p.marks.expect("classic marks"));
+    assert_eq!((img.width, img.height), (128, 128), "Emod's 128×128 preview");
     assert_eq!(img.pixels.len(), (img.width * img.height * 4) as usize);
-    assert!(img.pixels.iter().any(|&c| c != 0));
+    assert!(img.pixels.chunks(4).all(|px| px[3] == 255));
+    assert_eq!(marks.step, 4);
+    // 16 chunks × 16 blocks / 4 per pixel = 64 px, centred on the image (chunk 4096's middle = px 64).
+    assert_eq!(marks.area, [30.0, 30.0, 64.0, 64.0]);
+    assert!(marks.spawn.iter().all(|&v| (30.0..94.0).contains(&v)), "spawn inside the saved area: {:?}", marks.spawn);
     let t = preview_tg2_world(16, 7, 3, 64, None, None, None, None).expect("tg2 preview");
     assert_eq!(t.pixels.len(), (t.width * t.height * 4) as usize);
     let lum: std::collections::HashSet<u8> = t.pixels.chunks(4).map(|p| p[0]).collect();
@@ -1586,14 +1592,13 @@ pub(crate) fn world_create_is_atomic_and_cancellable() {
     let ps = p.to_str().unwrap().to_string();
     let tmp = format!("{ps}.tmp");
     let _ = fs::remove_file(&p); let _ = fs::remove_file(&tmp);
-    create_classic_world_inner(ps.clone(), "Atomic".into(), 2, 2, false, 7, 2, 0, true, false, 1, true, true, &mut |_, _| {})
+    create_world_inner(&classic_spec(7), &ps, "Atomic", 64, AreaArg { w: 2, h: 2 }, &mut |_, _| {})
         .expect("create failed");
     assert!(p.exists() && !std::path::Path::new(&tmp).exists(), "complete file, no temp");
     let _ = fs::remove_file(&p);
 
     // Cancel from the first progress callback: generation stops, nothing is written.
-    let r = create_classic_world_inner(ps.clone(), "Atomic".into(), 4, 4, false, 7, 2, 0, true, false, 1, true, true,
-        &mut |_, _| cancel_world_gen());
+    let r = create_world_inner(&classic_spec(7), &ps, "Atomic", 64, AreaArg { w: 4, h: 4 }, &mut |_, _| cancel_world_gen());
     assert_eq!(r.unwrap_err(), GEN_CANCELLED);
     assert!(!p.exists() && !std::path::Path::new(&tmp).exists(), "cancel leaves no file");
 }
@@ -1712,13 +1717,6 @@ pub(crate) fn natural_generator_no_foliage_on_water() {
     }
 }
 
-pub(crate) fn classic_cfg(seed: u32, caves: bool, trees: u64) -> ClassicConfig {
-    ClassicConfig {
-        seed, variance: 3.0, base_height: 32, gen_caves: caves, tall_caves: false,
-        tree_spacing: trees, flowers: true, clouds: true,
-    }
-}
-
 pub(crate) fn count_blocks(chunks: &[Vec<u8>], t_height: usize, bt: u8) -> usize {
     let mut n = 0;
     for data in chunks {
@@ -1729,44 +1727,22 @@ pub(crate) fn count_blocks(chunks: &[Vec<u8>], t_height: usize, bt: u8) -> usize
     n
 }
 
-/// Flowers (block 73) must stay sparse — too many crash the modern game's
-/// sprite loader — and must be absent entirely when the option is off.
-#[test]
-pub(crate) fn classic_flowers_are_sparse() {
-    let (wc, hc) = (4usize, 4usize);
-    let t_height = 64usize;
-
-    let mut on: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_classic_world(&mut on, wc, hc, &classic_cfg(2024, true, 0), t_height, &mut |_, _| {});
-    let flowers = count_blocks(&on, t_height, 73);
-    let grass   = count_blocks(&on, t_height, 8);
-    assert!(grass > 0, "expected a grass surface");
-    // Far below the ~25% surface coverage of the old (crashing) decoration.
-    assert!(flowers * 20 < grass, "flowers not sparse: {flowers} flowers vs {grass} grass");
-
-    let mut off_cfg = classic_cfg(2024, true, 0);
-    off_cfg.flowers = false;
-    let mut off: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_classic_world(&mut off, wc, hc, &off_cfg, t_height, &mut |_, _| {});
-    assert_eq!(count_blocks(&off, t_height, 73), 0, "flowers present with option off");
-}
-
 /// The header `version` field selects the column format the game expects:
 /// 64z legacy worlds = ≤4, New Dawn 256z worlds = ≥5 (5/6 observed in the wild).
 /// Writing 4 for a 256z world makes the game misread it as 64z (the
 /// "legacy-conversion" corruption look).
 #[test]
 pub(crate) fn world_file_version_matches_format() {
-    for (extended, want_version, want_stride) in [(false, 4u32, 32_768u64), (true, 5u32, 131_072u64)] {
-        let p = std::env::temp_dir().join(format!("eden_ver_{extended}.eden"));
+    let flat = NewWorldSpec::Flat { stone_depth: 3, dirt_depth: 2 };
+    for (spec, extended, want_version, want_stride) in [
+        (classic_spec(7), false, 4u32, 32_768u64), (classic_spec(7), true, 5u32, 131_072u64),
+        (flat.clone(), false, 4, 32_768), (flat, true, 5, 131_072),
+    ] {
+        let p = std::env::temp_dir().join(format!("eden_ver_{extended}_{}.eden", std::process::id()));
         let ps = p.to_str().unwrap().to_string();
         let _ = fs::remove_file(&p);
-        create_classic_world_inner(
-            ps.clone(), "VerTest".into(),
-            2, 2, extended,
-            7, 2, 0, true, false, 1, true, true,
-            &mut |_, _| {},
-        ).expect("create failed");
+        create_world_inner(&spec, &ps, "VerTest", if extended { 256 } else { 64 }, AreaArg { w: 2, h: 2 }, &mut |_, _| {})
+            .expect("create failed");
 
         let b = fs::read(&p).expect("read back");
         let version = u32::from_le_bytes(b[92..96].try_into().unwrap());
@@ -1897,155 +1873,12 @@ pub(crate) fn tg2_warped_borders_not_axis_aligned() {
         "transition seam is too straight (axis-aligned): only {} distinct switch columns", switches.len());
 }
 
-/// Weeds (block 11) must appear on the surface but stay at most half of the
-/// ground cover (grass 8 + weeds 11) — too many were never the crash cause
-/// (flowers were), but the legacy look keeps grass dominant.
-#[test]
-pub(crate) fn classic_weeds_present_and_bounded() {
-    let (wc, hc) = (4usize, 4usize);
-    let t_height = 64usize;
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_classic_world(&mut chunks, wc, hc, &classic_cfg(2024, true, 0), t_height, &mut |_, _| {});
-    let grass = count_blocks(&chunks, t_height, 8);
-    let weeds = count_blocks(&chunks, t_height, 11);
-    assert!(weeds > 0, "expected some tall grass / weeds on the surface");
-    assert!(weeds <= grass, "weeds ({weeds}) exceed half the ground cover (grass {grass})");
-}
-
-/// Tall caves must carve open air higher up (closer to the surface) than the
-/// shallow legacy cave band, and produce variegated walls (slate, type 14).
-#[test]
-pub(crate) fn classic_tall_caves_reach_higher() {
-    let (wc, hc) = (4usize, 4usize);
-    let t_height = 64usize;
-    // Highest *deep* air cell (≥8 below the column's surface, so the legacy
-    // holey dirt skin is excluded and only caves count).
-    let highest_cave_air = |chunks: &[Vec<u8>]| -> i32 {
-        let mut hi = -1i32;
-        for data in chunks {
-            for lx in 0..16 { for ly in 0..16 {
-                let mut top = 0i32;
-                for z in 0..t_height { if chunk_get(data, lx, ly, z) != 0 { top = z as i32; } }
-                for z in (1..=(top - 8).max(0)).rev() {
-                    if chunk_get(data, lx, ly, z as usize) == 0 { if z > hi { hi = z; } break; }
-                }
-            }}
-        }
-        hi
-    };
-    let mut normal_cfg = classic_cfg(2024, true, 0);
-    normal_cfg.clouds = false; // clouds raise `top` and leak sky air into the measure
-    let mut normal: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_classic_world(&mut normal, wc, hc, &normal_cfg, t_height, &mut |_, _| {});
-    let mut tall_cfg = normal_cfg;
-    tall_cfg.tall_caves = true;
-    let mut tall: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_classic_world(&mut tall, wc, hc, &tall_cfg, t_height, &mut |_, _| {});
-
-    assert!(highest_cave_air(&tall) > highest_cave_air(&normal),
-        "tall caves ({}) should reach higher than normal caves ({})",
-        highest_cave_air(&tall), highest_cave_air(&normal));
-    // Tall caves use the same materials as normal caves: stone (2) + dark
-    // stone (10) only — no cobblestone/slate (14).
-    assert_eq!(count_blocks(&tall, t_height, 14), 0, "tall caves must not contain slate/cobblestone");
-}
-
-/// The classic generator must run cross-chunk without panicking, lay bedrock,
-/// fill terrain, and produce a grass surface somewhere.
-#[test]
-pub(crate) fn classic_generator_fills_terrain() {
-    let (wc, hc) = (3usize, 3usize);
-    let t_height = 64usize;
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    let center = generate_classic_world(&mut chunks, wc, hc, &classic_cfg(2024, true, 50), t_height, &mut |_, _| {});
-    assert!(center >= 3 && center < t_height, "centre surface z out of range: {center}");
-
-    let mut grass = 0usize;
-    for data in &chunks {
-        for lx in 0..16 {
-            for ly in 0..16 {
-                assert_eq!(chunk_get(data, lx, ly, 0), 1, "missing bedrock");
-                for z in 1..t_height {
-                    if matches!(chunk_get(data, lx, ly, z), 8 | 11) { grass += 1; }
-                }
-            }
-        }
-    }
-    assert!(grass > 0, "classic terrain produced no grass surface");
-}
-
-/// With caves on, the carved 3D-noise tunnels must open at least one interior
-/// air cell that would be solid stone when caves are disabled.
-#[test]
-pub(crate) fn classic_generator_caves_carve_air() {
-    let (wc, hc) = (3usize, 3usize);
-    let t_height = 64usize;
-    let cfg_caves = classic_cfg(555, true, 0);
-    let cfg_solid = classic_cfg(555, false, 0);
-
-    // Heightmap is identical for both (same seed); compare interior fills.
-    let noise = ClassicNoise::new(555);
-    let bw = wc * 16;
-    let mut carved_air = 0usize;
-    for cy in 0..hc {
-        for cx in 0..wc {
-            let mut a = vec![0u8; 32_768];
-            let mut b = vec![0u8; 32_768];
-            let mut heights = vec![0u16; bw * (hc * 16)];
-            for wy in 0..(hc * 16) {
-                for wx in 0..bw {
-                    heights[wy * bw + wx] = classic_height(&noise, wx as f64, wy as f64, &cfg_caves, t_height) as u16;
-                }
-            }
-            fill_classic_chunk(&mut a, cx, cy, wc, &heights, &cfg_caves, &noise, t_height);
-            fill_classic_chunk(&mut b, cx, cy, wc, &heights, &cfg_solid, &noise, t_height);
-            for lx in 0..16 {
-                for ly in 0..16 {
-                    for z in 1..t_height {
-                        if chunk_get(&a, lx, ly, z) == 0 && chunk_get(&b, lx, ly, z) == 2 {
-                            carved_air += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert!(carved_air > 0, "caves did not carve any air pockets");
-}
-
-/// Every tree trunk must sit on grass (8) or tall grass / weeds (11).
-#[test]
-pub(crate) fn classic_trees_only_on_grass() {
-    let (wc, hc) = (4usize, 4usize);
-    let t_height = 64usize;
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_classic_world(&mut chunks, wc, hc, &classic_cfg(31337, false, 12), t_height, &mut |_, _| {});
-
-    let water_mask = vec![false; wc * 16 * hc * 16];
-    let gen = WorldGen { chunks: &mut chunks, wc, hc, t_height, water_mask: &water_mask };
-    let mut trunk_bases = 0usize;
-    for wy in 0..(hc * 16) as i32 {
-        for wx in 0..(wc * 16) as i32 {
-            for z in 1..t_height as i32 {
-                if gen.get(wx, wy, z) == 6 && gen.get(wx, wy, z - 1) != 6 {
-                    // Bottom of a trunk: the block below must be grass/weeds.
-                    let below = gen.get(wx, wy, z - 1);
-                    assert!(below == 8 || below == 11,
-                        "trunk base at ({wx},{wy},{z}) sits on block {below}, not grass/weeds");
-                    trunk_bases += 1;
-                }
-            }
-        }
-    }
-    assert!(trunk_bases > 0, "no trees were generated to validate");
-}
-
 /// Full-file identity: parsing a fixture and saving it back without any edits
 /// must reproduce the original bytes exactly (not just header + pointer table).
 #[test]
 pub(crate) fn test_parse_save_parse_full_identity() {
     let original = make_test_world();
-    let world = parse_world_inner(mmap_from_bytes(original.clone())).expect("parse failed");
+    let world = mapped_world_from(original.clone());
 
     let tmp = std::env::temp_dir().join("eden_test_full_identity.eden");
     let _ = fs::remove_file(&tmp);
@@ -2055,7 +1888,7 @@ pub(crate) fn test_parse_save_parse_full_identity() {
     assert_eq!(original, saved_bytes, "unedited save must be byte-identical to the source file");
 
     // Re-parsing the saved file must reproduce the same test blocks.
-    let world2 = parse_world_inner(mmap_from_bytes(saved_bytes)).expect("re-parse failed");
+    let world2 = mapped_world_from(saved_bytes);
     assert_eq!(world2.bytes[blk(3, 5, 0)], 7, "Wood survives parse->save->parse");
     assert_eq!(world2.bytes[blk(3, 5, 17)], 2, "Stone survives parse->save->parse");
     assert_eq!(world2.bytes[pnt(3, 5, 17)], 5, "paint survives parse->save->parse");
@@ -2340,21 +2173,21 @@ pub(crate) fn test_sculpt_coherent_noise() {
 /// build_lamp_index buckets each lamp under its chunk coord; an empty world → empty index.
 #[test]
 pub(crate) fn build_lamp_index_buckets_lamps_by_chunk() {
-    let empty = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let empty = world_from(make_test_world());
     assert!(build_lamp_index(&empty).is_empty(), "world with no lamps → empty index");
 
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let mut world = world_from(make_test_world());
     // Place a lamp (type 72) at lx=4, ly=6, z=5 in chunk (0,0).
-    world.bytes[blk(4, 6, 5)] = 72;
+    put(&mut world, blk(4, 6, 5), 72);
     let index = build_lamp_index(&world);
     assert_eq!(index.get(&(0, 0)).map(sorted_lamps), Some(vec![[4, 6, 5]]), "lamp bucketed at its chunk with local coords");
 
     // The band-major linear scan (audit H3) must decode `(lx, ly, lz)` back out of a flat
     // half-band offset correctly in *every* band, and must never read the paint half — a paint
     // byte that happens to hold 72 is colour index 72, not a lamp.
-    world.bytes[blk(15, 15, 63)] = 72; // last voxel of the last band
-    world.bytes[blk(0, 0, 16)] = 72;   // first voxel of band 1
-    world.bytes[pnt(1, 1, 20)] = 72;   // paint byte — must be ignored
+    put(&mut world, blk(15, 15, 63), 72); // last voxel of the last band
+    put(&mut world, blk(0, 0, 16), 72);   // first voxel of band 1
+    put(&mut world, pnt(1, 1, 20), 72);   // paint byte — must be ignored
     let lamps = sorted_lamps(&build_lamp_index(&world).remove(&(0, 0)).expect("lamps present"));
     assert_eq!(lamps, vec![[0, 0, 16], [4, 6, 5], [15, 15, 63]],
                "every band decoded, paint half-band skipped");
@@ -2390,7 +2223,8 @@ pub(crate) fn app_state_readers_do_not_block_each_other() {
 pub(crate) fn edit_and_replay_delta(ws: &mut WorldState, z_range: Option<(i32, i32)>, writes: &[(usize, u8)]) {
     let pre = snapshot_chunks_full(ws.world.as_ref().unwrap(), &[(0, 0)], z_range);
     for &(off, byte) in writes {
-        ws.world.as_mut().unwrap().bytes[off] = byte;
+        let abs = at(ws.world.as_ref().unwrap(), off); // `off` is laid out for make_test_world()
+        ws.world.as_mut().unwrap().bytes[abs] = byte;
     }
     let world = ws.world.as_ref().unwrap();
     let snaps: Vec<ChunkSnapshot> = pre.into_iter()
@@ -2405,7 +2239,7 @@ pub(crate) fn edit_and_replay_delta(ws: &mut WorldState, z_range: Option<(i32, i
 #[test]
 pub(crate) fn lamp_index_delta_tracks_place_and_remove() {
     let mut ws = WorldState::new();
-    ws.world = Some(parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed"));
+    ws.world = Some(world_from(make_test_world()));
     lamp_build_now(&ws.lamp_index, ws.world.as_ref().unwrap());
     assert!(ws.lamp_index.snapshot().is_empty(), "starts with no lamps");
 
@@ -2426,7 +2260,7 @@ pub(crate) fn lamp_index_delta_tracks_place_and_remove() {
 #[test]
 pub(crate) fn lamp_index_delta_handles_full_delta_and_skips_paint() {
     let mut ws = WorldState::new();
-    ws.world = Some(parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed"));
+    ws.world = Some(world_from(make_test_world()));
     lamp_build_now(&ws.lamp_index, ws.world.as_ref().unwrap());
 
     // Fill band 0's entire block half with lamps → 4096 changed bytes over an 8192-byte
@@ -2453,7 +2287,7 @@ pub(crate) fn lamp_index_delta_handles_full_delta_and_skips_paint() {
 #[test]
 pub(crate) fn lamp_delta_dropped_for_unscanned_chunk_then_scan_sees_the_edit() {
     let mut ws = WorldState::new();
-    ws.world = Some(parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed"));
+    ws.world = Some(world_from(make_test_world()));
     // ws.lamp_index starts empty — chunk (0,0) has never been scanned.
     edit_and_replay_delta(&mut ws, None, &[(blk(4, 6, 5), 72)]);
     assert!(ws.lamp_index.snapshot().is_empty(),
@@ -2471,7 +2305,7 @@ pub(crate) fn lamp_delta_dropped_for_unscanned_chunk_then_scan_sees_the_edit() {
 #[test]
 pub(crate) fn lamp_delta_applied_for_scanned_chunk_matches_rescan() {
     let mut ws = WorldState::new();
-    ws.world = Some(parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed"));
+    ws.world = Some(world_from(make_test_world()));
     {
         let world = ws.world.as_ref().unwrap();
         ws.lamp_index.lamps_in_region(world, 0, 0, 15, 15, 1.0); // scans chunk (0,0)
@@ -2503,7 +2337,7 @@ pub(crate) fn lamp_delta_applied_for_scanned_chunk_matches_rescan() {
 /// bucket at all (buckets are only created for non-empty results).
 #[test]
 pub(crate) fn lamp_free_chunk_is_marked_scanned_not_rescanned() {
-    let world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
+    let world = world_from(make_test_world());
     let index = LampIndex::default();
     assert!(index.lamps_in_region(&world, 0, 0, 15, 15, 1.0).is_empty(), "no lamps yet");
     assert!(index.snapshot().is_empty(), "lamp-free chunk gets no bucket");
@@ -2519,7 +2353,7 @@ pub(crate) fn lamp_free_chunk_is_marked_scanned_not_rescanned() {
 #[test]
 pub(crate) fn lamp_index_clear_resets_scanned() {
     let mut ws = WorldState::new();
-    ws.world = Some(parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed"));
+    ws.world = Some(world_from(make_test_world()));
     lamp_build_now(&ws.lamp_index, ws.world.as_ref().unwrap());
     ws.lamp_index.clear();
     // A delta into (0,0) after clear must be dropped again — proof `scanned` was reset, not
@@ -2532,9 +2366,9 @@ pub(crate) fn lamp_index_clear_resets_scanned() {
 /// `build_lamp_index` scan finds for every populated chunk, once every chunk has been queried.
 #[test]
 pub(crate) fn on_demand_scan_matches_full_build() {
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
-    world.bytes[blk(4, 6, 5)] = LAMP_BLOCK_TYPE;
-    world.bytes[blk(0, 0, 16)] = LAMP_BLOCK_TYPE;
+    let mut world = world_from(make_test_world());
+    put(&mut world, blk(4, 6, 5), LAMP_BLOCK_TYPE);
+    put(&mut world, blk(0, 0, 16), LAMP_BLOCK_TYPE);
     let full = build_lamp_index(&world);
 
     let index = LampIndex::default();
@@ -2553,8 +2387,8 @@ pub(crate) fn on_demand_scan_matches_full_build() {
 #[test]
 pub(crate) fn lamp_full_box_fast_path_preserves_results() {
     let mut ws = WorldState::new();
-    let mut world = parse_world_inner(mmap_from_bytes(make_test_world())).expect("parse failed");
-    world.bytes[blk(4, 6, 5)] = LAMP_BLOCK_TYPE;
+    let mut world = world_from(make_test_world());
+    put(&mut world, blk(4, 6, 5), LAMP_BLOCK_TYPE);
     ws.world = Some(world);
     let w = ws.world.as_ref().unwrap();
 
@@ -2579,3 +2413,304 @@ pub(crate) fn lamp_full_box_fast_path_preserves_results() {
     assert!(after.is_empty(), "fast path must still reflect the removed lamp");
 }
 
+
+// ── 38.2: the EMG1 mirror rides through every writer ──────────────────────────────────────────
+
+/// 38.2 (plan §5, risk b): a Classic world's `EMG1` mirror (header 152..188) and its `level_seed`
+/// survive every path that writes a world: rename, set spawn, ⌘S incremental and full, Save As
+/// `.eden`, autosave + recovery, Materialize and Expand outputs, and Save a Copy from a native
+/// `.emod` (37.N4c). Each output must keep `hdr[152..188]` byte-equal, and reopen as the same
+/// Classic generator (source: mirror).
+#[test]
+pub(crate) fn mirror_survives_every_writer() {
+    use eden_format::generator::{encode_mirror, encode_record, ClassicGen, Generator, Source};
+    let g = ClassicGen { trees: 3, hilliness: 1, ..ClassicGen::default_new(4242) };
+    let mirror = encode_mirror(&g);
+    let want = worldgen::resolve::GeneratorInfo::from(&Generator::Classic { g, source: Source::Mirror });
+    let check = |b: &[u8], what: &str| {
+        assert_eq!(&b[152..188], &mirror[..], "{what}: the mirror must survive");
+        assert_eq!(&b[0..4], &g.seed.to_le_bytes(), "{what}: level_seed must survive");
+    };
+    let reopen = |p: &std::path::Path, what: &str| {
+        let st: AppState = RwLock::new(WorldState::new());
+        let meta = load_world_inner(p.to_str().unwrap().into(), &st, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(meta.generator, want, "{what}: reopens as the same Classic generator");
+        let temp = read_ws(&st).temp_path.clone();
+        drop(st);
+        if let Some(t) = temp { let _ = fs::remove_file(t); }
+    };
+
+    let dir = stage4_dir("mirror_writers");
+    let mut bytes = make_bumpy_world_grid(2, 8, |_, _| 20);
+    bytes[0..4].copy_from_slice(&g.seed.to_le_bytes());
+    bytes[152..188].copy_from_slice(&mirror);
+    let source = dir.join("world.eden");
+    // Wired like `rebase_session`: the file on disk as the DiskImage, plus a staged temp.
+    let mut ws = ws_with_disk_image(bytes.clone(), &source);
+    let staged = dir.join("staged.eden");
+    fs::write(&staged, &bytes).unwrap();
+    ws.temp_path = Some(staged);
+    let state: AppState = RwLock::new(ws);
+    let paths = autosave_paths_at(&dir.join("appdata"));
+    fs::create_dir_all(dir.join("appdata")).unwrap();
+    reopen(&source, "as built");
+
+    // Header writers: rename (`rename_world`) and set spawn (`set_spawn_pos`'s body).
+    rename_world_inner(&mut write_ws(&state), "Mirror Test".into()).unwrap();
+    check(&world_bytes(&read_ws(&state)), "rename");
+    {
+        let mut ws = write_ws(&state);
+        write_spawn(ws.world.as_mut().unwrap(), 7.0, 9.0);
+        ws.dirty.mark_header();
+    }
+    check(&world_bytes(&read_ws(&state)), "set spawn");
+
+    // An edit, an autosave tick, then ⌘S incremental (header + one chunk in place).
+    rebase_edit(&state, 0);
+    autosave_world_inner(&state, &paths, None, None).expect("tick 1");
+    let seq = try_incremental_save_seq(&state, source.to_str().unwrap(), false).unwrap().expect("incremental is eligible").seq;
+    rebase_after_save_inner(&state, &paths, &source, false, seq);
+    check(&fs::read(&source).unwrap(), "⌘S incremental");
+    reopen(&source, "⌘S incremental");
+
+    // ⌘S full (the atomic rewrite), with its re-base.
+    rebase_edit(&state, 1);
+    rebase_full_save(&state, &paths, &source, false);
+    check(&fs::read(&source).unwrap(), "⌘S full");
+    reopen(&source, "⌘S full");
+
+    // Save As `.eden` (a full write to a new path).
+    let save_as = dir.join("save-as.eden");
+    save_world_inner(read_ws(&state).world.as_ref().unwrap(), save_as.to_str().unwrap(), false).expect("save as");
+    check(&fs::read(&save_as).unwrap(), "Save As .eden");
+    reopen(&save_as, "Save As .eden");
+
+    // Autosave + recovery (an edit neither earlier delete touched).
+    {
+        let mut ws = write_ws(&state);
+        with_edit(&mut ws, "place", (20, 20, 21, 21), |w| {
+            set_block_abs(w, 20, 20, 40, 7, 0);
+            Ok(())
+        }).expect("edit");
+    }
+    autosave_world_inner(&state, &paths, None, None).expect("tick 2");
+    let fresh: AppState = RwLock::new(WorldState::new());
+    let meta = load_autosave_inner(&fresh, &paths).expect("recovery");
+    check(&world_bytes(&read_ws(&fresh)), "autosave recovery");
+    assert_eq!(meta.generator, want, "autosave recovery resolves the mirror");
+    let temp = read_ws(&fresh).temp_path.clone();
+    drop(fresh);
+    if let Some(t) = temp { let _ = fs::remove_file(t); }
+
+    // Materialize (adds a chunk) and Expand (empty template: the rebuild path only).
+    {
+        let ws = read_ws(&state);
+        let world = ws.world.as_ref().unwrap();
+        let out = dir.join("materialize.eden");
+        let params = FlatChunkParams { chunk_size: world.chunk_size, stone_depth: 1, dirt_depth: 2, surface_z: 4 };
+        crate::worldgen::rebuild::materialize(out.to_str().unwrap(), world, &[(2, 0)], &params, || false, |_, _, _| {}).expect("materialize");
+        check(&fs::read(&out).unwrap(), "Materialize");
+        reopen(&out, "Materialize");
+
+        let out = dir.join("expand.eden");
+        crate::worldgen::rebuild::expand(out.to_str().unwrap(), world, Some((&[], &FxHashMap::default())), crate::worldgen::rebuild::ExpandShape::Holes, || false, |_, _, _| {})
+            .expect("expand");
+        check(&fs::read(&out).unwrap(), "Expand");
+        reopen(&out, "Expand");
+    }
+    drop(state);
+
+    // Save a Copy (37.N4c) from a native `.emod` that carries the mirror in its stored header and
+    // the matching GENERATOR record (what Emod writes after a Classic world's first save).
+    let emod = dir.join("classic.emod");
+    {
+        use eden_format::emod::{RecordType, Store};
+        let mut s = Store::create(&emod, 4, 1).unwrap();
+        let mut h = vec![0u8; 192];
+        h[0..4].copy_from_slice(&g.seed.to_le_bytes());
+        h[40..47].copy_from_slice(b"Classic");
+        h[92..96].copy_from_slice(&4i32.to_le_bytes());
+        h[152..188].copy_from_slice(&mirror);
+        s.begin_batch();
+        s.put_record(RecordType::WorldHeader, &h).unwrap();
+        s.put_record(RecordType::Creatures, &[]).unwrap();
+        s.put_record(RecordType::Generator, &encode_record(&g)).unwrap();
+        let mut col = vec![0u8; 4 * 8192];
+        col[..4096].fill(2);
+        s.put_column(4096, 4096, &col).unwrap();
+        s.put_column(4097, 4096, &col).unwrap();
+        s.commit().unwrap();
+    }
+    let native: AppState = RwLock::new(WorldState::new());
+    let meta = load_world_dir(emod.to_str().unwrap().into(), &native, None, Some(&dir), true).expect("native load");
+    assert_eq!(
+        meta.generator,
+        worldgen::resolve::GeneratorInfo::from(&Generator::Classic { g, source: Source::Record }),
+        "a native .emod resolves its record"
+    );
+    {
+        let mut ws = write_ws(&native);
+        with_edit(&mut ws, "test", (0, 0, 1, 1), |w| {
+            set_block_abs(w, 1, 1, 30, 7, 0);
+            Ok(())
+        }).unwrap();
+    }
+    let src = emod_native::prepare_copy(&native).expect("prepare copy");
+    let copy = dir.join("copy.eden");
+    emod_native::export_copy(&src, &copy, None).expect("export copy");
+    check(&fs::read(&copy).unwrap(), "Save a Copy");
+    reopen(&copy, "Save a Copy");
+    drop(native);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A Classic spec with Emod's new-world defaults.
+pub(crate) fn classic_spec(seed: i32) -> NewWorldSpec {
+    NewWorldSpec::Classic { seed, scale4: 4, hilliness: 2, caves: 0, trees: 2, flowers: true, clouds: true }
+}
+
+// ── 45.1: one per-world reset (`install_world`) and the world's identity (`world_epoch`) ──────────
+
+/// A-2's scratch repro (`scratch_recovery_keeps_stale_zip_identity`), kept: recovery used to reset
+/// every per-world field by hand except `zip_identity`, so a recovered world persisted its overview
+/// raster under a zip it is not. `install_world` resets it with everything else.
+#[test]
+fn recovery_clears_zip_identity() {
+    let (state, _src, paths, dir) = rebase_session("scratch_zipid", 2);
+    write_ws(&state).disk_image = None;            // force a Clone lineage
+    rebase_edit(&state, 0);
+    autosave_world_inner(&state, &paths, None, None).expect("tick");
+    let fresh: AppState = RwLock::new(WorldState::new());
+    let zip_file = dir.join("other.eden.zip");
+    fs::write(&zip_file, b"PK\x03\x04 not really").unwrap();
+    let zid = FileIdentity::of(&zip_file, &fs::metadata(&zip_file).unwrap());
+    { let mut ws = write_ws(&fresh);
+      ws.world = Some(world_from(make_bumpy_world_grid(2, 8, |_, _| 20)));
+      ws.zip_identity = Some(zid.clone()); }
+    load_autosave_inner(&fresh, &paths).expect("recovery");
+    let ws = read_ws(&fresh);
+    let stale = overview_persist_candidate(&ws).is_some_and(|c| c.path == zip_file);
+    drop(ws); rebase_cleanup(Some(fresh), &dir);
+    assert!(!stale, "recovered raster would be persisted under the other zip's identity");
+}
+
+/// Every per-world field set to something other than its default, then a close (`None`): all of
+/// them reset, both counters bump, and the outgoing world and temp come back for the caller to drop.
+/// Then an install takes its `Provenance`. (`emod` is the one field not seeded here: building an
+/// `EmodSession` needs an `.emod` fixture; `install_world` assigns it from `Provenance` like the rest.)
+#[test]
+fn install_world_resets_every_per_world_field() {
+    let (state, _src, paths, dir) = rebase_session("install_reset", 2);
+    rebase_edit(&state, 0);
+    rebase_edit(&state, 1);
+    autosave_world_inner(&state, &paths, None, None).expect("tick"); // a lineage
+    let mut ws = write_ws(&state);
+    undo_edit_inner(&mut ws).expect("undo"); // one undo entry left, one redo entry
+    let zip_file = dir.join("some.eden.zip");
+    fs::write(&zip_file, b"PK\x03\x04").unwrap();
+    let zid = FileIdentity::of(&zip_file, &fs::metadata(&zip_file).unwrap());
+    put(ws.world.as_mut().unwrap(), blk(4, 6, 5), LAMP_BLOCK_TYPE);
+    lamp_build_now(&ws.lamp_index, ws.world.as_ref().unwrap());
+    ws.clipboard = Some(super::epfab::rt_clip(1, None));
+    ws.paste_placements.push(Placement { x: 0, y: 0, z: 0, w: 1, h: 1, d: 1, ax: 0, ay: 0, az: 0, rtid: 1 });
+    ws.template_surface_cache.insert((0, 0), Box::new([[1u8; 4]; 256]));
+    ws.view_cap_z = Some(10);
+    ws.view_lod = 4;
+    ws.sculpt_session = Some(SculptSession { group_id: 1, fheight: Default::default(), carve_ref: Default::default() });
+    ws.selection_mask = Some(super::selection::mask_from(0, 0, 3, 3, |x, y| x == y));
+    *ws.fill_plan.get_mut().unwrap() = Some(Ok(worldgen::rebuild::FillPlan::Flat));
+    ws.ghost.set_pick(Some(5));
+    ws.dirty.mark_header();
+    ws.dirty.mark_trailer();
+    ws.dirty.mark_adopted();
+    ws.adopted = Some(AdoptedSidecars::default());
+    ws.zip_identity = Some(zid.clone());
+    ws.temp_shared = true;
+    assert!(!ws.lamp_index.snapshot().is_empty() && ws.autosave.is_some() && ws.disk_image.is_some());
+    assert!(!ws.undo_stack.is_empty() && !ws.redo_stack.is_empty() && ws.temp_path.is_some());
+    let (gen, epoch, seq) = (ws.lineage_gen, ws.world_epoch, ws.dirty.seq);
+    let staged = ws.temp_path.clone();
+
+    let s = ws.install_world(None, Provenance::default());
+    assert!(ws.world.is_none() && s.old_world.is_some());
+    assert_eq!(s.old_temp, staged, "the outgoing temp is the caller's to delete");
+    assert_eq!((ws.lineage_gen, ws.world_epoch, s.epoch), (gen + 1, epoch + 1, epoch + 1));
+    assert!(ws.clipboard.is_none() && ws.paste_placements.is_empty());
+    assert!(ws.undo_stack.is_empty() && ws.redo_stack.is_empty());
+    assert_eq!((ws.undo_bytes, ws.redo_bytes, ws.undo_groups, ws.redo_groups), (0, 0, 0, 0));
+    assert!(ws.lamp_index.snapshot().is_empty() && ws.template_surface_cache.len() == 0);
+    assert_eq!((ws.view_cap_z, ws.view_lod), (None, 1));
+    assert!(ws.sculpt_session.is_none() && ws.selection_mask.is_none());
+    assert!(ws.fill_plan.get_mut().unwrap().is_none() && ws.ghost.pick().is_none() && ws.ghost.cell_count() == 0);
+    let d = &ws.dirty;
+    assert!(d.since_journal.is_empty() && d.since_disk.is_empty() && d.since_base.is_empty() && d.since_load.is_empty());
+    assert!(!(d.header_journal || d.header_disk || d.header_base || d.header_load));
+    assert!(!(d.trailer_journal || d.trailer_disk || d.trailer_base || d.trailer_load || d.trailer_adopt_pending));
+    assert_ne!(d.seq, seq, "a swap moves `seq`, like any dirty change");
+    assert!(ws.autosave.is_none() && ws.adopted.is_none() && ws.disk_image.is_none());
+    assert!(ws.zip_identity.is_none() && ws.emod.is_none() && ws.temp_path.is_none() && !ws.temp_shared);
+
+    // An install takes its provenance (A-2: `zip_identity` included).
+    let temp = dir.join("next.eden");
+    let s2 = ws.install_world(Some(world_from(make_bumpy_world_grid(2, 8, |_, _| 20))),
+        Provenance { temp: Some(temp.clone()), temp_shared: true, zip_identity: Some(zid.clone()), ..Provenance::default() });
+    assert!(s2.old_world.is_none() && s2.old_temp.is_none() && ws.world.is_some());
+    assert_eq!((ws.world_epoch, s2.epoch), (epoch + 2, epoch + 2));
+    assert_eq!(ws.temp_path.as_ref(), Some(&temp));
+    assert!(ws.temp_shared && ws.zip_identity.as_ref().is_some_and(|z| z.path == zip_file));
+    drop(ws);
+    drop((s, s2));
+    rebase_cleanup(None, &dir);
+}
+
+/// LV2: `lineage_gen` moves on every ⌘S and discard, so it can't say "same world". `world_epoch`
+/// doesn't move across an edit, an autosave tick, undo, redo, a save's re-base or a discard — and
+/// every `EditResult` carries it.
+#[test]
+fn world_epoch_survives_save_rebase_and_discard() {
+    let (state, src, paths, dir) = rebase_session("epoch_survives", 2);
+    let epoch = read_ws(&state).world_epoch;
+    let now = || { let ws = read_ws(&state); (ws.world_epoch, ws.lineage_gen) };
+    let g0 = now().1;
+
+    let r = { let mut ws = write_ws(&state);
+        with_edit(&mut ws, "delete", (0, 0, 4, 4), |w| { delete_blocks_inner(w, 0, 0, 4, 4, 0, 63, None); Ok(()) }).expect("edit") };
+    assert_eq!(r.world_epoch, epoch);
+    assert_eq!(now(), (epoch, g0), "an edit moves neither");
+    autosave_world_inner(&state, &paths, None, None).expect("tick");
+    assert_eq!(now(), (epoch, g0), "a tick's own discharge moves neither");
+    let u = undo_edit_inner(&mut write_ws(&state)).expect("undo");
+    let r2 = redo_edit_inner(&mut write_ws(&state)).expect("redo");
+    assert_eq!((u.world_epoch, r2.world_epoch), (epoch, epoch));
+    assert_eq!(now(), (epoch, g0), "undo and redo move neither");
+    rebase_full_save(&state, &paths, &src, false);
+    assert_eq!(now(), (epoch, g0 + 1), "⌘S re-bases the lineage, not the world");
+    discard_autosave_inner(&state, &paths);
+    assert_eq!(now(), (epoch, g0 + 2), "a discard drops the lineage, not the world");
+    rebase_cleanup(None, &dir);
+}
+
+/// Each meta-returning install reports the epoch it installed under: two loads differ, and a
+/// recovery's meta matches the state it recovered into.
+#[test]
+fn world_meta_carries_the_installed_epoch() {
+    let dir = stage4_dir("epoch_meta");
+    let world_file = dir.join("w.eden");
+    fs::write(&world_file, make_bumpy_world_grid(2, 8, |_, _| 20)).unwrap();
+    let state: AppState = RwLock::new(WorldState::new());
+    let m1 = load_world_inner(world_file.to_str().unwrap().into(), &state, None).expect("load 1");
+    assert_eq!(m1.world_epoch, read_ws(&state).world_epoch);
+    let m2 = load_world_inner(world_file.to_str().unwrap().into(), &state, None).expect("load 2");
+    assert_eq!(m2.world_epoch, read_ws(&state).world_epoch);
+    assert_ne!(m1.world_epoch, m2.world_epoch, "a reload is a different world");
+
+    let (rs, _src, paths, rdir) = rebase_session("epoch_meta_rec", 2);
+    rebase_edit(&rs, 0);
+    autosave_world_inner(&rs, &paths, None, None).expect("tick");
+    let mr = load_autosave_inner(&state, &paths).expect("recovery");
+    assert_eq!(mr.world_epoch, read_ws(&state).world_epoch);
+    assert!(mr.world_epoch > m2.world_epoch);
+    rebase_cleanup(None, &rdir);
+    rebase_cleanup(Some(state), &dir);
+}

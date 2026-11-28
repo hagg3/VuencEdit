@@ -13,7 +13,7 @@ import { Icon } from "./icons";
 import { ICON, ROW_GAP, SPACE } from "./tokens";
 
 export default function BarPopover({ kind, label, title, icon, accent, iconOnly, children }: {
-  kind: "shape" | "more";
+  kind: "shape" | "more" | "symmetry";
   label: string; title: string; icon?: IconName; accent?: string; iconOnly?: boolean;
   children: ReactNode;
 }) {

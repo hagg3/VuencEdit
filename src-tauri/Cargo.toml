@@ -1,6 +1,6 @@
 [package]
 name = "eden-world-editor"
-version = "1.0.23"
+version = "1.0.30"
 description = "Eden world file editor"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -60,3 +60,8 @@ windows-core = "0.61"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSUserDefaults", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow", "NSButton", "NSControl", "NSView", "NSResponder", "NSApplication"] }
+
+[dev-dependencies]
+# Test-only hashes (38.1: the noise pin, the Classic generator's table SHA and profile pins).
+# Already in the workspace lock via eden-format.
+sha2 = "0.10"

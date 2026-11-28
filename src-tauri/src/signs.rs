@@ -46,11 +46,34 @@ pub(crate) fn stem_of(name: &str) -> String {
     n
 }
 
-/// `[signs_<stem>.eden.dat, cmd_<stem>.eden.dat]` beside `world_path`.
+/// The folder id when `world_path` is an Emod world folder's `Worlds/<id>/world.emod` (37.9 / K.0w).
+/// Only that exact shape: a loose `world.emod` elsewhere keeps the `signs_<stem>` naming.
+pub(crate) fn folder_world_id(world_path: &Path) -> Option<String> {
+    let is_world = world_path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("world.emod"));
+    let dir = world_path.parent()?;
+    let in_worlds = dir.parent()?.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Worlds"));
+    let id = dir.file_name()?.to_string_lossy().into_owned();
+    (is_world && in_worlds && !id.is_empty()).then_some(id)
+}
+
+/// `[signs…, cmd…]` sidecars for `world_path`: `signs.eden.dat` / `cmd.eden.dat` inside an Emod
+/// world folder (`folder_world_id`), else `signs_<stem>.eden.dat` / `cmd_<stem>.eden.dat` beside it.
 pub(crate) fn sidecar_paths(world_path: &Path) -> [PathBuf; 2] {
+    if folder_world_id(world_path).is_some() {
+        return ["signs", "cmd"].map(|k| world_path.with_file_name(format!("{k}.eden.dat")));
+    }
     let name = world_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let stem = stem_of(&name);
     ["signs_", "cmd_"].map(|k| world_path.with_file_name(format!("{k}{stem}.eden.dat")))
+}
+
+/// The title / Recent name for a world whose header name is blank: the folder id for an Emod
+/// world folder, else the file's stem (never the bare "world").
+pub(crate) fn fallback_name(world_path: &Path) -> String {
+    folder_world_id(world_path).unwrap_or_else(|| {
+        let n = world_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        stem_of(&n)
+    })
 }
 
 /// Adopt the sidecars beside `world_path` into `trailer` (plan §6.2). Returns the adopted files and
@@ -115,6 +138,20 @@ mod tests {
         assert_eq!(c, Path::new("/worlds/cmd_afwx…pbgv.eden.dat"));
         let [s, _] = sidecar_paths(Path::new("/worlds/x.emod"));
         assert_eq!(s, Path::new("/worlds/signs_x.eden.dat"));
+    }
+
+    #[test]
+    fn emod_world_folders_use_plain_sidecar_names_and_the_folder_id() {
+        let w = Path::new("/data/Emod/Worlds/1792737652-azaz/world.emod");
+        assert_eq!(folder_world_id(w).as_deref(), Some("1792737652-azaz"));
+        let [s, c] = sidecar_paths(w);
+        assert_eq!(s, Path::new("/data/Emod/Worlds/1792737652-azaz/signs.eden.dat"));
+        assert_eq!(c, Path::new("/data/Emod/Worlds/1792737652-azaz/cmd.eden.dat"));
+        assert_eq!(fallback_name(w), "1792737652-azaz");
+        // a loose world.emod (or one not under Worlds/) keeps the stem naming
+        assert_eq!(folder_world_id(Path::new("/x/Other/id/world.emod")), None);
+        assert_eq!(sidecar_paths(Path::new("/x/world.emod"))[0], Path::new("/x/signs_world.eden.dat"));
+        assert_eq!(fallback_name(Path::new("/x/My World.eden.gz")), "My World");
     }
 
     /// Sidecar adoption against a synthetic pair: the trailer wins per section.

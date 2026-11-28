@@ -3892,7 +3892,8 @@ const FlyView3D = forwardRef<FlyView3DRef, {
         // blocky; distant shadows are barely visible through fog anyway, so cap the self-shadowing
         // radius and let a bigger map keep the near ones crisp.
         const half = Math.min(reach, SHADOW_MAX_REACH) * 1.1;
-        const wantMapSize = loadRadiusRef.current > 16 ? 4096 : 2048;
+        // P5e: capped at 2048² (4096² cost ~60–70 MB more; owner judges near-shadow crispness at d≈22).
+        const wantMapSize = 2048;
         if (sun.shadow.mapSize.x !== wantMapSize) {
           sun.shadow.mapSize.set(wantMapSize, wantMapSize);
           sun.shadow.map?.dispose();

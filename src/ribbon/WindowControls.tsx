@@ -2,8 +2,10 @@
  * Minimise · Maximise/Restore · Close for frameless windows — Windows always, and macOS while
  * Settings ▸ Experiments "Preview Windows title-bar controls" is on (see `windowChrome.ts`).
  *
- * Drawn as the top bar's own button material (`btnBase`), as three separate buttons shaped like the
- * ribbon-collapse button beside them (Close a little wider). The glyphs follow the
+ * Drawn as one Windows 7-style caption cluster (Stage 36.1): minimise · maximise · close share a
+ * single outer border with 1 px dividers, square top corners and rounded bottom corners, hanging
+ * flush from the top edge of the bar. Close is a muted red at rest and brightens on hover. The right inset is 6 px when windowed
+ * and 0 when maximised, so a mouse thrown into the corner lands on Close. The glyphs follow the
  * Windows Aero (Vista/7) caption set — and Photoshop CS6's dark take on it: a low bar, a box with
  * a heavy title-bar top edge, a bold X — filled with a soft top-lit gradient and set off by a dark
  * halo. Close is wider with a faint red cast that gains a soft red glow on hover — the Windows convention
@@ -22,11 +24,13 @@
  */
 import { useEffect, useId, useState, type CSSProperties, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BTN_RADIUS, DANGER, GRAD_HOVER, SHADOW_HOVER, TEXT, TEXT_DIM, TOPBAR_BTN_H, btnBase, lighten } from "./tokens";
+import { BORDER, DANGER, GRAD_HOVER, RADIUS, SHADOW_HOVER, TEXT, TEXT_DIM, btnBase, lighten } from "./tokens";
 import { RAMP, rgba } from "../theme/theme";
 
-const W_BTN = 26;   // same width as the ribbon-collapse button beside it
-const W_CLOSE = 36;
+const W_BTN = 26;   // Win7 proportions: 26 · 26 · 46 wide, 20 tall
+const W_CLOSE = 46;
+const H_BTN = 20;
+const INSET_WINDOWED = 6;
 
 /** Aero's dark glyph halo: a tight soft outline plus a 1 px drop, so the light glyph reads as
  *  embossed on the button face (CS6 did the same on its dark caption buttons). */
@@ -37,13 +41,13 @@ const HOVER_CSS = `
 .vx-winbtn { transition: background .09s, box-shadow .09s, color .09s; }
 .vx-winbtn:hover { background: ${GRAD_HOVER} !important; box-shadow: ${SHADOW_HOVER} !important; color: ${TEXT} !important; }
 .vx-winbtn[data-close="true"]:hover {
-  background: linear-gradient(${rgba(DANGER, 0.42)}, ${rgba(DANGER, 0.3)}), ${GRAD_HOVER} !important;
+  background: linear-gradient(${rgba(DANGER, 0.85)}, ${rgba(DANGER, 0.65)}), ${GRAD_HOVER} !important;
   box-shadow: ${SHADOW_HOVER}, 0 0 8px ${rgba(DANGER, 0.38)}, inset 0 0 0 1px ${rgba(DANGER, 0.45)} !important;
-  color: ${lighten(DANGER, 0.5)} !important;
+  color: ${RAMP.white} !important;
 }
 `;
 
-export default function WindowControls({ style }: { style?: CSSProperties }) {
+export default function WindowControls({ style, fixed }: { style?: CSSProperties; fixed?: boolean }) {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -57,7 +61,17 @@ export default function WindowControls({ style }: { style?: CSSProperties }) {
 
   const win = () => getCurrentWindow();
   return (
-    <div role="group" aria-label="Window controls" style={{ display: "flex", gap: 3, flexShrink: 0, alignSelf: "center", ...style }}>
+    <div role="group" aria-label="Window controls" style={{
+      display: "flex", gap: 1, flexShrink: 0, alignSelf: "flex-start", background: BORDER.outline,
+      padding: "0 1px 1px", boxSizing: "border-box",
+      borderRadius: `0 0 ${RADIUS.lg}px ${RADIUS.lg}px`, overflow: "hidden",
+      // Fixed (splash): pinned to the window corner. In the bar, which has 6 px right padding, a
+      // maximised window pulls the cluster out to the very edge.
+      ...(fixed
+        ? { position: "fixed", top: 0, right: maximized ? 0 : INSET_WINDOWED, zIndex: 10 }
+        : { marginRight: maximized ? -INSET_WINDOWED : 0 }),
+      ...style,
+    }}>
       <style>{HOVER_CSS}</style>
       <WinBtn label="Minimise" onClick={() => win().minimize()}>
         {g => <MinGlyph g={g} />}
@@ -150,7 +164,6 @@ function CloseGlyph({ g }: { g: Grid }) {
 function WinBtn({ label, onClick, children, close }: {
   label: string; onClick: () => void; children: (g: Grid) => ReactNode; close?: boolean;
 }) {
-  const r = BTN_RADIUS;
   const dpr = useDevicePixelRatio();
   const gradId = useId();
   const g = gridFor(dpr, `url(#${CSS.escape(gradId)})`);
@@ -160,12 +173,12 @@ function WinBtn({ label, onClick, children, close }: {
       className="vx-winbtn" type="button" title={label} aria-label={label} data-close={close || undefined}
       onClick={onClick}
       style={btnBase({
-        width: close ? W_CLOSE : W_BTN, height: TOPBAR_BTN_H, padding: 0, flexShrink: 0,
+        width: close ? W_CLOSE : W_BTN, height: H_BTN, padding: 0, flexShrink: 0,
         display: "flex", alignItems: "center", justifyContent: "center",
-        borderRadius: r,
+        borderRadius: 0, border: "none", boxShadow: "none",
         color: close ? lighten(DANGER, 0.5) : TEXT_DIM,
-        // Close carries a faint red cast at rest, layered over the shared button face.
-        ...(close ? { background: `linear-gradient(${rgba(DANGER, 0.2)}, ${rgba(DANGER, 0.1)}), ${btnBase().background}` } : null),
+        // Close: a muted red cast at rest that brightens on hover (see HOVER_CSS), layered over the shared button face.
+        ...(close ? { background: `linear-gradient(${rgba(DANGER, 0.42)}, ${rgba(DANGER, 0.3)}), ${btnBase().background}` } : null),
       })}
     >
       {/* Sized in device pixels, displayed at their CSS size: 1 viewBox unit = 1 physical pixel. */}

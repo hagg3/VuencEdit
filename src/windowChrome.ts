@@ -2,7 +2,7 @@
  * Which title-bar chrome this window has, and therefore what the top bar / splash must provide.
  *
  *   - **macOS** — `titleBarStyle: "Overlay"` (tauri.conf.json): no title bar, native traffic lights
- *     floated over our content at (12,11). We supply the drag region + left clearance.
+ *     floated over our content at (12,9). We supply the drag region + left clearance.
  *   - **Windows** — frameless (`decorations: false` in `tauri.windows.conf.json`). We supply the
  *     drag region *and* the minimise/maximise/close cluster (`ribbon/WindowControls.tsx`).
  *   - **Linux** — native decorations untouched; we supply nothing (a drag strip inside the ribbon

@@ -185,3 +185,18 @@ pub fn eden_header(version: i32, name: &str) -> Vec<u8> {
     h[92..96].copy_from_slice(&version.to_le_bytes());
     h
 }
+
+/// A `MOD_DATA` (13) payload: version 1, then each `(pack id, bytes)` in the order given.
+pub fn mod_data(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&1u32.to_le_bytes());
+    v.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (id, data) in entries {
+        let mut name = [0u8; 24];
+        name[..id.len()].copy_from_slice(id.as_bytes());
+        v.extend_from_slice(&name);
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(data);
+    }
+    v
+}
