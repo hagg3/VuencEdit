@@ -723,7 +723,7 @@ fn a_native_session_saves_only_into_its_own_emod() {
     .expect("an edit on a native session runs");
     assert_eq!(read_block_abs(ws.world.as_ref().unwrap(), 1, 1, 200), 7);
     assert_eq!(ws.undo_stack.len(), 1);
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert!(ws.world.as_ref().unwrap().bytes.to_vec() == before, "undo restores the opened world exactly");
     // A mapped (`.eden` / staged) world saves anywhere and autosaves, as before.
     let mut ws = WorldState::new();
@@ -826,6 +826,20 @@ fn arena_write_pins_and_survives_eviction() {
     assert!(w.bytes.to_vec() == want, "the image is the old one plus exactly the edit");
 }
 
+/// A-11: an edit that widens a slot (a write above the column's mask top) pins new pages, and the
+/// peak must cover them: `resident_peak >= resident` after any edit.
+#[test]
+fn pin_growth_raises_resident_peak() {
+    let mut ws = ws_of(edit_world(3, usize::MAX));
+    with_edit(&mut ws, "place", (19, 3, 19, 3), |w| {
+        set_block_abs(w, 19, 3, 50, 13, 2);
+        Ok(())
+    })
+    .expect("edit");
+    let st = arena_of(ws.world.as_ref().unwrap()).stats();
+    assert!(st.resident_peak >= st.resident, "peak {} < resident {}", st.resident_peak, st.resident);
+}
+
 /// Undo and redo after eviction restore exactly, at cap 0 (every safe point spills every pinned
 /// slot and evicts every unpinned one, so each step re-decodes from the session file) and at
 /// cap ∞ with a manual `evict_all` between steps (pins only, no spill). Same for an edit that
@@ -859,11 +873,11 @@ fn arena_undo_redo_pin() {
         let v1 = world_bytes(&ws);
         assert!(v1 != v0);
         evict(&mut ws);
-        undo_edit_inner(&mut ws).expect("undo");
+        step_history(&mut ws, Dir::Undo).expect("undo");
         evict(&mut ws);
         assert!(world_bytes(&ws) == v0, "cap {cap}: undo after eviction restores exactly");
         evict(&mut ws);
-        redo_edit_inner(&mut ws).expect("redo");
+        step_history(&mut ws, Dir::Redo).expect("redo");
         evict(&mut ws);
         assert!(world_bytes(&ws) == v1, "cap {cap}: redo after eviction restores exactly");
         evict(&mut ws);
@@ -878,7 +892,7 @@ fn arena_undo_redo_pin() {
         evict(&mut ws);
         assert!(world_bytes(&ws) == v1, "cap {cap}: a rolled-back edit leaves no trace after eviction");
         assert_eq!(ws.undo_stack.len(), 1);
-        undo_edit_inner(&mut ws).expect("undo");
+        step_history(&mut ws, Dir::Undo).expect("undo");
         evict(&mut ws);
         assert!(world_bytes(&ws) == v0);
     }
@@ -1362,7 +1376,7 @@ fn save_a_copy_exports_the_edited_session() {
         })
         .unwrap();
     }
-    let dirty_before = read_ws(&state).dirty.since_disk.len();
+    let dirty_before = read_ws(&state).dirty[Horizon::Disk].chunks.len();
     assert!(dirty_before > 0);
     let src = emod_native::prepare_copy(&state).expect("prepare");
     assert!(src.total_len >= src.occupied_len && src.occupied_len > 0);
@@ -1372,7 +1386,7 @@ fn save_a_copy_exports_the_edited_session() {
     {
         let ws = read_ws(&state);
         assert!(ws.is_native() && ws.emod.as_ref().is_some_and(|s| s.path == emod), "still editing the .emod");
-        assert_eq!(ws.dirty.since_disk.len(), dirty_before, "a copy discharges nothing");
+        assert_eq!(ws.dirty[Horizon::Disk].chunks.len(), dirty_before, "a copy discharges nothing");
     }
     // The copy is a plain .eden holding the edit and the rest of the world.
     let copy: AppState = RwLock::new(WorldState::new());

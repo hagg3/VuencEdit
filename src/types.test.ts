@@ -24,6 +24,14 @@ describe("decodeEditResult records (27.8a-1)", () => {
     expect(r.records).toEqual(records);
     expect(r.patch.pixels.length).toBe(4);
   });
+  it("passes world_epoch through (45.3)", () => {
+    const header = {
+      patch: { x: 0, y: 0, width: 0, height: 0, lod: 1 }, invalidate: false,
+      undo_depth: 0, redo_depth: 0, operation: "Delete", undo_dropped: false, warnings: [],
+      records: { seq: 0, droppedSigns: 0, droppedCmds: 0 }, changed_cells: 0, world_epoch: 3,
+    };
+    expect(decodeEditResult(buildEnvelope(header, new Uint8Array(0))).world_epoch).toBe(3);
+  });
 });
 
 describe("isNoOpEdit (22.3)", () => {

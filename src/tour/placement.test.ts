@@ -10,7 +10,7 @@ function rectAt(top: number, left: number, w = 100, h = 40): Rect {
 }
 
 describe("placeCard", () => {
-  it("centres the card when there is no target rect", () => {
+  it("centers the card when there is no target rect", () => {
     const { top, left } = placeCard(null, CARD, VW, VH, "auto");
     expect(top).toBeCloseTo((VH - CARD.h) / 2);
     expect(left).toBeCloseTo((VW - CARD.w) / 2);

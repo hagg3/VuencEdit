@@ -8,40 +8,27 @@ import winConf from "../../src-tauri/tauri.windows.conf.json";
 import { minRowWidth, rowWidth } from "./layout";
 import type { RibbonTab } from "./props";
 import { rowAvailable, solveRow, TAB_SPECS, tabMetrics } from "./specs";
-import { BLOCK_POPUP_GROUP_W, OPTIONS_BAR_H, POPUP_GROUP_W, RIBBON_BODY_HEIGHT, TOP_BAR_HEIGHT } from "./tokens";
+import { OPTIONS_BAR_H, POPUP_GROUP_W, RIBBON_BODY_HEIGHT, TOP_BAR_HEIGHT } from "./tokens";
 
-describe("specs: block group parity", () => {
-  // Home/Draw/3D's Block button is the bare `<BlockButton cmd=… tier={tier.block}
-  // declaredWidth={W("block")} />` call with no `dim`/`dimNote`/label override, so their spec
-  // entries must be pixel-identical. Sculpt's Block button *does* pass `dim`/`dimNote`
-  // ("Rock only") — an extra caption row that genuinely widens it (160 vs 134) — so it
-  // isn't part of the strict width match, only the invariants that hold regardless of that extra
-  // row (id, label, minTier).
-  const UNDIMMED_TABS = ["home", "draw", "3d"] as const;
-  const ALL_FOUR_TABS = ["home", "draw", "sculpt", "3d"] as const;
-
-  it("Home/Draw/3D declare the identical `block` group spec (width, minTier, label)", () => {
-    const blocks = UNDIMMED_TABS.map(tab => {
-      const g = TAB_SPECS[tab].groups.find(gr => gr.id === "block");
-      expect(g, `${tab}: no block group`).toBeDefined();
-      return g!;
-    });
-    const [first, ...rest] = blocks;
-    for (const b of rest) {
-      expect(b.widths).toEqual(first.widths);
-      expect(b.minTier).toBe(first.minTier);
-      expect(b.label).toBe(first.label);
+describe("specs: placement (53.4)", () => {
+  it("no tab has a `block` group: Block lives in the options bar", () => {
+    for (const [tab, spec] of Object.entries(TAB_SPECS)) {
+      expect(spec.groups.find(gr => gr.id === "block"), tab).toBeUndefined();
     }
   });
 
-  it("all four tabs' `block` group shares an id, a label and a minTier", () => {
-    for (const tab of ALL_FOUR_TABS) {
-      const g = TAB_SPECS[tab].groups.find(gr => gr.id === "block");
-      expect(g, `${tab}: no block group`).toBeDefined();
-      expect(g!.label).toBe("Block");
-      expect(g!.minTier).toBe("popup");
-      // Fixed-width by construction everywhere (14.5) — full and medium never differ within a tab.
-      expect(g!.widths.full).toBe(g!.widths.medium);
+  it("View has 7 groups (Render merged into Map View)", () => {
+    expect(TAB_SPECS.view.groups.map(gr => gr.id)).toEqual(["mapview", "zoom", "guides", "layout", "windows", "template", "textures"]);
+  });
+
+  it("the contextual `paste` tab is labelled Paste", () => {
+    expect(TAB_SPECS.paste.label).toBe("Paste");
+  });
+
+  it("no group label equals any tab label (W-RB-17)", () => {
+    const tabLabels = new Set(Object.values(TAB_SPECS).map(t => t.label));
+    for (const [tab, spec] of Object.entries(TAB_SPECS)) {
+      for (const gr of spec.groups) expect(tabLabels.has(gr.label), `${tab}.${gr.id} "${gr.label}"`).toBe(false);
     }
   });
 });
@@ -72,7 +59,7 @@ describe("specs: the ribbon never scrolls (Stage 15.4)", () => {
   it("popup widths are the fixed popup-button box, never a per-group number", () => {
     for (const tab of TABS) {
       for (const gr of TAB_SPECS[tab].groups) {
-        expect(gr.widths.popup, `${tab}.${gr.id}`).toBe(gr.id === "block" ? BLOCK_POPUP_GROUP_W : POPUP_GROUP_W);
+        expect(gr.widths.popup, `${tab}.${gr.id}`).toBe(POPUP_GROUP_W);
       }
     }
   });

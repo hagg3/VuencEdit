@@ -9,7 +9,7 @@ describe("editReloadPlan", () => {
     expect(s(p.core)).toEqual(["1,1"]);
     expect(p.halo).toEqual([]);
   });
-  it("edge edit adds only the face neighbour, never diagonals", () => {
+  it("edge edit adds only the face neighbor, never diagonals", () => {
     const p = editReloadPlan({ x: 16, y: 20, w: 1, h: 1 }, 0);
     expect(s(p.halo)).toEqual(["0,1"]);
     const c = editReloadPlan({ x: 31, y: 31, w: 1, h: 1 }, 0);
@@ -36,7 +36,7 @@ describe("editReloadPlan", () => {
       expect(editReloadPlan({ x: 17, y: 20, w: 1, h: 1 }, 0, true).halo).toEqual([]);
       expect(editReloadPlan({ x: 30, y: 20, w: 1, h: 1 }, 0, true).halo).toEqual([]);
     });
-    it("edge edit adds the one neighbour", () => {
+    it("edge edit adds the one neighbor", () => {
       expect(s(editReloadPlan({ x: 16, y: 20, w: 1, h: 1 }, 0, true).halo)).toEqual(["0,1"]);
     });
     it("corner edit adds both edges and the diagonal", () => {

@@ -72,14 +72,9 @@ export const GROUP_PAD_X = 7;
 export const POPUP_BTN_W = 60;
 /** Declared `widths.popup` of every ordinary group: the button plus the group shell's padding. */
 export const POPUP_GROUP_W = POPUP_BTN_W + 2 * GROUP_PAD_X;
-/** The Block button's popup form (MS: a single-button group never becomes a popup icon — it just
- *  narrows): swatch + caret, one click to the picker as before. */
-export const BLOCK_NARROW_W = 44;
-export const BLOCK_POPUP_GROUP_W = BLOCK_NARROW_W + 2 * GROUP_PAD_X;
 /** `GroupDivider`'s footprint: a 1px line with 1px margin either side. */
 export const GROUP_DIVIDER_W = 3;
-/** Kept clear at the row's right end for the absolutely-positioned Compact/Labels toggle, so the
- *  last group's label is never drawn under it. */
+/** Kept clear at the row's right end so the last group's label never sits at the very edge. */
 export const RIBBON_TRAIL_RESERVE = 64;
 
 /** Width of a split / "more" rail. One constant — `SplitButton` used 16 and `PaletteGroup` 15,
@@ -107,16 +102,6 @@ if (GROUP_PAD_TOP + GROUP_CONTENT_H + GROUP_LABEL_H + GROUP_PAD_BOTTOM !== RIBBO
 if (3 * SMALL_H + 2 * ROW_GAP !== LARGE_H || LARGE_H !== GROUP_CONTENT_H) {
   throw new Error("ribbon/tokens: 3×SMALL_H + 2×ROW_GAP must equal LARGE_H must equal GROUP_CONTENT_H");
 }
-
-/**
- * Compact command-bar ribbon (UI redesign r3, Stage 14.10, opt-in — never the default). Mirrors
- * the design mock's `--cmd-h`/`--opt-h`: a 32px icon-only command row over a 28px options row,
- * replacing the labelled body's fixed `RIBBON_BODY_HEIGHT` (96) with a much shorter one. See
- * `ribbon/CompactRibbon.tsx` and `ribbonHeight(collapsed, compact)` below.
- */
-export const CMD_BAR_H = 32;
-export const OPT_BAR_H = 28;
-export const COMPACT_BODY_HEIGHT = CMD_BAR_H + OPT_BAR_H;
 
 // ── Scales (Phase 1; type T.A as of Stage 14.7) ────────────────────────────────
 
@@ -326,3 +311,11 @@ export function lighten(hex: string, amount = 0.55): string {
   const mix = (c: number) => Math.round(c + (255 - c) * amount);
   return `rgb(${mix(r)},${mix(g)},${mix(b)})`;
 }
+
+/** One on-colour per exclusive set (53.9): the members of a set share a hue whatever their own
+ *  family, so a mode group never shows three different "on" colours. */
+export const EXCLUSIVE_ACCENT: Record<string, string> = {
+  mode3d: ACCENT.violet, mapview: ACCENT.primary, shadowStyle: ACCENT.warm, lampFalloff: ACCENT.warm,
+  wavyFill: ACCENT.primary, pasteHeight: ACCENT.clipboard,
+};
+

@@ -50,7 +50,7 @@ pub(crate) fn reset_land(
 pub(crate) fn reset_land_ws(ws: &mut WorldState, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<EditResult, String> {
     let world = ws.world.as_ref().ok_or("No world loaded")?;
     let max_z = voxel_core::view::world_max_z(world);
-    validate_selection(x1, y1, x2, y2, 0, max_z, max_z)?;
+    validate_selection(x1, y1, x2, y2, 0, max_z, crate::WorldLimits::of(Some(world)))?;
     // Bounds the edit's CPU time and patch, as for Delete; the undo limit below bounds its memory.
     validate_volume(x2 - x1 + 1, y2 - y1 + 1, max_z + 1)?;
     let (height, chunk_size) = (world_height(world), world.chunk_size);
@@ -158,7 +158,7 @@ mod tests {
     use crate::tests::mmap_from_bytes;
     use crate::worldgen::rebuild::tests::{bundled_world, chunk_of, classic_world, eden_bytes, legacy_world_bytes, loaded};
     use crate::worldgen::rebuild::{game_flat, VOID_REFUSAL};
-    use crate::{redo_edit_inner, set_block_abs, undo_edit_inner, with_edit, LoadedWorld};
+    use crate::{set_block_abs, step_history, with_edit, Dir, LoadedWorld};
     use eden_format::generator::{ClassicGen, Generator, DEFAULT_LEVEL_SEED};
     use std::sync::Arc;
 
@@ -335,10 +335,10 @@ mod tests {
         assert_ne!(bytes1, bytes0);
         assert_ne!(tail1, tail0);
 
-        undo_edit_inner(&mut ws).expect("undo");
+        step_history(&mut ws, Dir::Undo).expect("undo");
         assert_eq!(snapshot(&ws), bytes0, "undo restores every byte");
         assert_eq!(w(&ws).trailer_bytes(), tail0, "and the trailer, byte-identical");
-        redo_edit_inner(&mut ws).expect("redo");
+        step_history(&mut ws, Dir::Redo).expect("redo");
         assert_eq!(snapshot(&ws), bytes1);
         assert_eq!(w(&ws).trailer_bytes(), tail1);
     }
@@ -362,7 +362,7 @@ mod tests {
         let entry = ws.undo_stack.back().unwrap();
         assert!(matches!(entry.records.as_slice(), [crate::RecordOp::Dropped { .. }]), "one op, no air-rule repeat");
 
-        let u = undo_edit_inner(&mut ws).expect("undo");
+        let u = step_history(&mut ws, Dir::Undo).expect("undo");
         assert_eq!((u.records.dropped_signs, u.records.dropped_cmds), (0, 0), "undo never toasts");
         assert_eq!(w(&ws).trailer_bytes(), tail0);
     }
@@ -374,7 +374,7 @@ mod tests {
         let mut ws = seed0_ws(&[(4096, 4096), (4097, 4096)], &vec![7u8; 4 * BAND]);
         scribble(&mut ws, (0, 0, 0, 0), [5].into_iter());
         scribble(&mut ws, (1, 0, 1, 0), [5].into_iter());
-        undo_edit_inner(&mut ws).expect("undo");
+        step_history(&mut ws, Dir::Undo).expect("undo");
         put_sign(&mut ws, 3, 3, 40, "kept");
         let (bytes0, tail0) = (snapshot(&ws), w(&ws).trailer_bytes());
         let (undo0, redo0, seq0) = (ws.undo_stack.len(), ws.redo_stack.len(), ws.dirty.seq);
@@ -404,7 +404,7 @@ mod tests {
             assert!(!r.undo_dropped, "sparse={sparse}");
             assert!(ws.undo_bytes <= ws.undo_budget);
             assert_eq!(chunk_of(w(&ws), 4096, 4096), &flat64()[..]);
-            undo_edit_inner(&mut ws).expect("undo");
+            step_history(&mut ws, Dir::Undo).expect("undo");
             assert_eq!(snapshot(&ws), before, "sparse={sparse}: the reset is undoable");
         }
     }

@@ -4,6 +4,9 @@ import {
   brushFootprint,
   ellipsePixels,
   linePixels,
+  MAX_SHAPE_CELLS,
+  polygonCellEstimate,
+  shapeCellEstimate,
   penFootprint,
   polygonPixels,
   rectPixels,
@@ -248,12 +251,12 @@ describe("constrainShape (42.3)", () => {
     const d = constrainShape(S, r(22.6), "line", sh).b;
     expect(d.x - 10).toBe(d.y - 10);
   });
-  it("alt centres on start (odd widths)", () => {
+  it("alt centers on start (odd widths)", () => {
     const { a, b } = constrainShape(S, { x: 14, y: 13 }, "rect", { shift: false, alt: true });
     expect(a).toEqual({ x: 6, y: 7 });
     expect(b).toEqual({ x: 14, y: 13 });
   });
-  it("shift+alt is a square centred on start; zero drag is stable", () => {
+  it("shift+alt is a square centerd on start; zero drag is stable", () => {
     const { a, b } = constrainShape(S, { x: 13, y: 11 }, "rect", { shift: true, alt: true });
     expect(a).toEqual({ x: 7, y: 7 });
     expect(b).toEqual({ x: 13, y: 13 });
@@ -288,5 +291,26 @@ describe("straightStrokeCells (42.5)", () => {
   it("de-duplicates overlapping footprints", () => {
     const c = straightStrokeCells({ x: 0, y: 0 }, { x: 3, y: 0 }, p => [p, { x: p.x + 1, y: p.y }]);
     expect(c.length).toBe(5);
+  });
+});
+
+describe("shape cell caps (audit F-1)", () => {
+  const wp = (x: number, y: number): WP => ({ x, y });
+  it("estimates never undercount what the builders produce", () => {
+    const a = wp(3, 5), b = wp(40, 22);
+    for (const mode of ["fill", "outline"] as const) {
+      expect(shapeCellEstimate("rect", a, b, mode)).toBeGreaterThanOrEqual(rectPixels(a, b, mode).length);
+      expect(shapeCellEstimate("ellipse", a, b, mode)).toBeGreaterThanOrEqual(ellipsePixels(a, b, mode).length);
+    }
+    const tri = [wp(0, 0), wp(30, 4), wp(10, 25)];
+    for (const mode of ["fill", "outline"] as const) {
+      expect(polygonCellEstimate(tri, mode)).toBeGreaterThanOrEqual(polygonPixels(tri, mode).length);
+    }
+  });
+  it("a world-sized fill is over the cap, a modest one is not, without building a cell", () => {
+    expect(shapeCellEstimate("rect", wp(0, 0), wp(4095, 4095), "fill")).toBeGreaterThan(MAX_SHAPE_CELLS);
+    expect(shapeCellEstimate("rect", wp(0, 0), wp(99, 99), "fill")).toBeLessThanOrEqual(MAX_SHAPE_CELLS);
+    expect(shapeCellEstimate("rect", wp(0, 0), wp(4095, 4095), "outline")).toBeLessThanOrEqual(MAX_SHAPE_CELLS);
+    expect(shapeCellEstimate("line", wp(0, 0), wp(4095, 4095), "fill")).toBe(0);
   });
 });

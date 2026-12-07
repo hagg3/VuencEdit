@@ -387,7 +387,7 @@ export default function BlockPaintPicker({
           )}
           {/* No-paint swatch */}
           <div
-            title={isFill ? "No paint (use block default colour)" : "No paint (unpainted blocks only)"}
+            title={isFill ? "No paint (use block default color)" : "No paint (unpainted blocks only)"}
             onClick={() => onPaintChange(0)}
             style={{
               width: 18, height: 18, flexShrink: 0,
@@ -405,7 +405,7 @@ export default function BlockPaintPicker({
               const paintTexUrl = texturePack && bt !== null ? tintedSwatch(bt, pIdx, texturePack) : null;
               return (
                 <div
-                  key={i} title={`Paint colour ${i + 1}`} {...hoverProps(`Paint ${pIdx}`)}
+                  key={i} title={`Paint color ${i + 1}`} {...hoverProps(`Paint ${pIdx}`)}
                   onClick={() => onPaintChange(pIdx)}
                   style={{
                     width: 18, height: 18,

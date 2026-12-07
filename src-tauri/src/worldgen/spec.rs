@@ -6,23 +6,16 @@
 //! - **Classic / Flat** are column-pure, so they stream through [`writer::stream_world`] over a saved
 //!   area centred on chunk 4096,4096 (cap [`MAX_AREA_SIDE`] per side). Classic writes the seed and the
 //!   `EMG1` mirror (plan §0 #7); Flat writes seed 0 and no mirror.
-//! - **Natural / TG2** are the legacy whole-world generators (`legacy/`, bodies unchanged since 38.3b):
-//!   their own caps, the memory-budget check, the area starting at 4096, seed 0, no mirror.
 
 use serde::{Deserialize, Serialize};
 
 use super::classic1x::ClassicGen;
-use super::legacy::{create_natural_world, create_tg2_world, preview_natural_world, preview_tg2_world};
 use super::preview::classic_preview;
 use super::writer::{self, Area};
 use super::{gen_progress_reporter, generate_flat_chunk, FlatChunkParams, PreviewImage};
 
 /// Classic and Flat: chunks per side of the saved area (owner, 2026-11-22; 8 GiB at 256z).
 pub(crate) const MAX_AREA_SIDE: u32 = 256;
-/// Natural keeps its old whole-world cap (it holds every chunk in RAM).
-const MAX_NATURAL_SIDE: u32 = 128;
-/// Natural/TG2 previews keep their old resolution.
-const LEGACY_PREVIEW_PX: u32 = 220;
 
 /// The saved area's size in chunks (`spec.ts` `Area`).
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -37,18 +30,6 @@ pub(crate) enum NewWorldSpec {
     /// Emod's seeded Classic (`classic1x`). `size` is always Extended (owner, 2026-11-22), so it isn't a field.
     Classic { seed: i32, scale4: u8, hilliness: u8, caves: u8, trees: u8, flowers: bool, clouds: bool },
     Flat { stone_depth: u8, dirt_depth: u8 },
-    /// Legacy: the old `create_natural_world` parameters.
-    Natural {
-        seed: u32, base_height: u32, roughness_level: u32, erosion_level: u32, terrain_scale_level: u32,
-        extreme: bool, water_mode: String, rivers: bool, biome: String, biome_mode: u32, biome_scale_level: u32,
-        snow_caps: bool, tree_density: u32, cave_density: u32, cave_style: u32, caverns: bool, flood_caves: bool,
-        ore_density: u32, vegetation: u32, structures: u32, clouds: bool,
-    },
-    /// Legacy: the old `create_tg2_world` parameters; always square (`area.w`).
-    Tg2 {
-        seed: u32, terrain_type: u8, sky_islands: bool, struct_freq: u32, clouds: bool, amplitude: f64,
-        sea_level_off: i32, blend: bool, caves: bool, tall_caves: bool, custom_biomes: Option<Vec<u8>>,
-    },
 }
 
 impl NewWorldSpec {
@@ -64,10 +45,9 @@ impl NewWorldSpec {
     }
 }
 
-fn check_height(height: i32) -> Result<bool, String> {
+fn check_height(height: i32) -> Result<(), String> {
     match height {
-        64 => Ok(false),
-        256 => Ok(true),
+        64 | 256 => Ok(()),
         _ => Err(format!("World height must be 64 or 256, not {height}")),
     }
 }
@@ -96,7 +76,7 @@ fn flat_params(height: i32, stone_depth: u8, dirt_depth: u8) -> Result<FlatChunk
 pub(crate) fn create_world_inner(
     spec: &NewWorldSpec, path: &str, name: &str, height: i32, area: AreaArg, report: &mut dyn FnMut(&str, f32),
 ) -> Result<(), String> {
-    let extended_z = check_height(height)?;
+    check_height(height)?;
     crate::validate_world_name(name)?;
     match spec {
         NewWorldSpec::Classic { .. } => {
@@ -113,28 +93,6 @@ pub(crate) fn create_world_inner(
             let header = writer::new_world_header(name, height, None, (mid, p.surface_z as i32 + 1, mid))?;
             writer::stream_world(path, header, &a, height, |cx, cy, b| b.copy_from_slice(&generate_flat_chunk(cx, cy, &p)), report)
         }
-        NewWorldSpec::Natural {
-            seed, base_height, roughness_level, erosion_level, terrain_scale_level, extreme, water_mode, rivers, biome,
-            biome_mode, biome_scale_level, snow_caps, tree_density, cave_density, cave_style, caverns, flood_caves,
-            ore_density, vegetation, structures, clouds,
-        } => {
-            if area.w > MAX_NATURAL_SIDE || area.h > MAX_NATURAL_SIDE {
-                return Err(format!("Natural worlds can be at most {MAX_NATURAL_SIDE}×{MAX_NATURAL_SIDE} chunks"));
-            }
-            create_natural_world(
-                report, path.into(), name.into(), area.w, area.h, extended_z, *seed, *base_height, *roughness_level,
-                *erosion_level, *terrain_scale_level, *extreme, water_mode.clone(), *rivers, biome.clone(), *biome_mode,
-                *biome_scale_level, *snow_caps, *tree_density, *cave_density, *cave_style, *caverns, *flood_caves,
-                *ore_density, *vegetation, *structures, *clouds,
-            )
-        }
-        NewWorldSpec::Tg2 {
-            seed, terrain_type, sky_islands, struct_freq, clouds, amplitude, sea_level_off, blend, caves, tall_caves,
-            custom_biomes,
-        } => create_tg2_world(
-            report, path.into(), name.into(), area.w, extended_z, *seed, *terrain_type, *sky_islands, *struct_freq,
-            *clouds, *amplitude, *sea_level_off, *blend, *caves, *tall_caves, custom_biomes.clone(),
-        ),
     }
 }
 
@@ -181,7 +139,7 @@ impl tauri::ipc::IpcResponse for WorldPreview {
 /// A top-down preview of what `create_world(spec)` would make.
 #[tauri::command(async)]
 pub(crate) fn preview_world(spec: NewWorldSpec, height: i32, area: AreaArg) -> Result<WorldPreview, String> {
-    let extended_z = check_height(height)?;
+    check_height(height)?;
     match &spec {
         NewWorldSpec::Classic { .. } => {
             let g = spec.classic_gen().expect("classic");
@@ -190,22 +148,6 @@ pub(crate) fn preview_world(spec: NewWorldSpec, height: i32, area: AreaArg) -> R
             Ok(WorldPreview { image, marks: Some(marks) })
         }
         NewWorldSpec::Flat { .. } => Err("Flat worlds have no preview".into()),
-        NewWorldSpec::Natural {
-            seed, base_height, roughness_level, erosion_level, terrain_scale_level, extreme, water_mode, rivers, biome,
-            biome_mode, biome_scale_level, snow_caps, tree_density, cave_density, cave_style, caverns, flood_caves,
-            ore_density, vegetation, structures, clouds,
-        } => preview_natural_world(
-            area.w, area.h, extended_z, *seed, *base_height, *roughness_level, *erosion_level, *terrain_scale_level,
-            *extreme, water_mode.clone(), *rivers, biome.clone(), *biome_mode, *biome_scale_level, *snow_caps,
-            *tree_density, *cave_density, *cave_style, *caverns, *flood_caves, *ore_density, *vegetation, *structures,
-            *clouds, LEGACY_PREVIEW_PX,
-        )
-        .map(|image| WorldPreview { image, marks: None }),
-        NewWorldSpec::Tg2 { seed, terrain_type, custom_biomes, amplitude, sea_level_off, .. } => preview_tg2_world(
-            area.w, *seed, *terrain_type, LEGACY_PREVIEW_PX, custom_biomes.clone(), Some(extended_z), Some(*amplitude),
-            Some(*sea_level_off),
-        )
-        .map(|image| WorldPreview { image, marks: None }),
     }
 }
 
@@ -241,11 +183,6 @@ mod tests {
         assert_eq!(g.profile, eden_format::generator::PROFILE_NEW);
         let f: NewWorldSpec = serde_json::from_str(r#"{"kind":"flat","stoneDepth":15,"dirtDepth":4}"#).unwrap();
         assert!(matches!(f, NewWorldSpec::Flat { stone_depth: 15, dirt_depth: 4 }));
-        let t: NewWorldSpec = serde_json::from_str(
-            r#"{"kind":"tg2","seed":1,"terrainType":7,"skyIslands":false,"structFreq":1,"clouds":false,"amplitude":1,
-                "seaLevelOff":0,"blend":true,"caves":false,"tallCaves":false,"customBiomes":null}"#,
-        ).unwrap();
-        assert!(matches!(t, NewWorldSpec::Tg2 { terrain_type: 7, .. }));
         let a: AreaArg = serde_json::from_str(r#"{"w":3,"h":4}"#).unwrap();
         assert_eq!((a.w, a.h), (3, 4));
     }

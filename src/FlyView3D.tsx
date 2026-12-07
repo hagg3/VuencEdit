@@ -606,7 +606,7 @@ const StreamBadges = forwardRef<StreamBadgesRef, { budgetBytes: number }>(functi
         )}
         {budgetLimited && (
           <span
-            title={`Hit the ${(budgetBytes / (1 << 20)).toFixed(0)} MB 3D memory limit, so the farthest chunks are hidden. Raise Settings ▸ General ▸ Memory budget or lower the render distance.`}
+            title={`Hit the ${(budgetBytes / (1 << 20)).toFixed(0)} MB 3D memory limit, so the farthest chunks are hidden. Raise Preferences ▸ General ▸ Memory budget or lower the render distance.`}
             style={{
               padding: "1px 5px", borderRadius: 4, fontSize: 10,
               background: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.3)",
@@ -2705,6 +2705,9 @@ const FlyView3D = forwardRef<FlyView3DRef, {
     let sculptGroupSeq = Math.floor(Date.now()); // per-stroke group ids; seeded high so 2D's small
     //                                              strokeIdRef ids never collide with these.
     let sculptTimer: number | null = null;
+    // Bumped by every press and release: a pick that resolves after the button moved on is stale
+    // (a fast tap would otherwise arm a grab with no button held, or orphan a stroke timer).
+    let sculptPressSeq = 0;
     let sculptBusy = false;   // a stamp's async edit is in flight — skip overlapping ticks
     let sculptStartT = 0;     // hold-timer stroke start, for the BUILD_GESTURE_MAX_MS-style watchdog
     let sculptActive = false; // a hold-timer stroke is live
@@ -2724,6 +2727,7 @@ const FlyView3D = forwardRef<FlyView3DRef, {
     let sculptGrabDelta = 0;
 
     const cancelSculptStroke = () => {
+      sculptPressSeq++;
       if (sculptTimer !== null) { clearInterval(sculptTimer); sculptTimer = null; }
       sculptActive = false;
       sculptBusy = false;
@@ -3371,11 +3375,12 @@ const FlyView3D = forwardRef<FlyView3DRef, {
       if (e.button !== 0 || interact3dRef.current !== "sculpt") return;
       canvas.setPointerCapture(e.pointerId);
       const groupId = ++sculptGroupSeq;
+      const press = ++sculptPressSeq;
       if (sculptToolRef.current === "grab") {
         // Grab: capture the fixed column + start Y; vertical drag sets the displacement; single
         // commit on release. No timer (matches the 2D sculpt-grab DragOp).
         const hit = await pick(e.clientX, e.clientY);
-        if (disposed || interact3dRef.current !== "sculpt") return;
+        if (disposed || interact3dRef.current !== "sculpt" || press !== sculptPressSeq) return;
         if (!hit) return;
         sculptGrab = true;
         sculptGrabPick = hit;
@@ -3394,12 +3399,13 @@ const FlyView3D = forwardRef<FlyView3DRef, {
       // Anchor = stroke-start column, fixed for the whole stroke (flatten/stamp read it; harmless for
       // the others). Captured once here so it never drifts to the live cursor on later ticks.
       const first = await pick(e.clientX, e.clientY);
-      if (disposed || !sculptActive) return;
+      if (disposed || !sculptActive || press !== sculptPressSeq) return;
       sculptAnchor = first ? [first.x, first.y] : null;
       sculptLastStamp = null;
       sculptSmearLastPos = sculptToolRef.current === "smear" && first ? [first.x, first.y] : null;
       // Hold-timer: re-pick + stamp each tick. Busy is set *before* the async pick so two ticks can't
       // both slip past the guard during the pick's await window.
+      if (sculptTimer !== null) clearInterval(sculptTimer);
       sculptTimer = window.setInterval(() => {
         if (!sculptActive || sculptBusy) return;
         // Absolute bound, mirroring buildRepeatTick: a release the webview never delivered ends the
@@ -3440,6 +3446,7 @@ const FlyView3D = forwardRef<FlyView3DRef, {
 
     const onSculptUp = (e: MouseEvent) => {
       if (e.button !== 0) return;
+      sculptPressSeq++;
       if (sculptGrab) {
         const hit = sculptGrabPick, delta = sculptGrabDelta, gid = sculptGrabGroup;
         sculptGrab = false; sculptGrabPick = null; sculptGrabDelta = 0;
@@ -3978,20 +3985,19 @@ const FlyView3D = forwardRef<FlyView3DRef, {
       if (wasDirty || keepGoing) {
         // Frustum-cull loaded meshes: streaming keeps a radius disc resident, but only the chunks in
         // view need to draw. Toggles .visible only — disposal still happens by radius in streamSweep.
+        // With GPU shadows on, `.visible = false` also drops the mesh from the shadow pass, so a tall
+        // wall behind the camera would stop casting. Leave everything visible then: three's own
+        // per-object `frustumCulled` still skips off-screen draws, and the shadow pass culls
+        // against the light's frustum instead of the camera's.
+        const cull = !gpuShadowsRef.current;
         camera.updateMatrixWorld();
         viewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
         frustum.setFromProjectionMatrix(viewProj);
-        for (const m of meshes.values()) {
-          if (!m.geometry.boundingSphere) continue;
-          m.visible = frustum.intersectsObject(m);
-        }
-        for (const m of meshesT.values()) {
-          if (!m.geometry.boundingSphere) continue;
-          m.visible = frustum.intersectsObject(m);
-        }
-        for (const m of meshesE.values()) {
-          if (!m.geometry.boundingSphere) continue;
-          m.visible = frustum.intersectsObject(m);
+        for (const set of [meshes, meshesT, meshesE]) {
+          for (const m of set.values()) {
+            if (!m.geometry.boundingSphere) continue;
+            m.visible = cull ? frustum.intersectsObject(m) : true;
+          }
         }
         const renderT0 = performance.now();
         renderer.render(scene, camera);
@@ -5108,9 +5114,9 @@ const FlyView3D = forwardRef<FlyView3DRef, {
               <div>Scroll: adjust fly speed · Esc: exit to Orbit</div>
               <div style={{ fontWeight: 700, color: "#fff", margin: "6px 0 4px" }}>Select mode</div>
               <div>Click 2 corners (no gizmo hit): make/replace a 3D selection</div>
-              <div>Drag the grey centre cube: slide the whole box on the ground</div>
-              <div>Drag a coloured arrow: move the box along that axis</div>
-              <div>Drag a coloured plane square: move the box on that plane (2 axes)</div>
+              <div>Drag the gray center cube: slide the whole box on the ground</div>
+              <div>Drag a colored arrow: move the box along that axis</div>
+              <div>Drag a colored plane square: move the box on that plane (2 axes)</div>
               <div>Drag a small face box: resize that one side (region only)</div>
               <div>⇄ Region/Blocks: move the region only, or its blocks too (undoable).
                 Resizing only changes the region</div>
@@ -5121,7 +5127,7 @@ const FlyView3D = forwardRef<FlyView3DRef, {
               <div>Click without dragging: exactly one block</div>
               <div>Camera: middle drag orbits · Alt+left orbits · Alt+right pans · scroll zooms</div>
               <div>Middle click (no drag): eyedropper (pick block+paint)</div>
-              <div>Reach {Math.round(buildReach)} blocks. No outline means out of range (Settings ▸ 3D)</div>
+              <div>Reach {Math.round(buildReach)} blocks. No outline means out of range (Preferences ▸ 3D View)</div>
               <div>1–5 / 6–0: hotbar pinned/recent slots (works while flying)</div>
               <div style={{ fontWeight: 700, color: "#fff", margin: "6px 0 4px" }}>Sculpt mode</div>
               <div>Left press+hold: sculpt under the cursor (Grab: vertical drag)</div>
@@ -5218,14 +5224,14 @@ const FlyView3D = forwardRef<FlyView3DRef, {
               type="color"
               value={rgbToHex(effectiveFogColor())}
               onChange={e => onSky3dChange?.({ fogColor: e.target.value })}
-              title="Fog colour (not saved to the world)"
-              aria-label="Fog colour (not saved to the world)"
+              title="Fog color (not saved to the world)"
+              aria-label="Fog color (not saved to the world)"
               style={colorInput}
             />
             {fogColorOverride && (
               <IconButton
                 icon="undo" onClick={() => onSky3dChange?.({ fogColor: null })}
-                label="Reset fog colour" title="Reset to the world's sky colour"
+                label="Reset fog color" title="Reset to the world's sky color"
               />
             )}
           </>)}
@@ -5243,7 +5249,7 @@ const FlyView3D = forwardRef<FlyView3DRef, {
             <IconButton
               icon="more" onClick={() => setAutoOrientOpen(o => !o)} active={autoOrientOpen}
               label={autoOrientOpen ? "Hide more view options" : "Show more view options"}
-              title={autoOrientOpen ? "Hide more options" : "More options: sky colours, Auto-orient"}
+              title={autoOrientOpen ? "Hide more options" : "More options: sky colors, Auto-orient"}
             />
             {autoOrientOpen && (
               <div
@@ -5261,26 +5267,26 @@ const FlyView3D = forwardRef<FlyView3DRef, {
                     type="color"
                     value={sky3d.zenith}
                     onChange={e => onSky3dChange?.({ zenith: e.target.value })}
-                    title="Sky colour overhead (not saved to the world)"
-                    aria-label="Sky zenith colour (not saved to the world)"
+                    title="Sky color overhead (not saved to the world)"
+                    aria-label="Sky zenith color (not saved to the world)"
                     style={colorInput}
                   />
                   <input
                     type="color"
                     value={sky3d.horizon}
                     onChange={e => onSky3dChange?.({ horizon: e.target.value })}
-                    title="Sky colour at the horizon (not saved to the world)"
-                    aria-label="Sky horizon colour (not saved to the world)"
+                    title="Sky color at the horizon (not saved to the world)"
+                    aria-label="Sky horizon color (not saved to the world)"
                     style={colorInput}
                   />
                   <SmallButton
                     label="Match fog"
                     onClick={() => onSky3dChange?.({ horizon: rgbToHex(effectiveFogColor()) })}
-                    title="Set the horizon colour to the fog colour"
+                    title="Set the horizon color to the fog color"
                   />
                   <IconButton
                     icon="undo" onClick={() => onSky3dChange?.({ zenith: DEFAULT_SKY3D.zenith, horizon: DEFAULT_SKY3D.horizon })}
-                    label="Reset sky" title="Reset the sky gradient to the default"
+                    label="Reset Sky" title="Reset the sky gradient to the default"
                   />
                 </div>
                 <Check
@@ -5293,7 +5299,7 @@ const FlyView3D = forwardRef<FlyView3DRef, {
           </>)}
           <IconButton
             icon="home" onClick={() => sceneApi.current?.resetCamera()}
-            label="Reset camera" title="Reset camera to world overview"
+            label="Reset Camera" title="Reset camera to world overview"
           />
         </div>
       </div>
@@ -5489,7 +5495,7 @@ const FlyView3D = forwardRef<FlyView3DRef, {
           </div>
           <div style={{ fontSize: 10, color: "#83786c", lineHeight: 1.7, maxWidth: 380 }}>
             The rest of the editor still works. To use 3D again, lower{" "}
-            <strong>Settings ▸ General ▸ Memory budget</strong> and the render distance, then restart
+            <strong>Preferences ▸ General ▸ Memory budget</strong> and the render distance, then restart
             VuencEdit.
           </div>
         </div>

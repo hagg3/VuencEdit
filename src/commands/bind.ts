@@ -10,9 +10,10 @@
 import type { RibbonProps, RibbonTab } from "../ribbon/props";
 import type { Tool } from "../MapCanvas";
 import type { PickerKind } from "../ribbon/context";
-import type { CommandId } from "./meta";
+import { meta, type CommandId } from "./meta";
 import type { CommandBinding } from "./types";
 import { drawSymmetryApplies } from "../ribbon/optionsBar";
+import { undoLabel } from "./undoLabel";
 
 /** Ribbon-shell state that used to live inside a single tab and that a binding needs. */
 export interface RibbonUiState {
@@ -34,7 +35,6 @@ export interface CommandCtx {
 const NO_SEL = "Make a selection first";
 const NO_CLIP = "Copy or cut something first";
 
-const on = (v: boolean): true | string => (v ? true : "Not available right now");
 
 export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
   const { p } = c;
@@ -74,10 +74,14 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
   const maxZ = p.world?.max_z ?? 63;
   const zGate: true | string = p.viewMode === "topdown" ? "Switch to Cutaway or Z-slice first" : true;
   const stepZ = (d: number) => () => p.commitZSlice(Math.max(0, Math.min(maxZ, p.zSliceZ + d)));
+  /** Presence toggles (grids, crosshair, windows) read "Show X" / "Hide X" in menus and ⌘K (53.5). The
+   *  ribbon keeps its fixed label: `shortOverride` pins it, since `Cmd` prefers it over `labelOverride`. */
+  const presence = (id: CommandId, noun: string, on: boolean, b: CommandBinding): CommandBinding =>
+    ({ ...b, labelOverride: `${on ? "Hide" : "Show"} ${noun}`, shortOverride: meta(id).short ?? meta(id).label });
   const picker = (kind: PickerKind, id: CommandId, enabled: true | string = true): CommandBinding =>
     ({ run: () => c.togglePickerFor(kind, id), armed: c.pickerKind === kind, enabled });
   const setPoint = (label: string, pos: { px: number; py: number } | null) =>
-    `Move the ${label} (${pos ? `now ${Math.round(pos.px)}, ${Math.round(pos.py)}` : "unset"}) to the centre of the selection`;
+    `Move the ${label} (${pos ? `now ${Math.round(pos.px)}, ${Math.round(pos.py)}` : "unset"}) to the center of the selection`;
 
   return {
     // ── Application menu + top bar ───────────────────────────────────────────────────────────
@@ -106,11 +110,10 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "app.about": act(() => p.setShowAbout(true)),
     "app.close": act(() => p.closeWorld()),
     "app.quit": act(() => p.quitApp()),
-    "app.undo": act(() => p.handleUndo(), p.undoDepth > 0 ? true : "Nothing to undo"),
-    "app.redo": act(() => p.handleRedo(), p.redoDepth > 0 ? true : "Nothing to redo"),
+    "app.undo": { ...act(() => p.handleUndo(), p.undoDepth > 0 ? true : "Nothing to undo"), labelOverride: undoLabel("Undo", p.undoTop) },
+    "app.redo": { ...act(() => p.handleRedo(), p.redoDepth > 0 ? true : "Nothing to redo"), labelOverride: undoLabel("Redo", p.redoTop) },
     "app.commandSearch": act(c.openPalette),
     "app.collapseRibbon": { run: () => p.onCollapse(!p.collapsed), armed: p.collapsed, enabled: true, labelOverride: p.collapsed ? "Expand Ribbon" : "Collapse Ribbon" },
-    "app.compactRibbon": { run: () => p.onToggleCompact(!p.compact), armed: p.compact, enabled: true, labelOverride: p.compact ? "Full Ribbon (Labels)" : "Compact Ribbon (Command Bar)" },
 
     // ── Home ─────────────────────────────────────────────────────────────────────────────────
     "home.clipboard.paste": tool("paste", clip),
@@ -121,10 +124,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "home.clipboard.rotateCcw": act(() => p.rotateClipboardCcw(), clip),
     "home.clipboard.flipX": act(() => p.mirrorClipboardX(), clip),
     "home.clipboard.flipY": act(() => p.mirrorClipboardY(), clip),
-    "home.clipboard.mode": { ...reveal, enabled: clip },
-    "home.clipboard.modeSingle": choose(p.pasteMode, "normal", p.setPasteMode),
-    "home.clipboard.modeScatter": choose(p.pasteMode, "scatter", p.setPasteMode, hasSel ? true : "Scatter needs a selection to place copies into"),
-    "home.clipboard.modeArray": choose(p.pasteMode, "array", p.setPasteMode),
     "home.clipboard.skipAir": flip(p.pasteIgnoreAir, p.setPasteIgnoreAir),
     "home.clipboard.repeat": flip(p.persistPaste, p.setPersistPaste),
     "home.clipboard.followTerrain": flip(p.pasteTerrain, p.setPasteTerrain),
@@ -135,13 +134,15 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "home.navigation.lasso": tool("lasso"),
     "home.navigation.polyselect": tool("polyselect"),
     "home.navigation.wandMatch": {
-      ...flip(p.wandMatchPaint, p.setWandMatchPaint),
-      labelOverride: p.wandMatchPaint ? "Match: type + colour" : "Match: type only",
+      ...flip(p.wandMatchPaint, p.setWandMatchPaint, p.tool === "wand" ? true : "Pick the Wand first"),
+      titleOverride: p.wandMatchPaint ? "The wand matches type and paint color" : "The wand matches block type only",
     },
 
     "home.selection.delete": {
       ...act(() => p.deleteBlocks(), sel),
-      labelOverride: p.filterBlockType !== null ? (p.filterInvert ? "Delete Except Filter" : "Delete Filtered") : undefined,
+      titleOverride: p.filterBlockType !== null
+        ? (p.filterInvert ? "Fill the selection with air, except the blocks in the Replace filter" : "Fill the selection with air, only where the Replace filter matches")
+        : "Fill the selection with air (respects the Replace filter)",
     },
     "home.selection.fill": act(() => p.fillSelection(), sel),
     "home.selection.grow": act(grow(1), sel),
@@ -174,7 +175,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "draw.symmetry.centreSelection": act(() => p.centreSymmetryOnSelection(), !symOk ? symOk : hasSel ? true : NO_SEL),
     "draw.symmetry.centreView": act(() => p.centreSymmetryOnView(), symOk),
     "draw.mask.toggle": flip(p.maskEnabled, p.setMaskEnabled),
-    "draw.block.pick": picker("block-draw", "draw.block.pick"),
 
     // ── Sculpt ───────────────────────────────────────────────────────────────────────────────
     "sculpt.tools.raise": tool("raise"),
@@ -208,7 +208,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
         : "Live brush off: the stroke applies on release.",
     },
     "sculpt.falloff.clip": flip(p.sculptClipToSelection, p.setSculptClipToSelection),
-    "sculpt.block.pick": picker("block-draw", "sculpt.block.pick"),
 
     // ── Insert ───────────────────────────────────────────────────────────────────────────────
     "insert.prefab.load": act(() => p.loadPrefab()),
@@ -223,7 +222,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "insert.nature.grassOnly": flip(p.smartPlacement, p.setSmartPlacement),
     "insert.nature.plant": {
       enabled: c.ui.plantingTrees ? "Planting…" : p.selection ? true : NO_SEL,
-      labelOverride: c.ui.plantingTrees ? "Planting…" : undefined,
       titleOverride: `Plant trees across the selection at ${p.treeDensity}% density`,
       run: () => {
         c.ui.setPlantingTrees(true);
@@ -236,7 +234,8 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "insert.fluids.simulate": act(() => p.onSimulateFlow(), p.selection ? true : NO_SEL),
     "insert.fluids.poolFill": {
       run: () => c.armTransientTool("poolfill", "select"), armed: p.tool === "poolfill",
-      enabled: p.selection ? true : NO_SEL, labelOverride: p.tool === "poolfill" ? "Click a floor…" : undefined,
+      enabled: p.selection ? true : NO_SEL,
+      titleOverride: p.tool === "poolfill" ? "Click a floor cell in the selection to fill the basin to the target Z" : undefined,
     },
     "insert.fluids.wavyMode": {
       run: () => p.setWavyMode(p.wavyMode === "existing" ? "fill" : "existing"), enabled: true,
@@ -266,8 +265,8 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "view.mapview.zslice": choose(p.viewMode, "zslice", p.setViewMode),
     "view.mapview.cutaway": choose(p.viewMode, "cutaway", p.setViewMode),
     "view.mapview.level": { run: () => {}, enabled: zGate },
-    "view.mapview.levelUp": act(stepZ(1), zGate),
-    "view.mapview.levelDown": act(stepZ(-1), zGate),
+    "view.mapview.levelUp": { ...act(stepZ(1), zGate), labelOverride: p.viewMode === "cutaway" ? "Cap Z Up" : "Level Up" },
+    "view.mapview.levelDown": { ...act(stepZ(-1), zGate), labelOverride: p.viewMode === "cutaway" ? "Cap Z Down" : "Level Down" },
     "view.mapview.followSurface": flip(p.followSurface, p.setFollowSurface, p.viewMode === "zslice" ? true : "Switch to Z-slice first"),
     // Tiled is the only render mode now — always armed, nothing to switch.
     "view.render.relief": { run: () => p.setReliefShading(!p.reliefShading), armed: p.reliefShading, enabled: true },
@@ -277,30 +276,30 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "view.zoom.out": act(() => p.onZoomOut()),
     "view.layout.swap": { run: () => p.onSwapViews(), armed: p.swapped, enabled: true },
     "view.layout.reset": act(() => p.onResetWindows()),
-    "view.windows.view3d": {
+    "view.layout.centerOn3d": act(() => p.centerMapOnCam3d(), p.cam3dAvailable ? true : "Open the 3D view first"),
+    "view.layout.cameraToCenter": act(() => p.moveCam3dToMapCenter(), p.pane3dLive ? true : "Open the 3D view first"),
+    "view.windows.view3d": presence("view.windows.view3d", p.swapped ? "Map Window" : "3D View", p.view3dWindowOpen, {
       run: () => p.onToggle3dWindow(), armed: p.view3dWindowOpen, enabled: true,
-      labelOverride: p.swapped ? "Map" : undefined,
       titleOverride: p.swapped ? "The map window (the 3D view is the main pane)" : undefined,
-    },
-    "view.windows.tools": { run: () => p.onToggleToolsWindow(), armed: p.toolsWindowOpen, enabled: true },
-    "view.windows.hotbar": { run: () => p.onToggleHotbarWindow(), armed: p.hotbarWindowOpen, enabled: true },
-    "view.windows.lens": { run: () => p.onToggleLensWindow(), armed: p.lensWindowOpen, enabled: true },
-    "view.windows.sidebar": { run: () => p.onToggleSidebar(), armed: p.sidebarOpen, enabled: true },
+    }),
+    "view.windows.tools": presence("view.windows.tools", "Tools Window", p.toolsWindowOpen, { run: () => p.onToggleToolsWindow(), armed: p.toolsWindowOpen, enabled: true }),
+    "view.windows.hotbar": presence("view.windows.hotbar", "Hotbar", p.hotbarWindowOpen, { run: () => p.onToggleHotbarWindow(), armed: p.hotbarWindowOpen, enabled: true }),
+    "view.windows.lens": presence("view.windows.lens", "Lens Window", p.lensWindowOpen, { run: () => p.onToggleLensWindow(), armed: p.lensWindowOpen, enabled: true }),
+    "view.windows.sidebar": presence("view.windows.sidebar", "Sidebar", p.sidebarOpen, { run: () => p.onToggleSidebar(), armed: p.sidebarOpen, enabled: true }),
     "view.windows.signs": {
       run: () => p.setShowSigns(!p.showSigns), armed: p.showSigns && p.hasSigns,
       enabled: p.hasSigns ? true : "This world has no signs. Signs can only be placed in the game.",
     },
-    "view.guides.blockGrid": flip(p.showBlockGrid, p.setShowBlockGrid),
-    "view.guides.chunkGrid": flip(p.showChunkGrid, p.setShowChunkGrid),
-    "view.guides.crosshair": flip(p.showCrosshair, p.setShowCrosshair),
-    "view.template.load": { ...act(() => p.openTemplateFile()), labelOverride: p.templateLoaded ? "Change Template…" : undefined, shortOverride: p.templateLoaded ? "Change…" : undefined },
+    "view.guides.blockGrid": presence("view.guides.blockGrid", "Block Grid", p.showBlockGrid, flip(p.showBlockGrid, p.setShowBlockGrid)),
+    "view.guides.chunkGrid": presence("view.guides.chunkGrid", "Chunk Grid", p.showChunkGrid, flip(p.showChunkGrid, p.setShowChunkGrid)),
+    "view.guides.crosshair": presence("view.guides.crosshair", "Crosshair", p.showCrosshair, flip(p.showCrosshair, p.setShowCrosshair)),
+    "view.template.load": { ...act(() => p.openTemplateFile()), titleOverride: p.templateLoaded ? "A template is loaded. Choose a different Eden.eden" : undefined },
     "view.template.ghost": flip(p.showGhostLand, p.setShowGhostLand),
     "view.template.overlay": {
       ...flip(p.showTemplateOverlay, p.setShowTemplateOverlay, p.templateLoaded ? true : "Load the template first"),
-      labelOverride: p.showTemplateOverlay ? "Overlay" : undefined,
     },
-    "view.textures.load": { ...act(() => p.openTexturePackFile()), labelOverride: p.texturePackPath ? "Change Texture Pack…" : undefined, shortOverride: p.texturePackPath ? "Change…" : undefined },
-    "view.textures.unload": { ...act(() => p.resetTexturePack(), on(p.texturePackPath !== null)) },
+    "view.textures.load": { ...act(() => p.openTexturePackFile()), titleOverride: p.texturePackPath ? "A texture pack is loaded. Choose a different one" : undefined },
+    "view.textures.unload": { ...act(() => p.resetTexturePack(), p.texturePackPath !== null ? true : "Already using the built-in textures") },
 
     // ── 3D ───────────────────────────────────────────────────────────────────────────────────
     "3d.mode.camera": choose(p.mode3d, "off", p.setMode3d),
@@ -312,7 +311,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "3d.mode.autoOrient": flip(p.autoOrient3d, p.setAutoOrient3d),
     "3d.camera.hud": flip(p.show3dHud, p.setShow3dHud),
     "3d.camera.grid": flip(p.show3dGrid, p.setShow3dGrid),
-    "3d.block.pick": picker("build-3d", "3d.block.pick"),
     "3d.camera.flySpeed": reveal,
     "3d.camera.distance": reveal,
     "3d.lighting.night": flip(p.nightLighting, p.setNightLighting),
@@ -331,7 +329,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "selection.move.up": act(() => p.onNudgeSelection(0, -1), sel),
     "selection.move.down": act(() => p.onNudgeSelection(0, 1), sel),
     "selection.move.right": act(() => p.onNudgeSelection(1, 0), sel),
-    "selection.fill.write": picker("block-fill", "selection.fill.write"),
     "selection.fill.fade": picker("gradient-to", "selection.fill.fade"),
     "selection.fill.axis": reveal,
     "selection.fill.includeAir": flip(p.gradientIncludeAir, p.setGradientIncludeAir),
@@ -344,7 +341,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "selection.extrude.run": {
       run: () => p.onExtrude(c.ui.extrudeIgnoreAir),
       enabled: !p.selection ? NO_SEL : p.extrudeCount === 0 ? "Set the number of copies above 0" : true,
-      labelOverride: `Extrude ${p.extrudeAxis}`,
       titleOverride: `Repeat the selection ${p.extrudeCount}× along ${p.extrudeAxis}`,
     },
 
@@ -362,7 +358,6 @@ export function bindCommands(c: CommandCtx): Record<CommandId, CommandBinding> {
     "paste.mode.pattern": reveal,
     "paste.options.above": {
       ...flip(p.pasteTerrainAbove, p.setPasteTerrainAbove, p.pasteTerrain ? true : "Turn on Follow terrain first"),
-      labelOverride: p.pasteTerrainAbove ? "Above" : "At surf",
       titleOverride: p.pasteTerrainAbove ? "Sit one block above each column's surface" : "Replace each column's surface block",
     },
   } satisfies Record<CommandId, CommandBinding>;

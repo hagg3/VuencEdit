@@ -291,6 +291,44 @@ export function constrainShape(start: WP, end: WP, tool: ShapeTool, m: ShapeMods
   return { a, b };
 }
 
+/** Most cells one 2D filled/outlined shape commit may build, copies from symmetry included. Each cell
+ *  becomes a JS object and a JSON object on the way to `paint_blocks`, so an unbounded drag across a
+ *  4096² world exhausts the webview's heap (audit F-1). 3D's box cap is 50k; 2D maps are bigger. */
+export const MAX_SHAPE_CELLS = 250_000;
+
+/** Upper bound on the cells `shapePixels` would build for a rect/ellipse, *before* building them.
+ *  Fill: the bounding box (an ellipse really covers π/4 of it); outline: the perimeter. Lines are
+ *  linear in their length and not capped here. */
+export function shapeCellEstimate(tool: ShapeTool, a: WP, b: WP, mode: FillMode): number {
+  if (tool === "line") return 0;
+  const w = Math.abs(b.x - a.x) + 1, h = Math.abs(b.y - a.y) + 1;
+  return mode === "fill" ? w * h : 2 * (w + h);
+}
+
+/** Same bound for a polygon: the bbox for fill, the summed edge lengths for an outline. */
+export function polygonCellEstimate(verts: WP[], mode: FillMode): number {
+  if (verts.length === 0) return 0;
+  if (mode !== "fill") {
+    let n = 0;
+    for (let i = 0; i < verts.length; i++) {
+      const p = verts[i], q = verts[(i + 1) % verts.length];
+      n += Math.max(Math.abs(q.x - p.x), Math.abs(q.y - p.y)) + 1;
+    }
+    return n;
+  }
+  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+  for (const p of verts) {
+    if (p.x < x1) x1 = p.x; if (p.x > x2) x2 = p.x;
+    if (p.y < y1) y1 = p.y; if (p.y > y2) y2 = p.y;
+  }
+  return (x2 - x1 + 1) * (y2 - y1 + 1);
+}
+
+/** The refusal toast for a shape over `MAX_SHAPE_CELLS`; `cells` includes symmetry copies. */
+export function shapeTooLargeMessage(cells: number): string {
+  return `Shape too large: ${cells.toLocaleString()} blocks (limit ${MAX_SHAPE_CELLS.toLocaleString()}). Nothing was changed.`;
+}
+
 /** Cells for a shape drag after modifiers: the single builder behind both ghost and commit. */
 export function shapePixels(tool: ShapeTool, a: WP, b: WP, mode: FillMode, brushSize: number, brushShape: BrushShape): WP[] {
   return tool === "rect" ? rectPixels(a, b, mode)

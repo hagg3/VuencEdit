@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VuencEdit",
-  "version": "1.0.30",
+  "version": "1.1.0",
   "identifier": "com.vuencedit.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -40,7 +40,6 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../eden-leaderboards/*": "eden-leaderboards/",
       "../default-textures/*": "default-textures/",
       "../COPYING": "licenses/COPYING",
       "../LICENSE": "licenses/LICENSE",

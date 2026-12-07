@@ -210,6 +210,9 @@ fn value_tile(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A texture-pack entry is read through this cap, so a zip bomb can't expand without bound.
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Collect TILE×TILE tiles from a zip texture pack: individually-named PNGs (`stone.png`, …) plus
 /// any bundled `atlas.png` / `atlas2.png` (sliced via the game index maps). Named files take
 /// precedence over atlas slices for the same block.
@@ -232,7 +235,7 @@ fn collect_tiles_from_zip(bytes: &[u8]) -> Result<HashMap<String, Tile>, String>
         }
         // Strip any leading path components, lowercase, remove extension.
         let raw_name = entry.name().to_string();
-        let filename = raw_name.rsplit('/').next().unwrap_or(&raw_name);
+        let filename = raw_name.rsplit(['/', '\\']).next().unwrap_or(&raw_name);
         let stem = match filename.rsplit_once('.') {
             Some((s, _ext)) => s.to_lowercase(),
             None => filename.to_lowercase(),
@@ -241,20 +244,20 @@ fn collect_tiles_from_zip(bytes: &[u8]) -> Result<HashMap<String, Tile>, String>
         if stem == "atlas" || stem == "atlas2" {
             if let std::collections::hash_map::Entry::Vacant(e) = atlas_bytes.entry(stem) {
                 let mut buf = Vec::new();
-                if entry.read_to_end(&mut buf).is_ok() {
+                if (&mut entry).take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_ok() {
                     e.insert(buf);
                 }
             }
         } else if TALL_STEMS.contains(&stem.as_str()) {
             if let std::collections::hash_map::Entry::Vacant(e) = tall_bytes.entry(stem) {
                 let mut buf = Vec::new();
-                if entry.read_to_end(&mut buf).is_ok() {
+                if (&mut entry).take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_ok() {
                     e.insert(buf);
                 }
             }
         } else if known_set.contains(stem.as_str()) && !tiles.contains_key(&stem) {
             let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() {
+            if (&mut entry).take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_ok() {
                 if let Ok(img) = image::load_from_memory(&buf) {
                     let resized = image::imageops::resize(
                         &img.to_rgba8(),
@@ -406,6 +409,26 @@ mod tests {
 
     fn solid_tile(r: u8, g: u8, b: u8) -> Tile {
         image::RgbaImage::from_pixel(TILE, TILE, image::Rgba([r, g, b, 255]))
+    }
+
+    #[test]
+    fn zip_entries_with_backslash_paths_resolve_to_their_file_name() {
+        use std::io::Write;
+        let mut png: Vec<u8> = Vec::new();
+        solid_tile(10, 20, 30)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut zbytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zbytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            // Windows-built packs often store `\` separators.
+            zw.start_file("pack\\textures\\stone.png", opts).unwrap();
+            zw.write_all(&png).unwrap();
+            zw.finish().unwrap();
+        }
+        let tiles = collect_tiles_from_zip(&zbytes).unwrap();
+        assert!(tiles.contains_key("stone"), "got {:?}", tiles.keys().collect::<Vec<_>>());
     }
 
     #[test]

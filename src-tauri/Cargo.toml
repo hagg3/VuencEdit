@@ -1,6 +1,6 @@
 [package]
 name = "eden-world-editor"
-version = "1.0.30"
+version = "1.1.0"
 description = "Eden world file editor"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -65,3 +65,5 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # Test-only hashes (38.1: the noise pin, the Classic generator's table SHA and profile pins).
 # Already in the workspace lock via eden-format.
 sha2 = "0.10"
+# The damaged-store fixtures (45.4: an `.emod` column whose key Eden can't address).
+eden-format = { path = "../packages/eden-format", features = ["test-support"] }

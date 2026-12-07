@@ -23,7 +23,7 @@ export default function View3DWindow({ swapped, node, onSwap, onMoved }: {
   return (
     <FloatingWindow
       id="view3d"
-      title={swapped ? "Map" : "3D view"}
+      title={swapped ? "Map" : "3D View"}
       icon={swapped ? "topdown" : "pane3d"}
       meta={swapped ? "3D camera's view shown" : undefined}
       onMoved={onMoved}

@@ -1,7 +1,7 @@
 /**
  * SELECTION — contextual on `rawBounds`. Owns the selection object itself.
  *
- * Fill and Gradient merged into one group (both are "write blocks across the selection") and the
+ * Fill lives on Home (53.4); Gradient keeps its Fade block, axis and +Air. The
  * Fluid toolkit moved to Insert, which brings this tab from eight groups back to six.
  */
 import { useMemo } from "react";
@@ -10,9 +10,9 @@ import type { ExtrudeAxis } from "../../types";
 import { contentTier } from "../layout";
 import { tabMetrics, specWidth, solveRow } from "../specs";
 import { useRibbon } from "../context";
-import { Cmd, CmdIcon, CmdSetting, CmdSmall, useBinding } from "../Cmd";
+import { Cmd, CmdCheck, CmdIcon, CmdSetting, CmdSmall, useBinding } from "../Cmd";
 import {
-  Check, Col, FieldLabel, Group, GroupDivider, NumField, RangeSlider, Row, Segmented, Swatch,
+  Col, FieldLabel, Group, GroupDivider, NumField, RangeSlider, Row, Segmented, Swatch,
 } from "../primitives";
 import { ACCENT, GROUP_CONTENT_H, SMALL_H, btnActive, btnBase } from "../tokens";
 import { Icon } from "../icons";
@@ -34,10 +34,8 @@ const NEG_AXES: { id: ExtrudeAxis; label: string; title: string }[] = [
 export default function SelectionTab() {
   const { p, bodyWidth } = useRibbon();
   const tier = useMemo(() => solveRow(SPECS, bodyWidth), [bodyWidth]);
-  const write = useBinding("selection.fill.write");
   const fade = useBinding("selection.fill.fade");
   const filter = useBinding("selection.replace.filter");
-  const skipAir = useBinding("selection.extrude.skipAir");
 
   const maxZ = p.world?.max_z ?? 63;
   const zLo = Math.min(p.zMin, p.zMax);
@@ -49,12 +47,6 @@ export default function SelectionTab() {
       <Group id="modify" label="Modify" tier={tier.modify} declaredWidth={W("modify")} icon="select">
         <Cmd id="home.selection.grow" tier={contentTier(tier.modify)} />
         <Cmd id="home.selection.shrink" tier={contentTier(tier.modify)} />
-        <Cmd id="home.selection.clear" tier={contentTier(tier.modify)} />
-        <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="home.clipboard.copy" full iconOnly />
-          <CmdSmall id="home.clipboard.cut" full iconOnly />
-          <CmdSmall id="home.clipboard.paste" full iconOnly />
-        </Col>
       </Group>
       <GroupDivider />
 
@@ -95,14 +87,9 @@ export default function SelectionTab() {
       </Group>
       <GroupDivider />
 
-      {/* ── Fill (merged with Gradient) ───────────────────────────────────── */}
-      <Group id="fill" label="Fill / Gradient" tier={tier.fill} declaredWidth={W("fill")} icon="fill">
+      {/* ── Gradient — Fill is on Home; the start block is the options bar's Block ── */}
+      <Group id="gradient" label="Gradient" tier={tier.gradient} declaredWidth={W("gradient")} icon="gradient">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSetting id="selection.fill.write">
-            <BlockChip label="Write" blockType={p.fillBlockType} paint={p.fillPaint}
-              open={!!write.armed} onClick={write.run}
-              title="Block for Fill, and the start of Gradient" />
-          </CmdSetting>
           <CmdSetting id="selection.fill.fade">
             <BlockChip label="Fade" blockType={p.gradientToBlock} paint={p.gradientToPaint}
               open={!!fade.armed} onClick={fade.run}
@@ -115,10 +102,9 @@ export default function SelectionTab() {
                 { id: "y", label: "Y", title: "North–south (seen from above)" },
                 { id: "z", label: "Z", title: "By height (seen from the side and in 3D)" },
               ]} /></CmdSetting>
-            <CmdSmall id="selection.fill.includeAir" />
+            <CmdCheck id="selection.fill.includeAir" />
           </Row>
         </Col>
-        <Cmd id="home.selection.fill" tier={contentTier(tier.fill)} />
         <Cmd id="selection.fill.gradient" tier={contentTier(tier.fill)} />
       </Group>
       <GroupDivider />
@@ -142,12 +128,11 @@ export default function SelectionTab() {
             <Icon name="split" size={11} tone="inherit" style={{ marginLeft: "auto" }} />
           </button></CmdSetting>
           <Row style={{ height: SMALL_H }}>
-            <CmdSmall id="selection.replace.invert" />
+            <CmdCheck id="selection.replace.invert" />
             <CmdSmall id="selection.replace.clear" />
           </Row>
         </Col>
-        <Cmd id="home.selection.delete" tier={contentTier(tier.replace)}
-          label={p.filterBlockType !== null ? (p.filterInvert ? "Del. except" : "Del. filtered") : "Delete all"} />
+        <Cmd id="home.selection.delete" tier={contentTier(tier.replace)} />
       </Group>
       <GroupDivider />
 
@@ -166,10 +151,7 @@ export default function SelectionTab() {
             <FieldLabel>Copies</FieldLabel>
             <NumField min={0} max={20} value={p.extrudeCount} title="0 = preview off"
               onChange={p.setExtrudeCount} ariaLabel="Extrude copies" width={40} />
-            <CmdSetting id="selection.extrude.skipAir">
-              <Check checked={!!skipAir.armed} onChange={skipAir.run} label="Skip air"
-                title="Leave existing blocks where the source cell is air" />
-            </CmdSetting>
+            <CmdCheck id="selection.extrude.skipAir" label="Skip air" />
           </Row>
         </Col>
         <Cmd id="selection.extrude.run" tier={contentTier(tier.extrude)} />

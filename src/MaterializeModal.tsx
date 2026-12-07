@@ -174,7 +174,7 @@ export default function MaterializeModal({ world, bounds, onClose, onGhostPick, 
   );
 
   return (
-    <Dialog size="sm" icon="materialize" title="Materialize Chunk Space" onClose={onClose} busy={running} footer={footer}>
+    <Dialog size="sm" icon="materialize" title="Materialize Selection" onClose={onClose} busy={running} footer={footer}>
       {!running && result === null && (
         <>
           <div style={{ fontSize: FONT.body, color: MODAL_TEXT.secondary, marginBottom: 14, lineHeight: 1.5 }}>
@@ -195,7 +195,7 @@ export default function MaterializeModal({ world, bounds, onClose, onGhostPick, 
                 options={[{ id: "emod" as const, label: ".emod" }, { id: "eden" as const, label: ".eden" }]} />
             </div>
           )}
-          <SizeLine newChunks={nChunks} format={format} rect={[cx1, cy1, cx2, cy2]} seed={ghostSeed} />
+          <SizeLine newChunks={nChunks} format={format} rect={tooLarge ? undefined : [cx1, cy1, cx2, cy2]} seed={ghostSeed} />
           {fill?.kind === "classic" && <ClassicTerrainNote fill={fill} />}
           {unseeded && (
             <div style={{ marginBottom: 12 }}>

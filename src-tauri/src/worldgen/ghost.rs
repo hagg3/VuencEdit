@@ -328,7 +328,13 @@ pub(crate) fn ghost_tile(
     // (the first sample is `x1 + k*lod`), then shift into ring-box-local pixels.
     let (ox, oy) = ((rx0 - world.min_x) * 16, (ry0 - world.min_y) * 16);
     let (bx2, by2) = ((rx1 - world.min_x + 1) * 16 - 1, (ry1 - world.min_y + 1) * 16 - 1);
-    let first = |v: i32, lo: i32| if v >= lo { v } else { v + (lo - v + lod as i32 - 1) / lod as i32 * lod as i32 };
+    // i64 inside: `lo - v` wrapped for a far-negative `v` (audit LV1). The result is in `lo..lo+lod`,
+    // so it narrows back to i32 exactly.
+    let first = |v: i32, lo: i32| -> i32 {
+        if v >= lo { return v; }
+        let (v, lo, l) = (v as i64, lo as i64, lod as i64);
+        (v + (lo - v + l - 1) / l * l) as i32
+    };
     let (sx1, sy1) = (first(x1, ox), first(y1, oy));
     let (sx2, sy2) = (x2.min(bx2), y2.min(by2));
     if sx1 > sx2 || sy1 > sy2 { return empty(); }
@@ -655,6 +661,12 @@ mod tests {
         assert_eq!((far.width, far.height, far.pixels.len()), (1, 1, 4));
         let edge = ghost_tile(&ws, -500, -500, 40, 40, 4).unwrap();
         assert!(edge.x < 0 || edge.y < 0 || edge.width > 0);
+        // Audit LV1: `lo - v` wrapped i32 for a far-negative corner. Must stay well-formed (and not
+        // panic in a debug build) at the i32 extremes, whatever the LOD.
+        for lod in [1u32, 32] {
+            let _ = ghost_tile(&ws, i32::MIN, i32::MIN, 40, 40, lod).unwrap();
+            let _ = ghost_tile(&ws, i32::MIN, i32::MIN, i32::MAX, i32::MAX, lod).unwrap();
+        }
     }
 
     /// Ghost fetches over the whole ring leave the overview raster and the hint table untouched:
@@ -681,7 +693,10 @@ mod tests {
             assert!(a.pixels == b.pixels && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height), "lod {lod}");
         }
         let (ra, rb) = (with.world.as_ref().unwrap().overview().unwrap(), without.world.as_ref().unwrap().overview().unwrap());
-        assert_eq!(ra.counters(), rb.counters());
+        // The hit/miss split is a race (parallel rows: whoever fills a chunk's cells first turns the
+        // others' misses into hits); the total number of raster samples is not.
+        let sum = |c: (u64, u64)| c.0 + c.1;
+        assert_eq!(sum(ra.counters()), sum(rb.counters()));
     }
 
     // ── the pick, and when the cells go ──

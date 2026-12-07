@@ -11,11 +11,10 @@ import { useMemo, useState } from "react";
 import { contentTier } from "../layout";
 import { tabMetrics, specWidth, solveRow } from "../specs";
 import { useRibbon } from "../context";
-import BlockButton from "../BlockButton";
-import { Cmd, CmdSetting, CmdSmall, CmdSplit } from "../Cmd";
+import { Cmd, CmdCheck, CmdSegmented, CmdSetting } from "../Cmd";
 import type { CommandId } from "../../commands/meta";
 import {
-  Badge, Col, Group, GroupDivider, Row, SliderRow,
+  Badge, Col, Group, GroupDivider, PopupButton, Row, SliderRow,
 } from "../primitives";
 import { ACCENT, GROUP_CONTENT_H, SMALL_H } from "../tokens";
 // M1: shared with FlyView3D's own in-pane slider and SettingsModal — the ribbon slider used to allow
@@ -62,10 +61,6 @@ export default function ThreeDTab() {
       </Group>
       <GroupDivider />
 
-      {/* ── Block (15.3) — always on, identical to Home/Draw/Sculpt's ─────── */}
-      <BlockButton cmd="3d.block.pick" tier={tier.block} declaredWidth={W("block")} />
-      <GroupDivider />
-
       {/* ── Camera — per-session view controls, previously Settings-only ──── */}
       <Group id="camera" label="Camera" tier={tier.camera} declaredWidth={W("camera")} icon="camera">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
@@ -77,8 +72,8 @@ export default function ThreeDTab() {
             title="Render distance in chunks. The biggest 3D performance cost." /></CmdSetting>
         </Col>
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="3d.camera.hud" full />
-          <CmdSmall id="3d.camera.grid" full />
+          <CmdCheck id="3d.camera.hud" />
+          <CmdCheck id="3d.camera.grid" />
         </Col>
       </Group>
       <GroupDivider />
@@ -86,13 +81,13 @@ export default function ThreeDTab() {
       {/* ── Lighting ──────────────────────────────────────────────────────── */}
       <Group id="lighting" label="Lighting" tier={tier.lighting} declaredWidth={W("lighting")} icon="night">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="3d.lighting.night" full badge={<Badge tone="perf" style={{ marginLeft: "auto" }} />} />
-          <CmdSmall id="3d.lighting.shadows" full />
+          <CmdCheck id="3d.lighting.night" badge={<Badge tone="perf" />} />
+          <CmdCheck id="3d.lighting.shadows" />
           {/* 27.4b: the Sun slider only aims GPU Shadows now (baked shadows have no sun), so it lives
               in GPU's popup. Settings keeps its own Sun control. */}
-          <CmdSplit id="3d.lighting.gpuShadows" small full menuTitle="GPU Shadows sun angle"
-            badge={<Badge tone="perf" style={{ marginLeft: "auto" }} />}
-            menu={() => (
+          <Row style={{ height: SMALL_H }}>
+            <CmdCheck id="3d.lighting.gpuShadows" badge={<Badge tone="perf" />} />
+            <PopupButton label="Sun" title="GPU Shadows sun angle">
               <div style={{ padding: 8 }}>
                 <SliderRow label="Sun" min={0} max={1} step={0.01} accent={SPATIAL}
                   labelWidth={32} width={120} disabled={!p.gpuShadows}
@@ -100,7 +95,8 @@ export default function ThreeDTab() {
                   format={v => `${Math.round(v * 100)}%`}
                   title={p.gpuShadows ? "Sun angle: 0 = sunrise, 0.5 = noon, 1 = sunset" : "Turn on GPU Shadows to use the sun angle"} />
               </div>
-            )} />
+            </PopupButton>
+          </Row>
         </Col>
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
           <SliderRow label="Lamp R" min={2} max={32} accent={AMBER} labelWidth={44} width={68}
@@ -108,14 +104,8 @@ export default function ThreeDTab() {
             value={lampDisplay} onChange={setLampDisplay} onCommit={p.commitLampRadius}
             title={p.nightLighting ? "Lamp light radius, in blocks" : "Turn on Night Lighting to use the lamp radius"} />
           {/* Greyed (by the binding) while Shadows is off or GPU overrides it; a click says why. */}
-          <Row style={{ height: SMALL_H }}>
-            <CmdSmall id="3d.lighting.shadowClassic" />
-            <CmdSmall id="3d.lighting.shadowSmooth" />
-          </Row>
-          <Row style={{ height: SMALL_H, opacity: p.nightLighting ? 1 : 0.35, pointerEvents: p.nightLighting ? "auto" : "none" }}>
-            <CmdSmall id="3d.lighting.legacy" />
-            <CmdSmall id="3d.lighting.modern" />
-          </Row>
+          <CmdSegmented ariaLabel="Shadow style" ids={["3d.lighting.shadowClassic", "3d.lighting.shadowSmooth"]} />
+          <CmdSegmented ariaLabel="Lamp falloff" ids={["3d.lighting.legacy", "3d.lighting.modern"]} />
         </Col>
       </Group>
     </>

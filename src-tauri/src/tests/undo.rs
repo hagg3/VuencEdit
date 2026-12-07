@@ -49,7 +49,7 @@ pub(crate) fn test_preimage_trip_rolls_back_and_refuses() {
     assert_eq!(world_bytes(&ws), before, "exact rollback");
     assert!(ws.undo_stack.is_empty());
     assert_eq!(ws.dirty.seq, seq, "a refused edit marks nothing dirty");
-    assert!(ws.dirty.since_disk.is_empty());
+    assert!(ws.dirty[Horizon::Disk].chunks.is_empty());
 
     // Three bands is exactly the limit: applies and undoes.
     with_edit(&mut ws, "trees", rect, |w| {
@@ -57,7 +57,7 @@ pub(crate) fn test_preimage_trip_rolls_back_and_refuses() {
         Ok(())
     }).expect("at the limit");
     assert_eq!(ws.undo_stack.len(), 1);
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(world_bytes(&ws), before);
 }
 
@@ -71,7 +71,7 @@ pub(crate) fn test_huge_rect_small_change_fits_a_small_limit() {
     let before = world_bytes(&ws);
     with_edit(&mut ws, "trees", (0, 0, 47, 47), |w| { set_block_abs(w, 40, 40, 20, 9, 0); Ok(()) })
         .expect("one changed band fits");
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(world_bytes(&ws), before);
 }
 
@@ -90,7 +90,7 @@ pub(crate) fn test_cow_snapshots_only_the_written_chunks_and_undoes() {
     }).expect("edit");
     let snapped: Vec<(i32, i32)> = ws.undo_stack.back().unwrap().chunks.iter().map(|s| (s.cx, s.cy)).collect();
     assert_eq!(snapped, vec![(0, 0), (2, 2)]);
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(world_bytes(&ws), before, "undo restores the exact pre-edit bytes");
 }
 
@@ -148,7 +148,7 @@ pub(crate) fn cow_ws(bands: usize) -> WorldState {
 }
 
 pub(crate) fn dirty_chunks(ws: &WorldState) -> Vec<(i32, i32)> {
-    let mut v: Vec<_> = ws.dirty.since_disk.keys().copied().collect();
+    let mut v: Vec<_> = ws.dirty[Horizon::Disk].chunks.keys().copied().collect();
     v.sort_unstable();
     v
 }
@@ -192,12 +192,12 @@ pub(crate) fn differential(label: &str, bands: usize, patch_rect: (i32, i32, i32
     assert_eq!(old.undo_stack.len(), 1);
     assert_eq!(new.undo_stack.len(), 1);
 
-    undo_edit_inner(&mut old).expect("oracle undo");
-    undo_edit_inner(&mut new).expect("cow undo");
+    step_history(&mut old, Dir::Undo).expect("oracle undo");
+    step_history(&mut new, Dir::Undo).expect("cow undo");
     assert!(world_bytes(&old) == before, "{label}/{bands}: oracle undo inexact");
     assert!(world_bytes(&new) == before, "{label}/{bands}: cow undo inexact");
     assert!(lamps_match_a_rebuild(&new), "{label}/{bands}: lamp index drifted after undo");
-    redo_edit_inner(&mut new).expect("cow redo");
+    step_history(&mut new, Dir::Redo).expect("cow redo");
     assert!(world_bytes(&new) == post, "{label}/{bands}: cow redo inexact");
     assert!(lamps_match_a_rebuild(&new), "{label}/{bands}: lamp index drifted after redo");
 }
@@ -324,20 +324,8 @@ pub(crate) fn test_cow_edits_match_the_snapshot_oracle() {
             extrude_write(w, 3, 3, &sbt, &spt, 6, 5, 8, 28, max_z, "z+", 2, true, None); Ok(())
         });
         differential("move", bands, all, &|w| {
-            // `move_selection`'s closure shape: read, clear source, write shifted by (+9, +4, +5).
-            let (x1, y1, wd, ht, z0, d) = (4, 4, 10, 8, 26, 20);
-            let mut bt = vec![0u8; (wd * ht * d) as usize];
-            let mut pt = bt.clone();
-            for lx in 0..wd { for ly in 0..ht {
-                let o = ((lx * ht + ly) * d) as usize;
-                read_column_bulk(w, x1 + lx, y1 + ly, z0, d, &mut bt[o..o + d as usize], &mut pt[o..o + d as usize]);
-            }}
-            let zeros = vec![0u8; d as usize];
-            for lx in 0..wd { for ly in 0..ht { write_column_bulk(w, x1 + lx, y1 + ly, z0, d, &zeros, &zeros); } }
-            for lx in 0..wd { for ly in 0..ht {
-                let o = ((lx * ht + ly) * d) as usize;
-                write_column_bulk(w, x1 + lx + 9, y1 + ly + 4, z0 + 5, d, &bt[o..o + d as usize], &pt[o..o + d as usize]);
-            }}
+            // The real edit body, shifted by (+9, +4, +5).
+            move_columns(w, 4, 4, 10, 8, 26, 20, (9, 4, 5), max_z, None);
             Ok(())
         });
         differential("trees", bands, all, &|w| {
@@ -421,7 +409,7 @@ pub(crate) fn test_edit_closure_panic_keeps_world_rolled_back() {
     with_edit(&mut ws, "A", (0, 0, 47, 47), |w| { set_block_abs(w, 5, 5, 100, 9, 0); Ok(()) }).expect("A");
     let after_a = world_bytes(&ws);
     with_edit(&mut ws, "B", (0, 0, 47, 47), |w| { set_block_abs(w, 30, 30, 120, 9, 0); Ok(()) }).expect("B");
-    undo_edit_inner(&mut ws).expect("undo B"); // one entry on each stack
+    step_history(&mut ws, Dir::Undo).expect("undo B"); // one entry on each stack
     assert_eq!(world_bytes(&ws), after_a);
     let (undo_len, redo_len, seq) = (ws.undo_stack.len(), ws.redo_stack.len(), ws.dirty.seq);
 
@@ -442,10 +430,10 @@ pub(crate) fn test_edit_closure_panic_keeps_world_rolled_back() {
     assert!(world_bytes(&ws) == after_a);
 
     // The history still lines up with the bytes in both directions.
-    redo_edit_inner(&mut ws).expect("redo B");
-    undo_edit_inner(&mut ws).expect("undo B");
+    step_history(&mut ws, Dir::Redo).expect("redo B");
+    step_history(&mut ws, Dir::Undo).expect("undo B");
     assert!(world_bytes(&ws) == after_a);
-    undo_edit_inner(&mut ws).expect("undo A");
+    step_history(&mut ws, Dir::Undo).expect("undo A");
     assert!(world_bytes(&ws) == base, "undo after the panic restores the original bytes");
 }
 
@@ -465,10 +453,10 @@ pub(crate) fn test_undo_panic_keeps_world_and_clears_history() {
     }).expect("edit");
     let after = world_bytes(&ws);
     assert_eq!(ws.undo_stack.back().unwrap().chunks.len(), 3);
-    ws.dirty.since_disk.clear();
+    ws.dirty[Horizon::Disk].chunks.clear();
 
     RESTORE_PANIC_AFTER.with(|c| c.set(Some(1)));
-    let err = undo_edit_inner(&mut ws).err().expect("the panic becomes an Err");
+    let err = step_history(&mut ws, Dir::Undo).err().expect("the panic becomes an Err");
     assert!(err.contains("Undo") && err.contains("injected restore panic"), "{err}");
     let half = world_bytes(&ws);
     assert!(half != base && half != after, "a genuine half-restore");
@@ -476,11 +464,11 @@ pub(crate) fn test_undo_panic_keeps_world_and_clears_history() {
     assert_eq!((ws.undo_bytes, ws.redo_bytes, ws.undo_groups, ws.redo_groups), (0, 0, 0, 0));
     assert_eq!(dirty_chunks(&ws).len(), 3, "every chunk the entry named is dirty");
     assert!(ws.lamp_index.snapshot().is_empty(), "the lamp index was cleared (rebuilt lazily), not left stale");
-    assert!(undo_edit_inner(&mut ws).is_err() && redo_edit_inner(&mut ws).is_err());
+    assert!(step_history(&mut ws, Dir::Undo).is_err() && step_history(&mut ws, Dir::Redo).is_err());
 
     // Editing goes on normally from the half-restored bytes.
     with_edit(&mut ws, "Next", (0, 0, 47, 47), |w| { set_block_abs(w, 10, 10, 150, 9, 0); Ok(()) }).expect("edit");
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert!(world_bytes(&ws) == half);
 
     // Redo has the same guard.
@@ -489,9 +477,9 @@ pub(crate) fn test_undo_panic_keeps_world_and_clears_history() {
         set_block_abs(w, 40, 40, 120, 9, 0);
         Ok(())
     }).expect("edit");
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     RESTORE_PANIC_AFTER.with(|c| c.set(Some(1)));
-    let err = redo_edit_inner(&mut ws).err().expect("the panic becomes an Err");
+    let err = step_history(&mut ws, Dir::Redo).err().expect("the panic becomes an Err");
     assert!(err.contains("Redo"), "{err}");
     assert!(ws.world.is_some() && ws.undo_stack.is_empty() && ws.redo_stack.is_empty());
 }
@@ -606,7 +594,7 @@ pub(crate) fn test_scatter_and_array_edits_undo_exactly() {
         assert_eq!(read_block_abs(world, px + 2, py + 2, za + 1), 13, "pasted at {px},{py}");
     }
     assert_eq!(read_block_abs(world, 32, 14, za), 13, "seam-straddling cell landed in the neighbour chunk");
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(world_bytes(&ws), before, "every chunk the paste touched was captured");
 }
 
@@ -629,7 +617,7 @@ pub(crate) fn test_terrain_paste_across_surface_heights_undoes() {
     paste_terrain_inner(&mut ws, 10, 2, 0, false, true).expect("terrain paste");
     assert_eq!(ws.undo_stack.len(), 1);
     assert_eq!(read_block_abs(ws.world.as_ref().unwrap(), 10, 2, lo), 13);
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(world_bytes(&ws), before);
 }
 
@@ -976,7 +964,7 @@ pub(crate) fn test_paint_blocks_group_collapses_undo() {
     assert_eq!(count_undo_groups(&ws.undo_stack), 1, "5 same-group stamps must collapse to one undo unit");
     assert_eq!(ws.undo_stack.len(), 5, "the stack itself still holds one entry per stamp");
 
-    undo_edit_inner(&mut ws).expect("undo the whole gesture");
+    step_history(&mut ws, Dir::Undo).expect("undo the whole gesture");
     assert!(ws.undo_stack.is_empty(), "one undo must pop every entry in the group");
     let world = ws.world.as_ref().unwrap();
     for i in 0..5 {
@@ -999,7 +987,7 @@ pub(crate) fn test_paint_blocks_ungrouped_unchanged() {
     assert_eq!(count_undo_groups(&ws.undo_stack), 5, "ungrouped stamps must not coalesce");
     assert_eq!(ws.undo_stack.len(), 5);
 
-    undo_edit_inner(&mut ws).expect("undo one entry");
+    step_history(&mut ws, Dir::Undo).expect("undo one entry");
     assert_eq!(ws.undo_stack.len(), 4, "an ungrouped undo must pop exactly one entry");
     let world = ws.world.as_ref().unwrap();
     assert_eq!(read_block_abs(world, 4, 0, 21), 0, "only the last stamp is reverted");
@@ -1016,7 +1004,7 @@ pub(crate) fn test_redo_bytes_reset_on_new_edit() {
         delete_blocks_inner(world, 0, 0, 5, 5, 0, 63, None);
         Ok(())
     }).expect("edit 1");
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert!(ws.redo_bytes > 0, "undo must have populated the redo stack's byte total");
 
     with_edit(&mut ws, "delete", (0, 0, 3, 3), |world| {
@@ -1090,13 +1078,13 @@ pub(crate) fn test_cached_group_counts_match_the_oracle() {
     assert_eq!(ws.undo_stack.len(), 8, "the stack still holds one entry per stamp");
 
     // Undo/redo move whole groups across the stacks, one logical unit at a time.
-    undo_edit_inner(&mut ws).expect("undo the trailing group-1 run");
+    step_history(&mut ws, Dir::Undo).expect("undo the trailing group-1 run");
     check(&ws, "one undo");
     assert_eq!((ws.undo_groups, ws.redo_groups), (3, 1));
-    undo_edit_inner(&mut ws).expect("undo the ungrouped edit");
+    step_history(&mut ws, Dir::Undo).expect("undo the ungrouped edit");
     check(&ws, "two undos");
     assert_eq!((ws.undo_groups, ws.redo_groups), (2, 2));
-    redo_edit_inner(&mut ws).expect("redo");
+    step_history(&mut ws, Dir::Redo).expect("redo");
     check(&ws, "redo");
     assert_eq!((ws.undo_groups, ws.redo_groups), (3, 1));
 
@@ -1153,7 +1141,7 @@ pub(crate) fn test_paint_z_scoped_undo_restores_writes_outside_the_base_band() {
         assert_eq!(read_block_abs(world, 6, 2, 5), 70);
     }
 
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(world_bytes(&ws), before,
                "undo must restore the world byte-for-byte — including the door top one band \
                 above the highest block the batch was asked to place");
@@ -1193,11 +1181,11 @@ pub(crate) fn template_surface_cache_evicts_oldest_past_limit() {
     assert_eq!(cache.len(), 0, "clear must empty both map and order");
 }
 
-/// Audit C2 Stage 1 — `DirtyState.since_disk` must equal the *actual* set of changed chunks
+/// Audit C2 Stage 1 — `DirtyState[Horizon::Disk].chunks` must equal the *actual* set of changed chunks
 /// (+ header) after a scripted mix of edits, undo and redo. This is the test that catches a
-/// missed hook site: if any of `with_edit_inner` / `undo_edit_inner` / `redo_edit_inner` /
+/// missed hook site: if any of `with_edit_inner` / `step_history` /
 /// the header writers forgot to call `mark_chunks`/`mark_header`, the ground-truth diff below
-/// (computed independently, by comparing bytes) would disagree with `ws.dirty.since_disk`.
+/// (computed independently, by comparing bytes) would disagree with `ws.dirty[Horizon::Disk].chunks`.
 #[test]
 pub(crate) fn test_dirty_set_matches_ground_truth() {
     let original = make_bumpy_world_grid(2, 8, |_, _| 20); // 2×2 chunks: (0,0) (1,0) (0,1) (1,1)
@@ -1218,10 +1206,10 @@ pub(crate) fn test_dirty_set_matches_ground_truth() {
     // Undo the second delete — restores chunks (0,0),(1,0),(0,1),(1,1) again (all still "dirty"
     // relative to the original on-disk image, since undo doesn't return them to the as-loaded
     // bytes: chunk (0,0) is still missing edit 1's deletion).
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
 
     // Redo it — re-deletes all four chunks.
-    redo_edit_inner(&mut ws).expect("redo");
+    step_history(&mut ws, Dir::Redo).expect("redo");
 
     // Header-only change: mirrors what set_spawn_pos does (write header bytes, mark dirty).
     {
@@ -1242,32 +1230,32 @@ pub(crate) fn test_dirty_set_matches_ground_truth() {
     let expected_header = world.bytes[0..192] != original[0..192];
 
     let actual_chunks: std::collections::HashSet<(i32, i32)> =
-        ws.dirty.since_disk.keys().copied().collect();
+        ws.dirty[Horizon::Disk].chunks.keys().copied().collect();
     assert_eq!(actual_chunks, expected_chunks,
-        "since_disk must equal the ground-truth changed-chunk set");
-    assert_eq!(ws.dirty.header_disk, expected_header,
-        "header_disk must equal the ground-truth header diff");
+        "Horizon::Disk must equal the ground-truth changed-chunk set");
+    assert_eq!(ws.dirty[Horizon::Disk].header, expected_header,
+        "the Disk header flag must equal the ground-truth header diff");
     // Band level (18.13): every band whose bytes actually changed must be in the mask, in every
     // set. (The mask may over-mark — a `Full` delta covers its lowest..highest band — but never
     // under-mark: that is data loss.)
-    for set in [&ws.dirty.since_disk, &ws.dirty.since_journal, &ws.dirty.since_base, &ws.dirty.since_load] {
+    for set in [&ws.dirty[Horizon::Disk].chunks, &ws.dirty[Horizon::Journal].chunks, &ws.dirty[Horizon::Base].chunks, &ws.dirty[Horizon::Load].chunks] {
         assert_bands_cover_diff(world, &original, set);
     }
 
-    // since_journal and since_base track the same events in Stage 1 (nothing yet clears them
-    // independently), so they must agree with since_disk too.
+    // Horizon::Journal and Horizon::Base track the same events in Stage 1 (nothing yet clears them
+    // independently), so they must agree with Horizon::Disk too.
     let journal_chunks: std::collections::HashSet<(i32, i32)> =
-        ws.dirty.since_journal.keys().copied().collect();
+        ws.dirty[Horizon::Journal].chunks.keys().copied().collect();
     let base_chunks: std::collections::HashSet<(i32, i32)> =
-        ws.dirty.since_base.keys().copied().collect();
+        ws.dirty[Horizon::Base].chunks.keys().copied().collect();
     assert_eq!(journal_chunks, expected_chunks);
     assert_eq!(base_chunks, expected_chunks);
     let load_chunks: std::collections::HashSet<(i32, i32)> =
-        ws.dirty.since_load.keys().copied().collect();
+        ws.dirty[Horizon::Load].chunks.keys().copied().collect();
     assert_eq!(load_chunks, expected_chunks);
-    assert_eq!(ws.dirty.header_journal, expected_header);
-    assert_eq!(ws.dirty.header_base, expected_header);
-    assert_eq!(ws.dirty.header_load, expected_header);
+    assert_eq!(ws.dirty[Horizon::Journal].header, expected_header);
+    assert_eq!(ws.dirty[Horizon::Base].header, expected_header);
+    assert_eq!(ws.dirty[Horizon::Load].header, expected_header);
 }
 
 /// A `WorldState` wired up like a freshly-`load_world`'d one, with a real on-disk staged temp
@@ -1298,8 +1286,8 @@ pub(crate) fn ws_with_shared_temp(bytes: Vec<u8>, temp_path: &std::path::Path) -
 /// §3 ground truth — with the world mapped MAP_SHARED over the staged temp, the autosave base is
 /// a clone of a file that edits are actively mutating, so it can be captured torn. What keeps
 /// recovery correct is `autosave_world_inner`'s step-0 ordering: the clone happens *before* the
-/// tick's spans are captured, and `since_load` is monotone, so every chunk where the temp has
-/// diverged from the as-loaded image is guaranteed to be in `since_load` (hence in a Clone
+/// tick's spans are captured, and `Horizon::Load` is monotone, so every chunk where the temp has
+/// diverged from the as-loaded image is guaranteed to be in `Horizon::Load` (hence in a Clone
 /// lineage's journal, hence fully overwritten on replay). These fixtures have no `DiskImage`,
 /// so every tick here takes the Clone lineage.
 ///
@@ -1451,9 +1439,9 @@ pub(crate) fn test_band_dirty_one_block_edit_256z() {
             set_block_abs(world, 3, 3, 50, 7, 3); // z=50 → band 3
             Ok(())
         }).expect("edit");
-        let m = ws.dirty.since_disk[&(0, 0)];
+        let m = ws.dirty[Horizon::Disk].chunks[&(0, 0)];
         assert_eq!(m.runs().collect::<Vec<_>>(), vec![(3, 3)], "a one-block edit dirties exactly band 3");
-        assert_eq!(ws.dirty.since_disk.len(), 1);
+        assert_eq!(ws.dirty[Horizon::Disk].chunks.len(), 1);
     }
 
     autosave_world_inner(&state, &paths, None, None).expect("autosave tick");
@@ -1489,7 +1477,7 @@ pub(crate) fn test_band_dirty_two_separate_bands_make_two_records() {
             set_block_abs(world, 4, 3, 85, 7, 3); // band 5
             Ok(())
         }).expect("edit");
-        let m = ws.dirty.since_journal[&(0, 0)];
+        let m = ws.dirty[Horizon::Journal].chunks[&(0, 0)];
         assert_eq!(m.runs().collect::<Vec<_>>(), vec![(2, 2), (5, 5)]);
     }
     autosave_world_inner(&state, &paths, None, None).expect("autosave tick");
@@ -1525,20 +1513,20 @@ pub(crate) fn test_band_dirty_undo_marks_the_inverse_bands() {
         }).expect("edit");
     }
     assert!(try_incremental_save(&state, dest.to_str().unwrap(), false).expect("save"));
-    assert!(read_ws(&state).dirty.since_disk.is_empty());
+    assert!(read_ws(&state).dirty[Horizon::Disk].chunks.is_empty());
 
-    undo_edit_inner(&mut write_ws(&state)).expect("undo");
+    step_history(&mut write_ws(&state), Dir::Undo).expect("undo");
     {
         let ws = read_ws(&state);
-        assert_eq!(ws.dirty.since_disk.len(), 1);
-        assert_eq!(ws.dirty.since_disk[&(0, 0)].runs().collect::<Vec<_>>(), vec![(3, 3)],
+        assert_eq!(ws.dirty[Horizon::Disk].chunks.len(), 1);
+        assert_eq!(ws.dirty[Horizon::Disk].chunks[&(0, 0)].runs().collect::<Vec<_>>(), vec![(3, 3)],
             "undo re-dirties exactly the band it rewrote");
     }
     assert!(try_incremental_save(&state, dest.to_str().unwrap(), false).expect("save after undo"));
     assert!(fs::read(&dest).unwrap() == original, "the reverted bytes reach the file");
     // And redo marks it again.
-    redo_edit_inner(&mut write_ws(&state)).expect("redo");
-    assert_eq!(read_ws(&state).dirty.since_disk[&(0, 0)].runs().collect::<Vec<_>>(), vec![(3, 3)]);
+    step_history(&mut write_ws(&state), Dir::Redo).expect("redo");
+    assert_eq!(read_ws(&state).dirty[Horizon::Disk].chunks[&(0, 0)].runs().collect::<Vec<_>>(), vec![(3, 3)]);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1632,7 +1620,7 @@ pub(crate) fn test_shared_temp_divergence_is_covered_by_since_base() {
         write_spawn(ws.world.as_mut().unwrap(), 5.0, 5.0);
         ws.dirty.mark_header();
     }
-    undo_edit_inner(&mut write_ws(&state)).expect("undo edit 2");
+    step_history(&mut write_ws(&state), Dir::Undo).expect("undo edit 2");
 
     autosave_world_inner(&state, &paths, None, None).expect("autosave tick");
     assert!(paths.base.exists(), "tick must establish the base image");
@@ -1653,22 +1641,22 @@ pub(crate) fn test_shared_temp_divergence_is_covered_by_since_base() {
         for &(cx, cy) in world.chunk_map.keys() {
             let (addr, end) = world.chunk_range(cx, cy).unwrap();
             if temp_on_disk[addr..end] != original[addr..end] {
-                assert!(ws.dirty.since_load.contains_key(&(cx, cy)),
-                    "chunk ({cx},{cy}) diverged in the shared temp but is missing from since_load — \
+                assert!(ws.dirty[Horizon::Load].chunks.contains_key(&(cx, cy)),
+                    "chunk ({cx},{cy}) diverged in the shared temp but is missing from Horizon::Load — \
                      the autosave base can be torn there with nothing in the journal to repair it");
                 // Band level (18.13): every diverged band, not just the chunk.
-                let mask = ws.dirty.since_load[&(cx, cy)];
+                let mask = ws.dirty[Horizon::Load].chunks[&(cx, cy)];
                 for b in 0..(end - addr).div_ceil(BAND_SPAN) {
                     let (lo, hi) = (addr + b * BAND_SPAN, (addr + (b + 1) * BAND_SPAN).min(end));
                     if temp_on_disk[lo..hi] != original[lo..hi] {
                         assert!(mask.contains(b), "chunk ({cx},{cy}) band {b} diverged in the shared temp \
-                            but is missing from since_load");
+                            but is missing from Horizon::Load");
                     }
                 }
             }
         }
         if temp_on_disk[0..192] != original[0..192] {
-            assert!(ws.dirty.header_load, "header diverged in the shared temp but header_load is false");
+            assert!(ws.dirty[Horizon::Load].header, "header diverged in the shared temp but the Load header flag is false");
         }
     }
 
@@ -1727,12 +1715,12 @@ pub(crate) fn test_journaled_autosave_round_trip_with_recovery() {
             Ok(())
         }).expect("edit 2");
     }
-    undo_edit_inner(&mut write_ws(&state)).expect("undo edit 2");
+    step_history(&mut write_ws(&state), Dir::Undo).expect("undo edit 2");
 
     // Tick 2: incremental append (base already established this session).
     autosave_world_inner(&state, &paths, Some("source.eden".into()), None).expect("autosave tick 2");
-    assert!(read_ws(&state).dirty.since_journal.is_empty(), "tick 2 must flush everything pending");
-    assert!(!read_ws(&state).dirty.header_journal, "tick 2 must flush the header too");
+    assert!(read_ws(&state).dirty[Horizon::Journal].chunks.is_empty(), "tick 2 must flush everything pending");
+    assert!(!read_ws(&state).dirty[Horizon::Journal].header, "tick 2 must flush the header too");
 
     let expected = world_bytes(&read_ws(&state));
 
@@ -1750,7 +1738,7 @@ pub(crate) fn test_journaled_autosave_round_trip_with_recovery() {
 
 /// Audit C2 Stage 3 — when a single tick's pending chunks are large relative to the world (here
 /// forced by editing 2 of the world's 4 chunks in one tick against a tiny fixture), autosave
-/// must take the compaction path (`write_fresh_journal` from `since_base`) instead of appending,
+/// must take the compaction path (`write_fresh_journal` from `Horizon::Base`) instead of appending,
 /// and the resulting journal must still recover byte-identical. A compacted journal also must
 /// not carry forward stale records: replaying it directly should yield exactly one span per
 /// distinct dirty chunk, not one per edit.
@@ -1918,7 +1906,7 @@ pub(crate) fn test_autosave_journal_is_byte_identical_to_hand_encoded_records() 
 
 /// Audit P-1 — the regression test for the hole the `retain` discharge had: a chunk that was
 /// both journalled this tick *and* re-dirtied before the discharge landed used to be retained
-/// out of `since_journal` anyway, so its new bytes were never journalled again and a crash lost
+/// out of `Horizon::Journal` anyway, so its new bytes were never journalled again and a crash lost
 /// them silently. `discharge_autosave_journal` must clear **nothing** when `dirty.seq` moved.
 ///
 /// Mirrors `test_record_full_write_ignores_a_stale_capture` — the save path's twin of this rule.
@@ -1952,10 +1940,10 @@ pub(crate) fn test_autosave_discharge_ignores_a_stale_capture() {
     discharge_autosave_journal(&state, gen, lineage, stale);
 
     let ws = read_ws(&state);
-    assert!(ws.dirty.since_journal.contains_key(&(0, 0)),
+    assert!(ws.dirty[Horizon::Journal].chunks.contains_key(&(0, 0)),
         "a chunk re-dirtied after the capture must stay owed to the journal — clearing it would \
          drop that edit from crash recovery");
-    assert!(ws.dirty.header_journal, "a header re-written after the capture is still owed too");
+    assert!(ws.dirty[Horizon::Journal].header, "a header re-written after the capture is still owed too");
     assert_eq!(ws.autosave.as_ref().map(|l| l.base_id), Some(base_id),
         "the base lineage is recorded regardless: gating it would make the next tick re-clone a \
          multi-GB base image for nothing");
@@ -1980,16 +1968,16 @@ pub(crate) fn test_autosave_discharge_clears_on_a_matching_capture() {
     discharge_autosave_journal(&state, gen, lineage, seq);
 
     let ws = read_ws(&state);
-    assert!(ws.dirty.since_journal.is_empty(), "a clean capture discharges every journalled chunk");
-    assert!(!ws.dirty.header_journal);
+    assert!(ws.dirty[Horizon::Journal].chunks.is_empty(), "a clean capture discharges every journalled chunk");
+    assert!(!ws.dirty[Horizon::Journal].header);
     let recorded = ws.autosave.as_ref().expect("lineage recorded");
     assert_eq!(recorded.base_id, base_id);
     assert!(recorded.journal_written, "a discharged lineage has a journal on disk");
-    // `since_disk`/`since_base`/`since_load` advance on their own cadence and must be untouched
+    // `Horizon::Disk`/`Horizon::Base`/`Horizon::Load` advance on their own cadence and must be untouched
     // by a journal flush — the whole reason `DirtyState` carries independent sets.
-    assert_eq!(ws.dirty.since_disk.len(), 2, "a journal flush must not discharge the save path");
-    assert_eq!(ws.dirty.since_base.len(), 2, "nor the base-image compaction accounting");
-    assert_eq!(ws.dirty.since_load.len(), 2);
-    assert!(ws.dirty.header_disk && ws.dirty.header_base && ws.dirty.header_load);
+    assert_eq!(ws.dirty[Horizon::Disk].chunks.len(), 2, "a journal flush must not discharge the save path");
+    assert_eq!(ws.dirty[Horizon::Base].chunks.len(), 2, "nor the base-image compaction accounting");
+    assert_eq!(ws.dirty[Horizon::Load].chunks.len(), 2);
+    assert!(ws.dirty[Horizon::Disk].header && ws.dirty[Horizon::Base].header && ws.dirty[Horizon::Load].header);
 }
 

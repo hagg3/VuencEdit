@@ -139,15 +139,15 @@ function TexturePackHelp() {
         <b style={strong}>View ▸ Load Texture Pack…</b> accepts a <b style={strong}>.zip</b> of PNGs
         named after the tiles below, or a game-style <code>atlas.png</code>.{" "}
         <b style={strong}>Default Texture Pack</b> switches back. A pack set in{" "}
-        <b style={strong}>Settings ▸ Files</b> loads every launch.
+        <b style={strong}>Preferences ▸ Files</b> loads every launch.
       </p>
       <ul style={{ margin: "0 0 10px", paddingLeft: 18 }}>
-        <li>Tiles can be any size; they're scaled to 32×32. Missing tiles use the flat block colour.</li>
+        <li>Tiles can be any size; they're scaled to 32×32. Missing tiles use the flat block color.</li>
         <li>
           Doors and portals aren't in the atlas: add <code>door.png</code> (32×64) and{" "}
           <code>portal.png</code> (64×128) to the zip or next to <code>atlas.png</code>.
         </li>
-        <li>Painted blocks tint a greyscale copy of the tile, like the game, so draw tiles in full colour.</li>
+        <li>Painted blocks tint a grayscale copy of the tile, like the game, so draw tiles in full color.</li>
       </ul>
 
       {/* Tile names */}
@@ -339,7 +339,7 @@ type HelpTab = "start" | "tools" | "3d" | "shortcuts" | "textures" | "online";
 const NAV_ITEMS: DialogNavItem[] = [
   { id: "start", icon: "sparkle", label: "Getting started", description: "The basics" },
   { id: "tools", icon: "sculpt", label: "Tools", description: "Draw, select and sculpt" },
-  { id: "3d", icon: "pane3d", label: "3D view", description: "Camera, building, lighting" },
+  { id: "3d", icon: "pane3d", label: "3D View", description: "Camera, building, lighting" },
   { id: "shortcuts", icon: "quickActions", label: "Shortcuts", description: "Every keyboard shortcut" },
   { id: "textures", icon: "textures", label: "Textures", description: "Custom texture packs" },
   { id: "online", icon: "world", label: "Tutorials", description: "Guides on the website" },

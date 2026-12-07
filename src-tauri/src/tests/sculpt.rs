@@ -233,11 +233,11 @@ pub(crate) fn test_top_band_hint_invalidated_by_edit_undo_and_redo() {
     assert_eq!(surf(&ws, 3, 3), 50, "the raised block must be visible");
     assert_eq!(ws.world.as_ref().unwrap().top_bands.peek(0, 0), Some(3));
 
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_hints_agree_with_world(&ws, "after undo");
     assert_eq!(surf(&ws, 3, 3), base_surface);
 
-    redo_edit_inner(&mut ws).expect("redo");
+    step_history(&mut ws, Dir::Redo).expect("redo");
     assert_hints_agree_with_world(&ws, "after redo");
     assert_eq!(surf(&ws, 3, 3), 50, "redo restores the raised block, hint and all");
 }
@@ -649,14 +649,14 @@ pub(crate) fn test_lazy_scratch_hint_covers_own_writes() {
 pub(crate) fn test_sculpt_write_rect_covers_the_rock_pad() {
     let rock = Some(RockParams::default());
     let dial = Some((40, 40, 8));
-    let plain = sculpt_write_rect("raise", dial, &rock, 32, 32, 48, 48);
+    let plain = sculpt_write_rect(SculptMode::Raise, dial, &rock, 32, 32, 48, 48);
     assert_eq!(plain, (32, 32, 48, 48), "heightmap modes write only inside their footprint");
 
     let pad = rock_stamp_pad(&RockParams::default(), 8);
     assert!(pad >= 1, "the pad is always at least one block");
-    let padded = sculpt_write_rect("rock", dial, &rock, 32, 32, 48, 48);
+    let padded = sculpt_write_rect(SculptMode::Rock, dial, &rock, 32, 32, 48, 48);
     assert_eq!(padded, (40 - 8 - pad, 40 - 8 - pad, 40 + 8 + pad, 40 + 8 + pad));
-    assert_eq!(sculpt_write_rect("carve", dial, &rock, 32, 32, 48, 48), padded,
+    assert_eq!(sculpt_write_rect(SculptMode::Carve, dial, &rock, 32, 32, 48, 48), padded,
                "carve stamps the same field extent as rock");
 }
 
@@ -677,7 +677,7 @@ pub(crate) fn test_rock_stamp_writes_stay_inside_the_write_rect() {
 
     let rock = Some(rp);
     let dial = Some((cx, cy, r));
-    let (rx1, ry1, rx2, ry2) = sculpt_write_rect("rock", dial, &rock, cx - r, cy - r, cx + r, cy + r);
+    let (rx1, ry1, rx2, ry2) = sculpt_write_rect(SculptMode::Rock, dial, &rock, cx - r, cy - r, cx + r, cy + r);
     let side = 7 * 16;
     let after = world.bytes.to_vec();
     for wy in 0..side {
@@ -721,7 +721,7 @@ pub(crate) fn test_sculpt_session_cleared_by_undo() {
     let mut ws = ws_with(base.clone());
     sculpt(&mut ws, None, "raise", 4, 0.0, Some((8, 8, 3)), gid);
     assert!(ws.sculpt_session.is_some());
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert!(ws.sculpt_session.is_none(), "undo reaps the session it belonged to");
     sculpt(&mut ws, None, "raise", 4, 0.0, Some((8, 8, 3)), gid);
     assert_eq!(world_bytes(&ws), reference, "post-undo stamp re-seeds, no residual carryover");
@@ -823,3 +823,104 @@ pub(crate) fn test_stamp_batch_matches_sequential_calls() {
     }
 }
 
+
+// ── IPC clamps (Stage 46.3, audit B-3) ───────────────────────────────────────────────────────
+
+/// The dial is clamped once at the source, so the footprint, the write rect and Rock/Carve all read the
+/// same radius; an absurd request is bounded rather than an O(r²) / OOM abort.
+#[test]
+pub(crate) fn sculpt_radius_is_clamped() {
+    assert_eq!(sculpt_dial(5, 6, 3), (5, 6, 3), "an in-range dial is untouched");
+    assert_eq!(sculpt_dial(0, 0, i32::MAX).2, SCULPT_MAX_RADIUS);
+    assert_eq!(sculpt_dial(0, 0, -7).2, 0);
+    let (cx, cy, _) = sculpt_dial(i32::MAX, i32::MIN, 1);
+    assert_eq!((cx, cy), (SCULPT_COORD_LIM, -SCULPT_COORD_LIM));
+    // Through the real entry point: i32::MAX would overflow `dx * dx`; clamped it is one 256-disc stamp.
+    let mut ws = ws_with(make_bumpy_world(2, |_, _| 15));
+    sculpt_terrain_batch_inner(
+        &mut ws, vec![[8, 8]], "raise".into(), 1, 0, None, None, None, None,
+        Some(0.0), Some("smooth".into()), None, None, None, i32::MAX, None, None,
+        None, None, None, None, None, None, None,
+    ).expect("a huge radius is clamped, not rejected");
+    // And a runaway centre list is refused before any disc is built.
+    let many = vec![[8, 8]; SCULPT_MAX_STAMPS + 1];
+    let Err(err) = sculpt_terrain_batch_inner(
+        &mut ws, many, "raise".into(), 1, 0, None, None, None, None,
+        Some(0.0), Some("smooth".into()), None, None, None, 1, None, None,
+        None, None, None, None, None, None, None,
+    ) else { panic!("a runaway centre list must be refused") };
+    assert!(err.contains("Too many stamps"), "{err}");
+}
+
+/// A bare request for `mode`; tests override the fields they care about.
+fn sculpt_req(mode: SculptMode) -> SculptRequest {
+    SculptRequest {
+        points: None, mode, strength: 3, seed: 0, block_type: None, paint: None, freq: None, noise_mode: None,
+        softness: None, profile: None, grab_delta: None, anchor_x: None, anchor_y: None, stamp_cx: None,
+        stamp_cy: None, stamp_radius: None, use_cap: None, slope_dx: None, slope_dy: None, smear_dx: None,
+        smear_dy: None, stamp_centers: None, clip_rect: None, strength_f: None, rock: None,
+    }
+}
+
+/// 48.2: `SculptRequest::resolve` is the one place a request becomes args + stamps + label. Strength
+/// and softness clamp, the label names the mode and the stamp count, the batched path wins over a dial
+/// or points, a dial alone generates its disc, and the refusals (no footprint, too many centres) hold.
+#[test]
+pub(crate) fn test_sculpt_request_resolves_args_stamps_and_label() {
+    // Explicit points: one stamp, no dial, clamped numbers, defaults filled in.
+    let mut r = sculpt_req(SculptMode::Raise);
+    r.points = Some(vec![SculptPoint { x: 1, y: 1 }, SculptPoint { x: 2, y: 1 }]);
+    r.strength = 99; r.softness = Some(7.0); r.strength_f = Some(1000.0);
+    let (a, stamps, label) = r.resolve(Some(30), None).expect("points");
+    assert_eq!((a.strength, a.softness, a.strength_eff, a.cap), (8, 1.0, 64.0, Some(30)));
+    assert_eq!(a.profile, "smooth");
+    assert_eq!(label, "Raise (2 pts)");
+    assert!(stamps.len() == 1 && stamps[0].dial.is_none());
+
+    // A dial alone → a disc footprint with the dial attached; `use_cap: false` drops the cutaway cap.
+    let mut r = sculpt_req(SculptMode::Carve);
+    (r.stamp_cx, r.stamp_cy, r.stamp_radius, r.use_cap) = (Some(20), Some(21), Some(3), Some(false));
+    assert_eq!(r.cap_from(Some(40)), None);
+    let (_, stamps, label) = r.resolve(None, None).expect("dial");
+    assert_eq!(stamps[0].dial, Some((20, 21, 3)));
+    assert_eq!(stamps[0].points.len(), dial_disc_points(20, 21, 3).len());
+    assert_eq!(label, format!("Carve ({} pts)", stamps[0].points.len()));
+
+    // Batched centres: one stamp each with the shared radius; they beat explicit points. An empty list
+    // falls back to the single-stamp path.
+    let mut r = sculpt_req(SculptMode::Smooth);
+    (r.stamp_radius, r.stamp_centers) = (Some(2), Some(vec![[5, 5], [9, 5]]));
+    r.points = Some(vec![SculptPoint { x: 0, y: 0 }]);
+    let (_, stamps, label) = r.resolve(None, None).expect("batch");
+    assert_eq!((stamps.len(), label.as_str()), (2, "Smooth (2 stamps)"));
+    assert_eq!(stamps[1].dial, Some((9, 5, 2)));
+    let mut r = sculpt_req(SculptMode::Smooth);
+    r.stamp_centers = Some(vec![]);
+    assert_eq!(r.resolve(None, None).err().as_deref(), Some("No points"));
+
+    // Refusals.
+    assert_eq!(sculpt_req(SculptMode::Raise).resolve(None, None).err().as_deref(), Some("No points"));
+    let mut r = sculpt_req(SculptMode::Raise);
+    r.points = Some(vec![]);
+    assert_eq!(r.resolve(None, None).err().as_deref(), Some("No points"));
+    let mut r = sculpt_req(SculptMode::Raise);
+    r.stamp_centers = Some(vec![[0, 0]; SCULPT_MAX_STAMPS + 1]);
+    let Err(e) = r.resolve(None, None) else { panic!("a runaway centre list must be refused") };
+    assert!(e.contains("Too many stamps"), "{e}");
+}
+
+/// Rock/Carve's centre and radius have one definition (`field_dial`): the dial when there is one (radius
+/// floored at 1), else the footprint bbox's centre and half-extent — and `sculpt_write_rect` is built on
+/// it, so the rect it promises is centred where the stamp lands.
+#[test]
+pub(crate) fn test_field_dial_is_the_one_centre_and_radius() {
+    assert_eq!(field_dial(Some((10, 12, 0)), (0, 0, 1, 1)), (10, 12, 1), "dial radius floors at 1");
+    assert_eq!(field_dial(Some((10, 12, 5)), (0, 0, 1, 1)), (10, 12, 5));
+    assert_eq!(field_dial(None, (4, 6, 14, 10)), (9, 8, 5), "bbox centre, half the longer side");
+    assert_eq!(field_dial(None, (3, 3, 3, 3)), (3, 3, 1));
+    let rock = Some(RockParams::default());
+    let (cx, cy, r) = field_dial(None, (4, 6, 14, 10));
+    let pad = rock_stamp_pad(&RockParams::default(), r);
+    let rect = sculpt_write_rect(SculptMode::Rock, None, &rock, 4, 6, 14, 10);
+    assert_eq!(rect, (4.min(cx - r - pad), 6.min(cy - r - pad), 14.max(cx + r + pad), 10.max(cy + r + pad)));
+}

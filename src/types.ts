@@ -42,6 +42,10 @@ export interface WorldMeta {
   /** 38.2: what fills the world's unsaved land (Rust `worldgen::resolve::GeneratorInfo`). Read-only
    *  information; nothing shows it yet (38.5). */
   generator: GeneratorInfo;
+  /** 45.1: the backend's `WorldState::world_epoch` this world was installed under. Every `EditResult`
+   *  carries the epoch it committed on; `applyEditResult` drops a reply whose epoch differs. Not App's
+   *  `worldEpoch` state (a view-reset counter). */
+  world_epoch: number;
 }
 
 /** Rust `GeneratorInfo`: seed 0 / 333333 → none; Classic from the `.emod` record, the `.eden` header's
@@ -118,6 +122,8 @@ export interface EditResult {
    *  re-fetch that region instead of blitting it. */
   invalidate: boolean;
   undo_depth: number; redo_depth: number; operation: string;
+  /** 53.5: the operation Undo / Redo would reverse / replay next ("" when the stack is empty). */
+  undo_top: string; redo_top: string;
   /** Audit C1 step 3: this edit's undo delta exceeded the whole undo budget, so it was dropped and
    *  the rest of the history with it. The edit itself applied; nothing is undoable. */
   undo_dropped: boolean;
@@ -132,7 +138,15 @@ export interface EditResult {
    *  didn't move either = a no-op (Delete over air): no undo entry, nothing unsaved. Summed over a
    *  group's entries for undo/redo. See `isNoOpEdit`. */
   changed_cells: number;
+  /** 45.1: the backend `world_epoch` this edit committed on (or undo/redo ran on). A reply whose
+   *  epoch isn't the open world's belongs to another world and is dropped (45.3). */
+  world_epoch: number;
 }
+
+/** The backend's refusal when a load or close landed between a split edit's plan and its commit
+ *  (45.2). Must equal `lib.rs`'s `WORLD_CHANGED` (`types.test.ts`). Nothing was written, so
+ *  `reportError` swallows it. */
+export const WORLD_CHANGED = "The world changed before the edit could apply";
 
 /** 22.3: a fresh edit that changed no cell and no record — the backend pushed no undo entry and
  *  marked nothing dirty, so it must not bump `editEpoch` (that would mark the world unsaved). */
@@ -147,8 +161,8 @@ export interface RecordChange { seq: number; droppedSigns: number; droppedCmds: 
 
 type EditResultHeader = {
   patch: PixelPatchHeader; invalidate: boolean;
-  undo_depth: number; redo_depth: number; operation: string; undo_dropped: boolean;
-  warnings: string[]; records: RecordChange; changed_cells: number;
+  undo_depth: number; redo_depth: number; undo_top: string; redo_top: string; operation: string; undo_dropped: boolean;
+  warnings: string[]; records: RecordChange; changed_cells: number; world_epoch: number;
 };
 
 export function decodeEditResult(buf: IpcBinary): EditResult {
@@ -158,11 +172,14 @@ export function decodeEditResult(buf: IpcBinary): EditResult {
     invalidate: header.invalidate,
     undo_depth: header.undo_depth,
     redo_depth: header.redo_depth,
+    undo_top: header.undo_top,
+    redo_top: header.redo_top,
     operation: header.operation,
     undo_dropped: header.undo_dropped,
     warnings: header.warnings,
     records: header.records,
     changed_cells: header.changed_cells,
+    world_epoch: header.world_epoch,
   };
 }
 

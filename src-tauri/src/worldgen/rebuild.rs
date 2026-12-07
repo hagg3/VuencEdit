@@ -408,6 +408,35 @@ pub(crate) fn expand_coords(
 /// Grow's largest N.
 const MAX_GROW: u8 = 32;
 
+/// `expand_coords(…).len()` without building the list for Holes, whose bounding box can span the
+/// whole coordinate range: its count is the clipped box's cells minus the world's own chunks
+/// (O(chunks)), or, on a template, the template's keys inside the box that are not the world's own.
+pub(crate) fn expand_count(
+    world: &LoadedWorld, shape: ExpandShape, plan: Option<&FillPlan>, template: Option<Template<'_>>,
+) -> u64 {
+    if shape != ExpandShape::Holes {
+        return expand_coords(world, shape, plan, template).len() as u64;
+    }
+    let lim = crate::CHUNK_COORD_LIMIT;
+    let (x0, x1) = (world.min_x.max(0), (world.min_x + world.w_chunks as i32).min(lim));
+    let (y0, y1) = (world.min_y.max(0), (world.min_y + world.h_chunks as i32).min(lim));
+    if x1 <= x0 || y1 <= y0 { return 0; }
+    let inside = |&(x, y): &(i32, i32)| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+    match (plan, template) {
+        (Some(FillPlan::Flat | FillPlan::Template), Some((_, tdir))) => {
+            tdir.keys().filter(|k| inside(k) && !world.chunk_map.contains_key(*k)).count() as u64
+        }
+        _ => {
+            let cells = (x1 - x0) as u64 * (y1 - y0) as u64;
+            cells - world.chunk_map.keys().filter(|k| inside(k)).count() as u64
+        }
+    }
+}
+
+/// Above this many new chunks `size_hint_for` stops enumerating coordinates for an `.emod` estimate
+/// and falls back to the per-chunk arithmetic (the enumeration is a `Vec` of every coordinate).
+const MAX_HINT_ENUM: u64 = 1 << 20;
+
 /// `expand_shape_counts`' answer: how many chunks each shape adds. JSON-small.
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -427,7 +456,7 @@ pub(crate) fn expand_shape_counts(
     let world = ws.world.as_ref().ok_or("No world loaded")?;
     let plan = plan_with_pick(&ws, seed).ok();
     let template = ws.template_bytes.as_ref().map(|t| (t.as_ref().as_ref(), &ws.template_dir));
-    let c = |shape| expand_coords(world, shape, plan.as_ref(), template).len() as u64;
+    let c = |shape| expand_count(world, shape, plan.as_ref(), template);
     Ok(ExpandShapeCounts {
         preview: c(ExpandShape::Preview),
         grow: c(ExpandShape::Grow { n }),
@@ -560,15 +589,22 @@ pub(crate) fn size_hint_for(
     let world = ws.world.as_ref().ok_or("No world loaded")?;
     let template = ws.template_bytes.as_ref().map(|t| (t.as_ref().as_ref(), &ws.template_dir));
     let shape_plan = plan_with_pick(ws, seed).ok();
-    let shape_new: Option<Vec<(i32, i32)>> =
-        expand_shape.map(|s| expand_coords(world, s, shape_plan.as_ref(), template));
-    let add = match (&shape_new, new_chunks) {
-        (Some(v), _) => v.len() as u64,
-        (None, n) => n.unwrap_or(0),
+    let shape_count = expand_shape.map(|s| expand_count(world, s, shape_plan.as_ref(), template));
+    let add = shape_count.or(new_chunks).unwrap_or(0);
+    // Only an `.emod` estimate needs the coordinates, and only while the list stays small.
+    let rect_cells = rect.map_or(0, |[x1, y1, x2, y2]| {
+        ((x2 as i64 - x1 as i64 + 1).max(0) * (y2 as i64 - y1 as i64 + 1).max(0)) as u64
+    });
+    let enumerable = shape_count.unwrap_or(rect_cells) <= MAX_HINT_ENUM;
+    let shape_new: Option<Vec<(i32, i32)>> = match expand_shape {
+        Some(s) if emod_out && ws.emod.is_some() && enumerable => {
+            Some(expand_coords(world, s, shape_plan.as_ref(), template))
+        }
+        _ => None,
     };
     let src = ws.disk_image.as_ref().map(|d| d.path.as_path())
         .or_else(|| ws.adopted.as_ref().map(|a| a.world_path.as_path()));
-    if let (true, Some(session)) = (emod_out, ws.emod.as_ref()) {
+    if let (true, Some(session), true) = (emod_out, ws.emod.as_ref(), enumerable) {
         if let Some(plan) = shape_plan {
             let new: Vec<(i32, i32)> = match (shape_new, rect) {
                 (Some(v), _) => v,
@@ -981,6 +1017,21 @@ pub(crate) mod tests {
         assert!(expand_coords(&full, ExpandShape::Holes, None, None).is_empty());
     }
 
+    /// 46.7: the O(chunks) Holes count and the command's counts agree with the coordinate lists.
+    #[test]
+    fn expand_shape_counts_match_expand_coords_len() {
+        let g = ClassicGen { scale4: 16, caves: CLASSIC_CAVES_2011, ..ClassicGen::default_new(31) };
+        let hdr = classic_world_header("Edge", 256, &g, &Area::centred(2, 2)).unwrap();
+        let chunks: Vec<_> = [(4003, 4010), (4007, 4012)].map(|(x, y)| ((x, y), classic_chunk(&g, 256, x, y))).into();
+        let w = world_from(eden_bytes(&hdr, &chunks));
+        let full = classic_world(&ClassicGen::default_new(1), 64, 2);
+        for world in [&w, &full] {
+            for shape in [ExpandShape::Preview, ExpandShape::Grow { n: 5 }, ExpandShape::Holes, ExpandShape::Square] {
+                assert_eq!(expand_count(world, shape, None, None), expand_coords(world, shape, None, None).len() as u64, "{shape:?}");
+            }
+        }
+    }
+
     /// Square is today's `full_extent = true`: the 180x180 square minus the world's chunks, and the
     /// written file matches it.
     #[test]
@@ -1269,6 +1320,25 @@ pub(crate) mod tests {
         }
         let seeded = classic_world(&ClassicGen::default_new(9), 64, 1);
         assert_eq!(fill_plan(&seeded, Some(4242)).unwrap_err(), "This world already has a seed.");
+    }
+
+    /// 48.6: a raised cancel flag aborts both writers with `CANCELLED` (the plumbing behind
+    /// `cancel_expand`/`cancel_materialize`, which share one `CancelFlag`).
+    #[test]
+    fn expand_and_materialize_cancel_return_cancelled() {
+        let w = classic_world(&ClassicGen::default_new(9), 64, 1);
+        let flag = crate::CancelFlag::default();
+        flag.request();
+        let p = tmp("cancel_materialize");
+        let r = materialize_with(&WriteCtx::default(), p.to_str().unwrap(), &w, &[(4097, 4096)], &flat_params(&w), fill_plan(&w, None), None, || flag.cancelled(), |_, _, _| {});
+        assert_eq!(r.unwrap_err(), CANCELLED);
+        let _ = fs::remove_file(&p);
+        let p = tmp("cancel_expand");
+        let r = expand_with(&WriteCtx::default(), p.to_str().unwrap(), &w, None, ExpandShape::Square, fill_plan(&w, None), || flag.cancelled(), |_, _, _| {});
+        assert_eq!(r.unwrap_err(), CANCELLED);
+        let _ = fs::remove_file(&p);
+        flag.reset();
+        assert!(!flag.cancelled());
     }
 
     /// 41.3: a 1-chunk Materialize on a many-chunk world reports progress (existing chunks count)

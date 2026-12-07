@@ -12,8 +12,7 @@
 /**
  * Widest → narrowest. `popup` is the Microsoft ribbon guidelines' "pop-up group icon": the whole
  * group becomes one large button (icon, group label, ▾) that opens the group's full content in a
- * `Popover`. It used to be called `compact`, which collided with the compact command-bar ribbon
- * (14.10) — a different thing entirely.
+ * `Popover`.
  */
 export type Tier = "full" | "medium" | "popup";
 

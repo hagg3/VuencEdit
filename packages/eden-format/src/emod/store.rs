@@ -911,6 +911,23 @@ impl Store {
         if !addressable(x, z) {
             return Err(Error::Invalid(format!("column key ({x},{z}) is not addressable")));
         }
+        self.push_column(x, z, enc)
+    }
+
+    /// **Test fixtures only** (`cfg(test)` or feature `test-support`): [`Store::put_column`] without the
+    /// [`addressable`] gate, so a test can build the damaged store a reader must survive (a key
+    /// Eden can't address, which neither Eden nor Emod ever writes; audit A-1). Every other rule
+    /// still applies.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn put_column_unaddressable(&mut self, x: i32, z: i32, column: &[u8]) -> Result<()> {
+        self.check_writable()?;
+        let enc = EncodedColumn::encode(column, self.bands as usize, self.codec, &mut self.codecs)?;
+        self.push_column(x, z, &enc)
+    }
+
+    /// [`Store::put_encoded_column`] after its key check.
+    fn push_column(&mut self, x: i32, z: i32, enc: &EncodedColumn) -> Result<()> {
         if bits_above(enc.mask, self.bands) {
             return Err(Error::Invalid(format!("column ({x},{z}) sets band bits >= {}", self.bands)));
         }
@@ -1134,9 +1151,19 @@ impl Store {
             self.codec = codec;
             return Err(e.into());
         }
-        *self = Store::open_rw(&path)?;
-        self.codec = codec;
-        Ok(())
+        match Store::open_rw(&path) {
+            Ok(fresh) => {
+                *self = fresh;
+                self.codec = codec;
+                Ok(())
+            }
+            Err(e) => {
+                // The compacted file is in place but unreadable here: keep `size` true to the file
+                // so a caller's re-base stores the post-compaction length, not the old one (A-8).
+                if let Ok(m) = fs::metadata(&path) { self.size = m.len(); }
+                Err(Error::Invalid(format!("compacted, but reopening the file failed: {e}")))
+            }
+        }
     }
 
     /// Writes the compacted state (exactly [`Store::compact`]'s bytes) to a **new file** `dest`
@@ -1157,7 +1184,7 @@ impl Store {
         if dest.exists() {
             return Err(Error::Invalid("compaction destination exists".into()));
         }
-        let res = self.write_compacted(dest);
+        let res = self.write_compacted_new(dest);
         if res.is_err() {
             let _ = fs::remove_file(dest);
         }
@@ -1166,6 +1193,17 @@ impl Store {
 
     fn write_compacted(&mut self, tmp: &Path) -> Result<()> {
         let out_file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(tmp)?;
+        self.write_compacted_to(out_file)
+    }
+
+    /// `compact_to`'s writer: `create_new`, so a `dest` another process made after the `exists()`
+    /// check is refused, not truncated (A-8c).
+    fn write_compacted_new(&mut self, dest: &Path) -> Result<()> {
+        let out_file = fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+        self.write_compacted_to(out_file)
+    }
+
+    fn write_compacted_to(&mut self, out_file: File) -> Result<()> {
         let mut out: Vec<u8> = Vec::with_capacity(1 << 20);
         out.extend_from_slice(&file_header(self.bands, self.created_unix));
         let mut written = 0u64;

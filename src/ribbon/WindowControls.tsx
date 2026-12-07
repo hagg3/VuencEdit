@@ -73,10 +73,10 @@ export default function WindowControls({ style, fixed }: { style?: CSSProperties
       ...style,
     }}>
       <style>{HOVER_CSS}</style>
-      <WinBtn label="Minimise" onClick={() => win().minimize()}>
+      <WinBtn label="Minimize" onClick={() => win().minimize()}>
         {g => <MinGlyph g={g} />}
       </WinBtn>
-      <WinBtn label={maximized ? "Restore" : "Maximise"} onClick={() => win().toggleMaximize()}>
+      <WinBtn label={maximized ? "Restore" : "Maximize"} onClick={() => win().toggleMaximize()}>
         {g => (maximized ? <RestoreGlyph g={g} /> : <MaxGlyph g={g} />)}
       </WinBtn>
       <WinBtn label="Close" close onClick={() => win().close()}>

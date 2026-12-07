@@ -1,6 +1,5 @@
 /**
- * ⌘K reveal of a command inside a collapsed (`popup`) group or the compact ribbon's overflow
- * popover (Stage 15.4). Node-only — `runReveal` takes its DOM lookups as arguments.
+ * ⌘K reveal of a command inside a collapsed (`popup`) group  (Stage 15.4). Node-only — `runReveal` takes its DOM lookups as arguments.
  */
 import { describe, expect, it } from "vitest";
 import { barToReveal, runReveal, type RevealOpener } from "./reveal";
@@ -65,7 +64,7 @@ describe("runReveal", () => {
     expect(found).toBe(false);
   });
 
-  it("falls through to the next opener (compact-ribbon overflow) when the first doesn't exist", () => {
+  it("falls through to the next opener (a second popover) when the first doesn't exist", () => {
     const f = frames();
     const rendered = new Set<string>();
     const overflow = popup(rendered, ["cmd"]);

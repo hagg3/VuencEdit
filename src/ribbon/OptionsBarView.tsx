@@ -15,7 +15,8 @@ import type { CommandId } from "../commands/meta";
 import { TOOL_HINTS, TOOL_LABELS } from "../MapCanvas";
 import { sfx } from "../sound/sfx";
 import { useRibbon } from "./context";
-import { CmdDropdown, CmdIcon, CmdMenuItem, CmdSetting, CmdSmall } from "./Cmd";
+import { CmdCheck, CmdDropdown, CmdIcon, CmdMenuItem, CmdSetting, CmdSmall } from "./Cmd";
+import BlockSlot from "./BlockSlot";
 import BarPopover, { BarCol } from "./BarPopover";
 import {
   BAR_PAD, DEFAULT_IDLE_HINT, IDLE_HINTS, ROCK_INLINE, barContext, fitBar, leftItems, sculptVariant, zoneShown,
@@ -98,6 +99,8 @@ export default function OptionsBar() {
         {fit.zone !== "off" && zoneShown(p.viewMode) && (
           <LevelZone p={p} compact={fit.zone === "compact"} maxZ={maxZ} pushRight={end.length === 0} />
         )}
+        {/* The pinned Block zone: always the rightmost item (53.4). */}
+        <BlockSlot form={fit.block} pushRight={end.length === 0 && fit.zone === "off"} />
       </div>
     </div>
   );
@@ -138,8 +141,8 @@ function pasteItem(k: string, p: RibbonProps): ReactNode {
     case "rotateCcw": return <CmdIcon id="home.clipboard.rotateCcw" />;
     case "flipX": return <CmdIcon id="home.clipboard.flipX" />;
     case "flipY": return <CmdIcon id="home.clipboard.flipY" />;
-    case "skipAir": return <CmdSmall id="home.clipboard.skipAir" check />;
-    case "repeat": return <CmdSmall id="home.clipboard.repeat" check />;
+    case "skipAir": return <CmdCheck id="home.clipboard.skipAir" />;
+    case "repeat": return <CmdCheck id="home.clipboard.repeat" />;
     case "discard": return <CmdSmall id="home.clipboard.discard" />;
   }
   return null;
@@ -229,7 +232,7 @@ function SymmetryItem({ p }: { p: RibbonProps }) {
   });
   return (
     <>
-      <CmdSmall id="draw.symmetry.toggle" check />
+      <CmdCheck id="draw.symmetry.toggle" />
       <CmdSetting id="draw.symmetry.mode">
         <BarPopover kind="symmetry" label={c.on ? symmetryLabel(c) : "Axes"} title="Symmetry mode and axis" icon="flipX" accent={ACCENT.primary}>
           <BarCol>
@@ -238,7 +241,7 @@ function SymmetryItem({ p }: { p: RibbonProps }) {
                 { id: "x", label: "X", title: "Mirror left and right" },
                 { id: "y", label: "Y", title: "Mirror top and bottom" },
                 { id: "xy", label: "X+Y", title: "Mirror both ways (4 copies)" },
-                { id: "radial", label: "Radial", title: "Rotate copies around the centre" },
+                { id: "radial", label: "Radial", title: "Rotate copies around the center" },
               ]} />
             {c.mode === "radial" && (<>
               <Segmented ariaLabel="Radial copies" label="Copies" accent={ACCENT.primary} value={String(c.n)}
@@ -419,13 +422,8 @@ function LevelZone({ p, compact, maxZ, pushRight }: { p: RibbonProps; compact: b
         )}
       </CmdSetting>
       <CmdIcon id="view.mapview.levelUp" />
-      {p.viewMode === "zslice" && (compact
-        ? <CmdIcon id="view.mapview.followSurface" />
-        : <CmdSetting id="view.mapview.followSurface">
-          <Check checked={p.followSurface} onChange={p.setFollowSurface} label="Follow surface"
-            title="Keep the slice level pinned to the surface under the cursor" />
-        </CmdSetting>)}
-      <CmdIcon id="view.mapview.topdown" icon="close" label="Back to Top-down" active={false} />
+      {p.viewMode === "zslice" && <CmdCheck id="view.mapview.followSurface" iconOnly={compact} />}
+      {!compact && <CmdIcon id="view.mapview.topdown" icon="close" label="Back to Top-down" active={false} />}
     </div>
   );
 }

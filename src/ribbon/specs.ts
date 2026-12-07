@@ -8,7 +8,7 @@
  */
 import { solveLayout, type GroupMetrics, type Tier } from "./layout";
 import type { RibbonTab } from "./props";
-import { BLOCK_POPUP_GROUP_W, GROUP_DIVIDER_W, POPUP_GROUP_W, RIBBON_TRAIL_RESERVE } from "./tokens";
+import { GROUP_DIVIDER_W, POPUP_GROUP_W, RIBBON_TRAIL_RESERVE } from "./tokens";
 
 export interface GroupSpec extends GroupMetrics {
   /** The group's label as the ribbon shows it (⌘K paths use this). */
@@ -29,13 +29,13 @@ export interface TabSpec {
 }
 
 /** `widths.popup` is never an argument: the popup form is fixed-width by construction
- *  (`POPUP_GROUP_W`; the Block button's own narrow form is `BLOCK_POPUP_GROUP_W`). */
+ *  (`POPUP_GROUP_W`). */
 const g = (
   id: string, label: string, full: number, medium: number, minTier: GroupMetrics["minTier"], priority: number,
   extra: Partial<GroupSpec> = {},
 ): GroupSpec => ({
   id, label, minTier, priority,
-  widths: { full, medium, popup: id === "block" ? BLOCK_POPUP_GROUP_W : POPUP_GROUP_W },
+  widths: { full, medium, popup: POPUP_GROUP_W },
   ...extra,
 });
 
@@ -43,11 +43,10 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
   home: {
     label: "Home",
     groups: [
-      g("clipboard", "Clipboard", 224, 234, "popup", 0),
+      // 53.4: Cut/Copy only (Rotate/Flip/Mode moved to the Paste tab). Declared estimates, to re-harvest.
+      g("clipboard", "Clipboard", 130, 130, "popup", 0),
       g("navigation", "Navigation", 197, 223, "popup", 1),
-      g("selection", "Selection", 221, 231, "popup", 2),
-      // Block button (14.5): fixed width by construction, so full = medium.
-      g("block", "Block", 134, 134, "popup", 3),
+      g("editing", "Editing", 200, 215, "popup", 2),
       g("setpoint", "Set Point", 138, 104, "full", 4),
     ],
   },
@@ -57,23 +56,21 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
       g("tools", "Tools", 319, 340, "medium", 0),
       g("brush", "Brush", 151, 151, "popup", 2),
       g("options", "Options", 166, 166, "popup", 3, { optionsOnly: true }),
-      g("block", "Block", 134, 134, "popup", 1),
       g("mask", "Mask", 150, 150, "popup", 4),
     ],
   },
   sculpt: {
     label: "Sculpt",
     groups: [
-      g("tools", "Sculpt tools", 310, 373, "medium", 0),
+      g("tools", "Sculpt Tools", 310, 373, "medium", 0),
       g("brush", "Brush", 196, 196, "medium", 1),
       g("falloff", "Falloff", 264, 264, "popup", 2),
-      g("block", "Block", 160, 160, "popup", 3),
     ],
   },
   insert: {
     label: "Insert",
     groups: [
-      g("prefab", "Prefab", 213, 239, "popup", 1),
+      g("prefab", "Prefab", 130, 130, "popup", 1),
       g("nature", "Nature", 338, 346, "popup", 0),
       g("fluids", "Fluids", 446, 446, "popup", 3),
       // 40.3: + Reset Land as a large button beside the Materialize/Expand column (185 + COL_GAP 2 +
@@ -88,8 +85,9 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
     // small buttons, narrower than a popup would save, so it's pinned full (MS: don't pop up a
     // two-command group); the last-resort pass can still take it.
     groups: [
-      g("mapview", "Map View", 201, 263, "medium", 0),
-      g("render", "Render", 79, 79, "full", 3),
+      // 53.4: Relief joins as a check beside the three modes (the old Render group is gone). Medium is
+      // wider than full, so the solver skips straight to popup.
+      g("mapview", "Map View", 280, 340, "medium", 0),
       g("zoom", "Zoom", 98, 91, "popup", 4),
       // Guides (42.1): Block Grid + Chunk Grid as stacked checks; Crosshair joined in 42.2. Declared — re-harvest.
       g("guides", "Guides", 105, 105, "popup", 7),
@@ -107,9 +105,6 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
     contextual: true,
     groups: [
       g("mode", "Mode", 302, 461, "medium", 0),
-      // Block (15.3): always visible, same BlockButton props/spec as Home/Draw/Sculpt — see
-      // specs.test.ts's cross-tab parity check.
-      g("block", "Block", 134, 134, "popup", 1),
       // camera/lighting re-measured headless (16.6) — camera's 15.8 estimate (259) was 13px short.
       g("camera", "Camera", 272, 272, "popup", 4, { optionsOnly: true }),
       g("lighting", "Lighting", 298, 298, "popup", 3),
@@ -119,16 +114,16 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
     label: "Selection",
     contextual: true,
     groups: [
-      g("modify", "Modify", 268, 300, "popup", 1),
+      g("modify", "Modify", 124, 124, "popup", 1),
       g("zrange", "Z Range", 192, 192, "medium", 2, { optionsOnly: true }),
       g("move", "Move", 164, 164, "popup", 3),
-      g("fill", "Fill / Gradient", 266, 281, "medium", 0),
+      g("gradient", "Gradient", 210, 225, "medium", 0),
       g("replace", "Replace", 211, 232, "popup", 4),
       g("extrude", "Extrude", 224, 245, "popup", 5),
     ],
   },
   paste: {
-    label: "Clipboard",
+    label: "Paste",
     contextual: true,
     groups: [
       g("preview", "Preview", 142, 142, "medium", 4, { optionsOnly: true }),
@@ -138,8 +133,9 @@ export const TAB_SPECS: Record<RibbonTab, TabSpec> = {
       // above); re-harvest with window.__harvestRibbonWidths() to tighten it.
       g("place", "Place", 317, 328, "medium", 0),
       g("transform", "Transform", 135, 151, "popup", 1),
-      g("options", "Options", 157, 157, "popup", 2),
-      g("mode", "Mode", 144, 144, "popup", 3, { optionsOnly: true }),
+      // 53.9: Skip air / Repeat / Terrain are checks and At surface | Above a segmented pair (~210, estimated, re-harvest).
+      g("options", "Options", 210, 210, "popup", 2),
+      g("mode", "Mode", 290, 290, "popup", 3, { optionsOnly: true }),
       g("prefab", "Prefab", 141, 141, "popup", 5),
     ],
   },
@@ -152,7 +148,7 @@ export function tabMetrics(tab: RibbonTab, include: readonly string[] = []): Gro
 
 /**
  * Solve a tab's row against the measured body width. The dividers between groups and the
- * Compact/Labels toggle's corner are real pixels the group widths don't include, so they come off
+ * trailing reserve are real pixels the group widths don't include, so they come off
  * `bodyWidth` first — without that, a row the solver calls "fits" overflowed by a few px.
  * Every tab must render one `GroupDivider` between each pair of solved groups (and none at the ends).
  */

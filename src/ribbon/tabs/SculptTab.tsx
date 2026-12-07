@@ -8,10 +8,9 @@ import type { Tool } from "../../MapCanvas";
 import { contentTier } from "../layout";
 import { tabMetrics, specWidth, solveRow } from "../specs";
 import { useRibbon } from "../context";
-import BlockButton from "../BlockButton";
-import { Cmd, CmdDropdown, CmdMenuItem, CmdSetting, CmdSplit } from "../Cmd";
+import { Cmd, CmdCheck, CmdDropdown, CmdMenuItem, CmdSetting, CmdSplit } from "../Cmd";
 import type { CommandId } from "../../commands/meta";
-import { SCULPT_MORE, SCULPT_PRIMARY, SCULPT_IS_VOLUMETRIC, SCULPT_USES_PALETTE, SCULPT_IS_EXPERIMENTAL, SCULPT_IGNORES_STRENGTH, SCULPT_IGNORES_SOFTNESS } from "../sculptTools";
+import { SCULPT_MORE, SCULPT_PRIMARY, SCULPT_IS_EXPERIMENTAL, SCULPT_IGNORES_STRENGTH, SCULPT_IGNORES_SOFTNESS } from "../sculptTools";
 import {
   Badge, Col, Group, GroupDivider, Row, Segmented, SliderRow,
 } from "../primitives";
@@ -32,7 +31,6 @@ export default function SculptTab() {
   const { p, bodyWidth } = useRibbon();
   const tier = useMemo(() => solveRow(SPECS, bodyWidth), [bodyWidth]);
   const big = contentTier(tier.tools);
-  const volumetric = SCULPT_IS_VOLUMETRIC(p.tool);
 
   // Face of the "More tools" split button: the last one of the 12 secondary tools actually used,
   // so the button is a real one-click repeat rather than a menu you must open every time (mirrors
@@ -44,7 +42,7 @@ export default function SculptTab() {
   return (
     <>
       {/* ── Tools ─────────────────────────────────────────────────────────── */}
-      <Group id="tools" label="Sculpt tools" tier={tier.tools} declaredWidth={W("tools")} icon="sculpt">
+      <Group id="tools" label="Sculpt Tools" tier={tier.tools} declaredWidth={W("tools")} icon="sculpt">
         {SCULPT_PRIMARY.map(t => <Cmd key={t.id} id={cmdOf(t.id)} tier={big} />)}
         {big === "full" ? (
           <CmdSplit id={cmdOf(lastMore)} active={moreArmed} menuTitle="More sculpt tools"
@@ -63,12 +61,11 @@ export default function SculptTab() {
       <GroupDivider />
 
       {/* ── Brush ─────────────────────────────────────────────────────────── */}
-      <Group id="brush" label="Brush" tier={tier.brush} declaredWidth={W("brush")} icon="brush"
-        dim={volumetric} dimNote={volumetric ? "(radius only)" : undefined}>
+      <Group id="brush" label="Brush" tier={tier.brush} declaredWidth={W("brush")} icon="brush">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSetting id="sculpt.brush.strength"><SliderRow label={p.tool === "terrace" ? "Step" : "Strength"} min={1} max={8} accent={AMBER}
+          <CmdSetting id="sculpt.brush.strength"><SliderRow label="Strength" min={1} max={8} accent={AMBER}
             value={p.sculptStrength} onChange={p.setSculptStrength} disabled={SCULPT_IGNORES_STRENGTH(p.tool)}
-            title={p.tool === "terrace" ? "Terrace step height, in blocks" : "How far each stamp moves the terrain"} /></CmdSetting>
+            title={SCULPT_IGNORES_STRENGTH(p.tool) ? "This tool has no strength" : p.tool === "terrace" ? "Terrace step height, in blocks" : "How far each stamp moves the terrain"} /></CmdSetting>
           <CmdSetting id="sculpt.brush.radius"><SliderRow label="Radius" min={1} max={32} accent={AMBER}
             value={p.sculptRadius} onChange={p.setSculptRadius}
             title="Brush radius in blocks ([ and ])" /></CmdSetting>
@@ -76,7 +73,7 @@ export default function SculptTab() {
             value={Math.round(p.sculptSoftness * 100)} onChange={v => p.setSculptSoftness(v / 100)}
             disabled={SCULPT_IGNORES_SOFTNESS(p.tool)}
             format={v => `${v}%`}
-            title="Edge softness: 0 is a hard edge, 100 a soft dome" /></CmdSetting>
+            title={SCULPT_IGNORES_SOFTNESS(p.tool) ? "This tool has no softness" : "Edge softness: 0 is a hard edge, 100 a soft dome"} /></CmdSetting>
         </Col>
       </Group>
       <GroupDivider />
@@ -89,20 +86,15 @@ export default function SculptTab() {
             options={[
               { id: "smooth", label: "Smooth", title: "Cosine dome (default)" },
               { id: "linear", label: "Linear", title: "Straight cone" },
-              { id: "sphere", label: "Sphere", title: "Spherical cap, wide centre" },
+              { id: "sphere", label: "Sphere", title: "Spherical cap, wide center" },
               { id: "sharp", label: "Sharp", title: "Nearly flat-topped, hard rim" },
             ]} /></CmdSetting>
           <Row>
-            <Cmd id="sculpt.falloff.live" tier="medium" check />
-            <Cmd id="sculpt.falloff.clip" tier="medium" check />
+            <CmdCheck id="sculpt.falloff.live" />
+            <CmdCheck id="sculpt.falloff.clip" />
           </Row>
         </Col>
       </Group>
-      <GroupDivider />
-
-      {/* ── Block — only Rock consumes the fill block ────────── */}
-      <BlockButton cmd="sculpt.block.pick" tier={tier.block} declaredWidth={W("block")}
-        dim={!SCULPT_USES_PALETTE(p.tool)} dimNote="(Rock only)" />
     </>
   );
 }

@@ -7,6 +7,9 @@
 //! `PROVENANCE.flags` = 0 and nothing was saved since conversion, the output is byte-identical to
 //! the source `.eden`.
 //!
+//! **Only addressable columns are exported** (`exported_columns`, audit A-1): a live column whose
+//! key fails Eden's `twoToOne` gate gets no slot and no directory row, and is noted as damage.
+//!
 //! The other three targets (Legacy64z / NewDawn256z / NewFormat256z) are ROADMAP-EDIT 26.3, which
 //! is deferred; VuencEdit only needs this one to open an `.emod` (26.4).
 //!
@@ -22,7 +25,7 @@ use std::path::Path;
 use super::container::*;
 use super::fsutil::write_all_at;
 use super::index::ColumnIndex;
-use super::store::{ReadStatus, Result, Store};
+use super::store::{ColumnInfo, ReadStatus, Result, Store};
 use super::Error;
 
 /// Header offset of the `GENERATOR` mirror (`EMG1` + 28-byte record + CRC-32 = 36 of `reserved[]`'s 40 B).
@@ -70,6 +73,9 @@ pub struct OwnExport {
     pub air_columns: Vec<(i32, i32)>,
     /// Columns served by an earlier version because the newest doesn't decode (damage).
     pub fallback_columns: Vec<(i32, i32)>,
+    /// Damage the export worked around: one line per live column it left out
+    /// (`exported_columns`). Empty for a file that obeys the spec.
+    pub notes: Vec<String>,
 }
 
 /// The parts of `PROVENANCE` the exporter needs.
@@ -131,12 +137,36 @@ fn trailer_or_empty(store: &mut Store) -> Result<Vec<u8>> {
     Ok(store.read_record(RecordType::SignTrailer)?.1)
 }
 
+/// The live columns an export lays out, still in ord order: those whose key Eden can address
+/// ([`addressable`]: `0 ≤ x, z < 32768`, not `(0, 0)`). The spec makes that an invariant of every
+/// live column, but the store only enforces it on write, so a damaged or crafted file can still
+/// hold another key. The engine's `twoToOne` drops such a column on load, so it is unreachable
+/// in-game. VuencEdit's directory reader (`parse_world_bytes`) drops its row too (and keeps `(0, 0)`,
+/// which can't reach it from here). Exporting it anyway gives the image a slot and a row the
+/// reader discards, so anything anchored on the reader's chunk count (the creature block) lands
+/// one stride short, and a bad last row is read as trailer (audit A-1). So it is left out, with one
+/// note each; the store keeps the record, and `verify` reports it.
+///
+/// [`own_eager`], [`export_own`] and [`preflight_own`] all go through here, so the lazy native
+/// layout and the export can't disagree.
+fn exported_columns(cols: impl IntoIterator<Item = ColumnInfo>, notes: &mut Vec<String>) -> Vec<ColumnInfo> {
+    cols.into_iter()
+        .filter(|c| {
+            let ok = addressable(c.x, c.z);
+            if !ok {
+                notes.push(format!("column ({},{}) has a key Eden can't address, so it is left out of the world", c.x, c.z));
+            }
+            ok
+        })
+        .collect()
+}
+
 /// The exact pre-flight of an own-format export, without decoding any column.
 pub fn preflight_own(store: &mut Store) -> Result<Preflight> {
     let creatures = singleton(store, RecordType::Creatures, "CREATURES")?.map_or(0, |c| c.len()) as u64;
     // A damaged trailer degrades to empty (`read_record` already logged the damage).
     let trailer = trailer_or_empty(store)?.len() as u64;
-    let cols = store.columns();
+    let cols = exported_columns(store.columns(), &mut Vec::new());
     let n = cols.len() as u64;
     let stride = store.column_len() as u64;
     let fixed = EDEN_HEADER_LEN as u64 + creatures + n * EDEN_DIR_ROW as u64 + trailer;
@@ -235,7 +265,7 @@ pub fn own_eager(index: &ColumnIndex, file: &[u8], codecs: &mut Codecs) -> Resul
     let generator: Option<[u8; GENERATOR_LEN]> =
         single(RecordType::Generator, "GENERATOR", &mut Vec::new()).ok().flatten().and_then(|g| g.as_slice().try_into().ok());
 
-    let cols: Vec<_> = index.columns().collect();
+    let cols = exported_columns(index.columns(), &mut notes);
     let n = cols.len() as u64;
     let stride = index.column_len() as u64;
     let dir_off = EDEN_HEADER_LEN as u64 + n * stride + creatures.len() as u64;
@@ -306,7 +336,8 @@ fn export_own_inner(
     };
     let generator: Option<[u8; GENERATOR_LEN]> = generator_record.as_deref().and_then(|g| g.try_into().ok());
 
-    let cols = store.columns(); // ord order
+    let mut notes = Vec::new();
+    let cols = exported_columns(store.columns(), &mut notes); // ord order
     let n = cols.len() as u64;
     let stride = store.column_len() as u64;
     let bands = store.bands() as usize;
@@ -385,5 +416,99 @@ fn export_own_inner(
         generator_record,
         air_columns,
         fallback_columns,
+        notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A scratch dir, removed on drop.
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A 4-band column with terrain in band 0 only, every byte `v`.
+    fn column(v: u8) -> Vec<u8> {
+        let mut c = vec![0u8; 4 * BAND];
+        c[..BAND / 2].fill(v);
+        c
+    }
+
+    /// A 4-band store: three addressable columns `(10..=12, 5)`, a trailer and creatures, plus (when
+    /// `bad`) four live columns Eden can't address, interleaved so they take ords before, between
+    /// and after the good ones. Built with the test-only writer (raw `append_record`, no key gate).
+    fn build(path: &Path, bad: bool) {
+        let mut s = Store::create(path, 4, 1).unwrap();
+        let mut hdr = vec![0u8; EDEN_HEADER_LEN];
+        hdr[40..42].copy_from_slice(b"a1");
+        hdr[92..96].copy_from_slice(&4i32.to_le_bytes());
+        s.begin_batch();
+        s.put_record(RecordType::WorldHeader, &hdr).unwrap();
+        s.put_record(RecordType::Creatures, &[0u8; 3 * 60]).unwrap();
+        s.put_record(RecordType::SignTrailer, &[0xFFu8; 32]).unwrap();
+        for (i, (x, k)) in [(10, (0, 0)), (11, (40000, 2)), (12, (-1, 7))].into_iter().enumerate() {
+            if bad {
+                s.put_column_unaddressable(k.0, k.1, &column(9)).unwrap();
+            }
+            s.put_column(x, 5, &column(1 + i as u8)).unwrap();
+        }
+        if bad {
+            s.put_column_unaddressable(40001, 3, &column(9)).unwrap();
+        }
+        s.commit().unwrap();
+    }
+
+    /// 45.4 (audit A-1): a store can hold a live column whose key Eden can't address (the gate is
+    /// enforced on write only). The export leaves every such column out (`(0, 0)`, past 15 bits,
+    /// negative), with one note each, and `own_eager` and `export_own` agree: the same slots,
+    /// header, creatures + directory + trailer and preflight, and byte for byte the export of the
+    /// store without those columns. The store keeps the records (`verify` still reports them).
+    #[test]
+    fn unaddressable_columns_are_left_out_of_both_exports() {
+        let dir = Tmp(std::env::temp_dir().join(format!("eden-format-a1-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&dir.0);
+        fs::create_dir_all(&dir.0).unwrap();
+        let (bad, clean) = (dir.0.join("bad.emod"), dir.0.join("clean.emod"));
+        build(&bad, true);
+        build(&clean, false);
+
+        let file = fs::read(&bad).unwrap();
+        let mut s = Store::open(&bad).unwrap();
+        assert_eq!(s.columns().len(), 7, "the store keeps every live key");
+        let idx = s.column_index();
+        let out = dir.0.join("bad.eden");
+        let exp = export_own(&mut s, &out, ExportOptions::default()).unwrap();
+        let eden = fs::read(&out).unwrap();
+        let e = own_eager(&idx, &file, &mut Codecs::new()).unwrap();
+        let keys: Vec<(i32, i32)> = exp.slots.iter().map(|&(x, z, _)| (x, z)).collect();
+        assert_eq!(keys, [(10, 5), (11, 5), (12, 5)], "only the addressable columns get slots");
+        assert_eq!(e.slots, exp.slots);
+        assert_eq!(e.preflight, exp.preflight);
+        assert_eq!(preflight_own(&mut s).unwrap(), exp.preflight, "the preflight counts the same columns");
+        assert_eq!(exp.preflight.columns, 3);
+        let tail_start = EDEN_HEADER_LEN + exp.slots.len() * idx.column_len();
+        assert_eq!(e.header[..], eden[..EDEN_HEADER_LEN]);
+        assert_eq!(e.tail, eden[tail_start..], "creatures + directory + trailer");
+        for n in [&e.notes, &exp.notes] {
+            assert_eq!(n.len(), 4, "{n:?}");
+            for k in ["(0,0)", "(40000,2)", "(-1,7)", "(40001,3)"] {
+                assert!(n.iter().any(|m| m.contains(k)), "{k} noted: {n:?}");
+            }
+        }
+
+        let mut c = Store::open(&clean).unwrap();
+        let cout = dir.0.join("clean.eden");
+        let cexp = export_own(&mut c, &cout, ExportOptions::default()).unwrap();
+        assert!(cexp.notes.is_empty());
+        assert!(eden == fs::read(&cout).unwrap(), "the export is the clean store's, byte for byte");
+
+        let errs = s.verify().unwrap();
+        assert_eq!(errs.iter().filter(|m| m.contains("unaddressable")).count(), 4, "{errs:?}");
+    }
 }

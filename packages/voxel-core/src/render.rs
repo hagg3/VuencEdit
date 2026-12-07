@@ -61,6 +61,18 @@ pub fn pixels_patch(
     pixels_patch_lod(world, meta, px1, py1, px2, py2, cap, 1)
 }
 
+/// Order a pixel rect's corners and clip it to the world: `(x1, y1, x2, y2)` with `x1 <= x2`, `y1 <= y2`,
+/// all inside `0..width` / `0..height`. The one preamble the four renderers share (audit B-3/B-10a):
+/// without the ordering, an inverted rect underflowed `x2 - x1` (a debug panic, a multi-GB alloc in
+/// release). A rect entirely outside the world collapses onto the nearest edge column/row, as before.
+pub fn clamp_rect(meta: ViewMeta, px1: i32, py1: i32, px2: i32, py2: i32) -> (u32, u32, u32, u32) {
+    let max_x = (meta.width() - 1).max(0);
+    let max_y = (meta.height() - 1).max(0);
+    let (lo_x, hi_x) = (px1.min(px2), px1.max(px2));
+    let (lo_y, hi_y) = (py1.min(py2), py1.max(py2));
+    (lo_x.clamp(0, max_x) as u32, lo_y.clamp(0, max_y) as u32, hi_x.clamp(0, max_x) as u32, hi_y.clamp(0, max_y) as u32)
+}
+
 /// [`pixels_patch`] with a level-of-detail step (audit H6): only every `lod`-th block on each axis is
 /// scanned, so the output is `lod²` times smaller and `lod²` times cheaper. Nearest-neighbour point
 /// sampling, which matches the frontend's `imageSmoothingEnabled = false` upscale — at zoomed-out
@@ -82,12 +94,7 @@ pub fn pixels_patch_lod_from(
     px1: i32, py1: i32, px2: i32, py2: i32, lod: u32,
 ) -> Raster {
     let lod = lod.clamp(1, MAX_LOD);
-    let world_w = meta.width();
-    let world_h = meta.height();
-    let x1 = px1.clamp(0, world_w - 1) as u32;
-    let y1 = py1.clamp(0, world_h - 1) as u32;
-    let x2 = px2.clamp(0, world_w - 1) as u32;
-    let y2 = py2.clamp(0, world_h - 1) as u32;
+    let (x1, y1, x2, y2) = clamp_rect(meta, px1, py1, px2, py2);
     let width  = (x2 - x1) / lod + 1;
     let height = (y2 - y1) / lod + 1;
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -301,12 +308,7 @@ fn pixels_patch_relief(
     px1: i32, py1: i32, px2: i32, py2: i32, lod: u32, strength: u8,
 ) -> Raster {
     let lod = lod.clamp(1, MAX_LOD);
-    let world_w = meta.width();
-    let world_h = meta.height();
-    let x1 = px1.clamp(0, world_w - 1) as u32;
-    let y1 = py1.clamp(0, world_h - 1) as u32;
-    let x2 = px2.clamp(0, world_w - 1) as u32;
-    let y2 = py2.clamp(0, world_h - 1) as u32;
+    let (x1, y1, x2, y2) = clamp_rect(meta, px1, py1, px2, py2);
     let width  = (x2 - x1) / lod + 1;
     let height = (y2 - y1) / lod + 1;
     // Grid = output samples plus the apron: grid (r, c) is world sample (x1 + (c−1)·lod, y1 + (r−1)·lod).
@@ -394,12 +396,7 @@ pub fn zslice_patch_lod(
 ) -> Raster {
     let lod = lod.clamp(1, MAX_LOD);
     let (min_x, min_y) = world.chunk_origin();
-    let world_w = meta.width();
-    let world_h = meta.height();
-    let x1 = px1.clamp(0, world_w - 1) as u32;
-    let y1 = py1.clamp(0, world_h - 1) as u32;
-    let x2 = px2.clamp(0, world_w - 1) as u32;
-    let y2 = py2.clamp(0, world_h - 1) as u32;
+    let (x1, y1, x2, y2) = clamp_rect(meta, px1, py1, px2, py2);
     let width  = (x2 - x1) / lod + 1;
     let height = (y2 - y1) / lod + 1;
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -456,10 +453,8 @@ pub fn yslice_patch(
     if sy < 0 || sy >= world_h {
         return Raster::dot(VOID);
     }
-    let x1 = px1.clamp(0, world_w - 1);
-    let x2 = px2.clamp(0, world_w - 1);
-    let z1 = pz1.clamp(0, max_z);
-    let z2 = pz2.clamp(0, max_z);
+    let (x1, x2) = (px1.min(px2).clamp(0, world_w - 1), px1.max(px2).clamp(0, world_w - 1));
+    let (z1, z2) = (pz1.min(pz2).clamp(0, max_z), pz1.max(pz2).clamp(0, max_z));
     let width  = (x2 - x1 + 1) as u32;
     let height = (z2 - z1 + 1) as u32;
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -519,10 +514,8 @@ pub fn xslice_patch(
     if sx < 0 || sx >= world_w {
         return Raster::dot(VOID);
     }
-    let y1 = py1.clamp(0, world_h - 1);
-    let y2 = py2.clamp(0, world_h - 1);
-    let z1 = pz1.clamp(0, max_z);
-    let z2 = pz2.clamp(0, max_z);
+    let (y1, y2) = (py1.min(py2).clamp(0, world_h - 1), py1.max(py2).clamp(0, world_h - 1));
+    let (z1, z2) = (pz1.min(pz2).clamp(0, max_z), pz1.max(pz2).clamp(0, max_z));
     let width  = (y2 - y1 + 1) as u32;
     let height = (z2 - z1 + 1) as u32;
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -613,10 +606,7 @@ pub fn axo_region_bounded(
     let (min_x, min_y) = world.chunk_origin();
     let world_w = meta.width();
     let world_h = meta.height();
-    let ox1 = x1.clamp(0, world_w - 1) as u32;
-    let oy1 = y1.clamp(0, world_h - 1) as u32;
-    let ox2 = x2.clamp(0, world_w - 1) as u32;
-    let oy2 = y2.clamp(0, world_h - 1) as u32;
+    let (ox1, oy1, ox2, oy2) = clamp_rect(meta, x1, y1, x2, y2);
     let width  = (ox2 - ox1) / lod + 1;
     let height = (oy2 - oy1) / lod + 1;
     let max_z = z_top.unwrap_or(i32::MAX).clamp(0, world_max_z(world)) as f32;
@@ -1451,6 +1441,29 @@ mod tests {
                 assert_eq!(px(&lod4, ox, oy), px(&full, ox * 4, oy * 4), "lod4 ({ox},{oy})");
             }
         }
+    }
+
+    /// Audit B-3: an inverted rect used to underflow `x2 - x1` (a debug panic, a multi-GB alloc in release).
+    /// `clamp_rect` orders the corners, so every renderer draws the same pixels for a rect and its flip.
+    #[test]
+    fn inverted_rect_renders_empty_or_errs() {
+        let world = TestWorld::new(2, 2, 4);
+        let meta = world.meta();
+        assert_eq!(clamp_rect(meta, 20, 15, 10, 5), (10, 5, 20, 15));
+        assert_eq!(clamp_rect(meta, -9, i32::MAX, i32::MAX, i32::MIN), (0, 0, 31, 31));
+
+        let fwd = pixels_patch(&world, meta, 10, 5, 20, 15, None);
+        let inv = pixels_patch(&world, meta, 20, 15, 10, 5, None);
+        assert_eq!((inv.width, inv.height, &inv.pixels), (fwd.width, fwd.height, &fwd.pixels));
+        let z_fwd = zslice_patch_lod(&world, meta, 0, 10, 5, 20, 15, 2);
+        let z_inv = zslice_patch_lod(&world, meta, 0, 20, 15, 10, 5, 2);
+        assert_eq!(z_fwd.pixels, z_inv.pixels);
+        let a_fwd = axo_region_bounded(&world, meta, 10, 5, 20, 15, 0.0, 0, 1, None);
+        let a_inv = axo_region_bounded(&world, meta, 20, 15, 10, 5, 0.0, 0, 1, None);
+        assert_eq!(a_fwd.pixels, a_inv.pixels);
+        let y_inv = yslice_patch(&world, meta, 3, 20, 9, 10, 0);
+        let x_inv = xslice_patch(&world, meta, 3, 20, 9, 10, 0);
+        assert!(y_inv.width < 64 && x_inv.height < 64);
     }
 
     // ── Relief shading (Stage 13.2) ────────────────────────────────────────────────────────────

@@ -28,12 +28,11 @@ import { barToReveal, runReveal } from "./ribbon/reveal";
 import { barContext, zoneShown } from "./ribbon/optionsBar";
 import OptionsBar from "./ribbon/OptionsBarView";
 import PanelBoundary from "./PanelBoundary";
-import { SCULPT_TOOL_IDS } from "./ribbon/sculptTools";
+import { nextTab } from "./ribbon/tabRules";
 // Registers `window.__harvestRibbonWidths()` in dev only — see the module doc comment (14.7).
 import "./ribbon/widthHarvester";
 import { sfx } from "./sound/sfx";
 import TopBar from "./ribbon/TopBar";
-import CompactRibbon from "./ribbon/CompactRibbon";
 import ClipboardTab from "./ribbon/tabs/ClipboardTab";
 import DrawTab from "./ribbon/tabs/DrawTab";
 import HomeTab from "./ribbon/tabs/HomeTab";
@@ -43,7 +42,7 @@ import SelectionTab from "./ribbon/tabs/SelectionTab";
 import ThreeDTab from "./ribbon/tabs/ThreeDTab";
 import ViewTab from "./ribbon/tabs/ViewTab";
 import {
-  BODY_BG, BORDER, COMPACT_BODY_HEIGHT, CTX_ACCENT, RIBBON_BODY_HEIGHT, RIBBON_HEIGHT_COLLAPSED,
+  BODY_BG, BORDER, CTX_ACCENT, RIBBON_BODY_HEIGHT, RIBBON_HEIGHT_COLLAPSED,
   TOPBAR_BG, TOP_BAR_HEIGHT,
 } from "./ribbon/tokens";
 import type { RibbonProps, RibbonTab } from "./ribbon/props";
@@ -53,11 +52,8 @@ import { MOTION } from "./theme/theme";
 const TAB_ORDER: RibbonTab[] = ["home", "draw", "sculpt", "insert", "view", "3d", "selection", "paste"];
 
 export { EDEN_TEAL } from "./designTokens";
-export { RIBBON_HEIGHT_COLLAPSED, RIBBON_BODY_HEIGHT, COMPACT_BODY_HEIGHT, TOP_BAR_HEIGHT } from "./ribbon/tokens";
+export { RIBBON_HEIGHT_COLLAPSED, RIBBON_BODY_HEIGHT, TOP_BAR_HEIGHT } from "./ribbon/tokens";
 export type { RibbonProps, RibbonTab, MapViewMode } from "./ribbon/props";
-
-/** 2D draw tools that should jump the ribbon to the Draw tab when armed. */
-const DRAW_TOOL_IDS = ["pen", "brush", "spray", "line", "rect", "ellipse", "polygon", "fill"];
 
 export default function Ribbon(p: RibbonProps) {
   const [activeTab, setActiveTab] = useState<RibbonTab>("home");
@@ -74,14 +70,13 @@ export default function Ribbon(p: RibbonProps) {
     const prev = prevTabRef.current;
     prevTabRef.current = activeTab;
     const body = bodyRef.current;
-    if (prev === activeTab || !body || p.compact) return;
+    if (prev === activeTab || !body) return;
     const dir = TAB_ORDER.indexOf(activeTab) >= TAB_ORDER.indexOf(prev) ? 1 : -1;
     body.style.setProperty("--vx-tab-dx", `${dir * 10}px`);
     body.querySelectorAll<HTMLElement>("[data-group]").forEach((el, i) => el.style.setProperty("--vx-i", String(Math.min(i, 8))));
     body.dataset.tabanim = "";
     const t = window.setTimeout(() => { delete body.dataset.tabanim; }, MOTION.chromeMs + 8 * 20 + 40);
     return () => window.clearTimeout(t);
-    // `p.compact` only gates the effect; a compact toggle must not itself replay it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab]);
 
@@ -162,13 +157,13 @@ export default function Ribbon(p: RibbonProps) {
   // only ever grows within a key and stops at `bodyWidth`, so it can't loop. It is a net, not the
   // mechanism: in dev it warns so the spec gets fixed.
   const [overflowFix, setOverflowFix] = useState({ key: "", px: 0 });
-  const fixKey = `${activeTab}|${bodyWidth}|${p.compact}`;
+  const fixKey = `${activeTab}|${bodyWidth}`;
   const fixPx = overflowFix.key === fixKey ? overflowFix.px : 0;
   useLayoutEffect(() => {
     const el = bodyRef.current;
     // Skip until `bodyWidth` is this element's real width — the first render solves against the
     // 1400 default, before the ResizeObserver has reported.
-    if (!el || p.compact || Math.abs(el.clientWidth - bodyWidth) > 1) return;
+    if (!el || Math.abs(el.clientWidth - bodyWidth) > 1) return;
     const over = el.scrollWidth - el.clientWidth;
     if (over > 1 && fixPx < bodyWidth) {
       if (import.meta.env.DEV) console.warn(`[ribbon] ${activeTab} tab overflows by ${over}px at ${bodyWidth}px — a declared width in ribbon/specs.ts is too small; re-solving ${fixPx + over}px narrower`);
@@ -181,40 +176,27 @@ export default function Ribbon(p: RibbonProps) {
   const [selFlash, setSelFlash] = useState(0);
   const [clipFlash, setClipFlash] = useState(0);
 
-  // Auto-switch: arming a 2D draw tool jumps to Draw, a sculpt tool to Sculpt. Only on the
-  // transition *into* that family, so switching between two draw tools doesn't yank the tab back.
-  const prevTool = useRef<string | null>(null);
-  useEffect(() => {
-    const wasDraw = DRAW_TOOL_IDS.includes(prevTool.current ?? "");
-    const wasSculpt = SCULPT_TOOL_IDS.includes((prevTool.current ?? "") as never);
-    if (DRAW_TOOL_IDS.includes(p.tool) && !wasDraw) setActiveTab("draw");
-    else if (SCULPT_TOOL_IDS.includes(p.tool) && !wasSculpt) setActiveTab("sculpt");
-    prevTool.current = p.tool;
-  }, [p.tool]);
-
-  // Selection appears → Selection tab (with a flash); cleared while active → back to Home.
+  // Contextual-tab rules (Stage 53.2): the pure `ribbon/tabRules.ts` decides; these effects only feed it
+  // transitions. Arming a tool never changes the tab (the options bar covers the armed tool).
   const prevBounds = useRef<SelectionBounds | null>(null);
   useEffect(() => {
-    if (p.rawBounds && !prevBounds.current) {
-      setSelFlash(n => n + 1);
-      setActiveTab("selection");
-    } else if (!p.rawBounds && prevBounds.current && activeTabRef.current === "selection") {
-      setActiveTab("home");
-    }
+    const had = !!prevBounds.current, has = !!p.rawBounds;
+    if (!had && has) setSelFlash(n => n + 1);
+    setActiveTab(t => nextTab(t, { kind: "selection", had, has }));
     prevBounds.current = p.rawBounds;
   }, [p.rawBounds]);
 
   const prevClipboard = useRef<ClipboardInfo | null>(null);
   useEffect(() => {
-    if (p.clipboard && !prevClipboard.current) setClipFlash(n => n + 1);
-    else if (!p.clipboard && prevClipboard.current && activeTabRef.current === "paste") setActiveTab("home");
+    const had = !!prevClipboard.current, has = !!p.clipboard;
+    if (!had && has) setClipFlash(n => n + 1);
+    setActiveTab(t => nextTab(t, { kind: "clipboard", had, has }));
     prevClipboard.current = p.clipboard;
   }, [p.clipboard]);
 
-  // The contextual 3D tab only exists while the fly-view is showing; if it vanishes while active,
-  // fall back to View so the body isn't blank.
+  // The contextual 3D tab only exists while the fly-view is showing; if it vanishes while active, Home.
   useEffect(() => {
-    if (!p.pane3dLive && activeTabRef.current === "3d") setActiveTab("view");
+    setActiveTab(t => nextTab(t, { kind: "pane3d", live: p.pane3dLive }));
   }, [p.pane3dLive]);
 
   // The Selection tab owns the extrude preview; keep the old coupling.
@@ -249,7 +231,7 @@ export default function Ribbon(p: RibbonProps) {
   // Which options-bar contexts are on screen (⌘K reveal) — the same pure rule the bar itself uses.
   const barIds: BarId[] = [barContext({
     tool: p.tool, hasSelection: !!p.rawBounds, hasClipboard: !!p.clipboard, pane3dLive: p.pane3dLive, mode3d: p.mode3d,
-  }), ...(zoneShown(p.viewMode) ? ["zlevel" as const] : [])];
+  }), "block" as const, ...(zoneShown(p.viewMode) ? ["zlevel" as const] : [])];
   const activeBarsRef = useRef<BarId[]>(barIds);
   const bindingsRef = useRef<Record<CommandId, CommandBinding> | null>(null);
   useEffect(() => { activeBarsRef.current = barIds; });
@@ -284,19 +266,16 @@ export default function Ribbon(p: RibbonProps) {
         return;
       }
       // A contextual-tab command whose tab isn't showing (e.g. a 3D control with the 3D view shut).
-      if ("tab" in path) onNotice(`${meta(id).label} is on the ${path.tab === "paste" ? "Clipboard" : path.tab === "3d" ? "3D" : "Selection"} tab, which isn't showing right now.`);
+      if ("tab" in path) onNotice(`${meta(id).label} is on the ${path.tab === "paste" ? "Paste" : path.tab === "3d" ? "3D" : "Selection"} tab, which isn't showing right now.`);
       return; // app-menu / top-bar commands have nothing to reveal in the body
     }
     setActiveTab(place.tab);
     if (p.collapsed) setPeeking(true);
-    // A `popup` group keeps its commands inside its popover, and the compact ribbon's overflow »
-    // keeps whole groups inside another — `runReveal` opens whichever holds it (once), then retries.
+    // A `popup` group keeps its commands inside its popover — `runReveal` opens it (once), then retries.
     runReveal<HTMLElement>({
       find: () => findCmd(id),
       openers: () => [
         document.querySelector<HTMLElement>(`#ribbon-tabpanel [data-group="${place.group}"] [data-group-chevron] button`),
-        // The compact ribbon has one overflow button per row; either may hold the group.
-        ...document.querySelectorAll<HTMLElement>(`#ribbon-tabpanel [data-overflow-chevron~="${place.group}"]`),
       ].map(el => el && { expanded: el.getAttribute("aria-expanded") === "true", click: () => el.click() }),
       nextFrame: cb => { requestAnimationFrame(cb); },
       onFound: el => { flash(el); then?.(el); },
@@ -320,6 +299,21 @@ export default function Ribbon(p: RibbonProps) {
 
   useEffect(() => { bindingsRef.current = bindings; }, [bindings]);
 
+  // A collapsed ribbon's peek closes once a command has run (Office; UH-11). Pickers and menus open their
+  // own popup, and settings are steppers/fields, so those keep the peek until the next outside click.
+  const peekingRef = useRef(false);
+  useEffect(() => { peekingRef.current = peeking; }, [peeking]);
+  const peekClosingBindings = useMemo(() => {
+    const out = { ...bindings };
+    for (const id of Object.keys(bindings) as CommandId[]) {
+      const k = meta(id).kind;
+      if (k === "picker" || k === "menu" || k === "setting" || id === "app.collapseRibbon") continue;
+      const b = bindings[id];
+      out[id] = { ...b, run: () => { b.run(); if (peekingRef.current && b.enabled === true) setPeeking(false); } };
+    }
+    return out;
+  }, [bindings]);
+
   // Hand the live bindings to App for the macOS menu bar (34.1); `null` when the ribbon goes away (a
   // closed world), so the menu falls back to the splash-safe set.
   const { onBindings } = p;
@@ -341,6 +335,20 @@ export default function Ribbon(p: RibbonProps) {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [openPalette]);
+
+  // Collapse / expand chord (⌥⌘T on a Mac, Ctrl+F1 elsewhere; 53.2). Registry-dispatched like ⌘K, so it
+  // works with a text field focused and is inert under a modal.
+  useEffect(() => {
+    const chord = meta("app.collapseRibbon").keys![0];
+    const onKey = (e: KeyboardEvent) => {
+      if (!matchChord(e, chord)) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault(); e.stopPropagation();
+      bindingsRef.current?.["app.collapseRibbon"].run();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   const runFromPalette = useCallback((id: CommandId) => {
     setPaletteOpen(false);
@@ -369,7 +377,7 @@ export default function Ribbon(p: RibbonProps) {
 
   return (
     <RibbonProvider value={{ p, activeTab, setActiveTab, bodyWidth: bodyWidth - fixPx, pickerKind, togglePicker, openAppMenu, armTransientTool, peeking, requestPeek }}>
-      <CommandBindingsProvider value={bindings}>
+      <CommandBindingsProvider value={peekClosingBindings}>
       <CommandNoticeProvider value={p.onNotice}>
       {/* The options bar (34.2) is a sibling of the ribbon root, not a child: it must not join the
           root's `zIndex: 100` box or it would cover floating windows. It needs this provider tree for `<Cmd>`. */}
@@ -400,7 +408,7 @@ export default function Ribbon(p: RibbonProps) {
             ref={bodyRef}
             className="rbn-body"
             style={{
-              height: p.compact ? COMPACT_BODY_HEIGHT : RIBBON_BODY_HEIGHT,
+              height: RIBBON_BODY_HEIGHT,
               background: BODY_BG,
               borderTop: `1px solid ${bodyAccent}`,
               boxShadow: peeking
@@ -409,15 +417,14 @@ export default function Ribbon(p: RibbonProps) {
               display: "flex", alignItems: "stretch",
               // Never scrolls (15.4): the tier solver resizes groups, collapsing the least important
               // into popup buttons, and fits down to every group collapsed (well under the 900px
-              // minimum window — `specs.test.ts`). Compact mode's two rows put what doesn't fit
-              // behind their own overflow » (`CompactRibbon`).
+              // minimum window — `specs.test.ts`).
               overflowX: "hidden", overflowY: "hidden",
               // Peeking floats the body over the content instead of taking up layout space — App's
               // downstream insets are keyed on `p.collapsed`, which doesn't change while peeking.
               ...(peeking ? { position: "fixed", top: TOP_BAR_HEIGHT, left: 0, right: 0, zIndex: 125 } : null),
             }}
           >
-            {p.compact ? <CompactRibbon onOpenSearch={openPalette} /> : <>
+            <>
               {activeTab === "home" && <HomeTab />}
               {activeTab === "draw" && <DrawTab />}
               {activeTab === "sculpt" && <SculptTab />}
@@ -426,11 +433,9 @@ export default function Ribbon(p: RibbonProps) {
               {activeTab === "3d" && <ThreeDTab />}
               {activeTab === "selection" && <SelectionTab />}
               {activeTab === "paste" && <ClipboardTab />}
-            </>}
+            </>
           </div>
         )}
-        {/* The ribbon's own Compact/Labels corner toggle was removed (2026-09-28 UI feedback) —
-            `ribbonCompact` is experimental-only now, set from Settings ▸ Experiments. */}
 
         {menuOpen && (
           <AppMenu initialRow={menuRow} anchorTop={TOP_BAR_HEIGHT + 2} onClose={() => setMenuRow(null)} />
@@ -486,12 +491,10 @@ function UnmarkedButtonCheck({ tab }: { tab: RibbonTab }) {
 }
 
 /**
- * Total ribbon height, given whether it is collapsed and whether the opt-in compact command-bar
- * body (Stage 14.10, `AppSettings.ribbonCompact`) is showing. App derives every downstream inset
- * (sidebar, floating-window layer, options bar) from this — it stays the single source
- * regardless of which body is active.
+ * Total ribbon height, given whether it is collapsed. App derives every downstream inset
+ * (sidebar, floating-window layer, options bar) from this — it stays the single source.
  */
-export function ribbonHeight(collapsed: boolean, compact: boolean = false): number {
+export function ribbonHeight(collapsed: boolean): number {
   if (collapsed) return RIBBON_HEIGHT_COLLAPSED;
-  return TOP_BAR_HEIGHT + (compact ? COMPACT_BODY_HEIGHT : RIBBON_BODY_HEIGHT);
+  return TOP_BAR_HEIGHT + RIBBON_BODY_HEIGHT;
 }

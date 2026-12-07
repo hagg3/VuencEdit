@@ -30,8 +30,6 @@ Eden: World Builder is (c) Ari Ronen / Kingly Games.
 - `src-tauri/src/texturepack.rs`
 - `src-tauri/src/worldgen/classic1x.rs`
 - `src-tauri/src/worldgen/classic1x_tables.rs`
-- `src-tauri/src/worldgen/legacy/classic_noise.rs`
-- `src-tauri/src/worldgen/legacy/tg2.rs`
 - `src-tauri/src/worldgen/noise.rs`
 - `src-tauri/src/worldgen/preview.rs`
 - `src-tauri/src/worldgen/writer.rs`
@@ -61,7 +59,7 @@ icon (`src/assets/app-icon.png`, `src-tauri/icons/`) and the images made from th
 `logo.png`) come from Eden and are (c) Ari Ronen / Kingly Games. The reported GPL grant was for the
 source code; whether it extends to these assets is unconfirmed. They are included so the editor can
 show worlds as they look in the game. Don't reuse them in other projects without the rights holder's
-permission. `eden-leaderboards/` is a snapshot of Eden's public world lists, kept for world search.
+permission.
 
 **c. The name "Eden"** and related marks are not licensed. VuencEdit is an unofficial community tool.
 

@@ -3,8 +3,7 @@
  * (`reveal.test.ts`). `Ribbon.tsx` supplies the real lookups.
  *
  * After the tab switch, a command's control may not exist yet: it can sit inside a `popup`
- * group's popover or the compact ribbon's overflow popover, both of which only render their
- * contents while open. Each frame: look for the control; if it's missing, click the next opener
+ * group's popover, which only renders its contents while open. Each frame: look for the control; if it's missing, click the next opener
  * that isn't already open (each at most once, in the order given), then look again next frame.
  */
 

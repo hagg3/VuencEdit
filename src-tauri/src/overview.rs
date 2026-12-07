@@ -627,7 +627,7 @@ mod tests {
     use super::*;
     use crate::tests::ws_with;
     use crate::{
-        parse_world_inner, render_pixels_patch_styled, with_edit, undo_edit_inner, redo_edit_inner,
+        parse_world_inner, render_pixels_patch_styled, with_edit, step_history, Dir,
         paste_clipboard_at, sculpt_terrain_inner, WorldState, AppState, DiskImage, FileIdentity, BaseStatus,
         read_ws, save_world_progress, record_full_write, overview_job_after_save,
         overview_persist_candidate,
@@ -867,11 +867,11 @@ mod tests {
             assert_ws_matches(&ws, 2, &tag("after edit"));
             assert_ws_matches(&ws, 4, &tag("after edit lod 4"));
 
-            let r = undo_edit_inner(&mut ws).expect("undo");
+            let r = step_history(&mut ws, Dir::Undo).expect("undo");
             assert_patch_fresh(&ws, &r, &tag("undo"));
             assert_ws_matches(&ws, 2, &tag("after undo"));
 
-            let r = redo_edit_inner(&mut ws).expect("redo");
+            let r = step_history(&mut ws, Dir::Redo).expect("redo");
             assert_patch_fresh(&ws, &r, &tag("redo"));
             assert_ws_matches(&ws, 2, &tag("after redo"));
 

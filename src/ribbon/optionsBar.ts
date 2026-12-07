@@ -94,12 +94,14 @@ export const W = {
   segShape: 66,
   segFill: 118, segHeight: 150,
   segNoise: 130,
-  symmetry: 180,       // Mirror check (~83) + the "Sym: XY" popover button (~91) + gaps. Declared, not yet harvested.
+  symmetry: 160,       // Mirror check (~62) + the "Sym: XY" popover button (~91) + gaps. Declared, not yet harvested.
   toolMenu: 96,
   more: 34,
 } as const;
 
 const btn = (label: string, extra = 0) => Math.round(14 + label.length * 6.4 + 14 + 4 + extra);
+/** A `CmdCheck` (53.9): 14 px box + 5 gap + label, no button padding, + the 4 px item gap. */
+const chk = (label: string) => Math.round(14 + 5 + label.length * 6.4 + 4);
 
 /** The left context's items, in order. Pure data: widths and `must` flags only. */
 export function leftItems(ctx: BarContext, o: { tool: Tool; hasClipboard: boolean }): BarItem[] {
@@ -117,8 +119,8 @@ export function leftItems(ctx: BarContext, o: { tool: Tool; hasClipboard: boolea
         { key: "rotateCcw", w: W.icon, cmd: "home.clipboard.rotateCcw" },
         { key: "flipX", w: W.icon, cmd: "home.clipboard.flipX" },
         { key: "flipY", w: W.icon, cmd: "home.clipboard.flipY" },
-        { key: "skipAir", w: btn("Skip air ✓"), cmd: "home.clipboard.skipAir" },
-        { key: "repeat", w: btn("Repeat ✓"), cmd: "home.clipboard.repeat" },
+        { key: "skipAir", w: chk("Skip air"), cmd: "home.clipboard.skipAir" },
+        { key: "repeat", w: chk("Repeat"), cmd: "home.clipboard.repeat" },
         { key: "discard", w: btn("Discard clipboard"), end: true, cmd: "home.clipboard.discard" },
       ];
     case "flood":
@@ -185,11 +187,20 @@ export type ZoneForm = "off" | "full" | "compact";
 export function zoneWidth(form: ZoneForm, viewMode: MapViewMode, maxZ: number): number {
   if (form === "off") return 0;
   const follow = viewMode === "zslice";
-  // Compact has no Follow surface (⌘K still reaches it): at the 480 px extreme every px counts.
-  if (form === "compact") return 140;
+  // 53.4: the ✕ "Back to Top-down" went too (View ▸ Map View ▸ Top-down and ⌘K still reach it): 140 → 112.
+  // Follow surface (Z-slice) is a bare check box here since 53.9 (~19 px, narrower than the 28 px icon
+  // button it replaced), inside the declared 112 as before.
+  if (form === "compact") return 112;
   const track = Math.max(96, Math.min(160, maxZ));
   return 38 + 28 + (track + 40) + 28 + 28 + 8 + (follow ? 112 : 0);
 }
+
+// ── The pinned Block zone (53.4) ─────────────────────────────────────────────────────────────
+
+export type BlockForm = "full" | "compact";
+/** Declared Block widths, including the divider + gap. `full` = swatch + name (≤ 58 px) + caret
+ *  (`BLOCK_BUTTON_W` 120 + 8); `compact` = swatch + caret, the name moves to the tooltip. */
+export const blockWidth = (form: BlockForm): number => (form === "full" ? 128 : 40);
 
 // ── Fitting (§4.3) ───────────────────────────────────────────────────────────────────────────
 
@@ -200,13 +211,17 @@ export interface BarFit {
   shown: BarItem[];
   folded: BarItem[];
   zone: ZoneForm;
+  /** The always-present Block button's form (53.4): never folds, only compacts. */
+  block: BlockForm;
   /** Declared total of everything the row renders (shown + More + zone + padding). */
   total: number;
 }
 
 /**
- * Pick what shows. 1) reserve the zone at `full`; if the left `must` items wouldn't fit beside it,
- * use `compact`. 2) If every item fits, done. Otherwise reserve the More button and add the
+ * Pick what shows. The Block button (53.4) is always present, rightmost. 1) reserve the zone at
+ * `full`; if the left `must` items + More + a *compact* Block wouldn't fit beside it, use `compact`.
+ * 2) Block compacts next, before any item folds (the swatch still says what you're placing; a folded
+ * slider costs a click). 3) If every item fits, done. Otherwise reserve the More button and add the
  * non-`must` items in order while they fit; the rest (and everything after the first miss, so the
  * order stays contiguous) folds. `must` items show unless even they can't fit with the compact zone
  * (see the last-resort loop) — that only happens at the 480 px extreme.
@@ -219,12 +234,14 @@ export function fitBar(items: readonly BarItem[], viewMode: MapViewMode, maxZ: n
   // The More button counts against the zone too (when there is anything that could fold), so the
   // total can never exceed the width just because folding turned out to be needed.
   const moreReserve = items.some(i => !i.must) ? W.more : 0;
-  if (zone === "full" && mustW + moreReserve + zoneWidth("full", viewMode, maxZ) > avail) zone = "compact";
+  if (zone === "full" && mustW + moreReserve + zoneWidth("full", viewMode, maxZ) + blockWidth("compact") > avail) zone = "compact";
   const zoneW = zoneWidth(zone, viewMode, maxZ);
+  const block: BlockForm = allW + zoneW + blockWidth("full") <= avail ? "full" : "compact";
+  const blockW = blockWidth(block);
 
-  if (allW + zoneW <= avail) return { shown: [...items], folded: [], zone, total: BAR_PAD + allW + zoneW };
+  if (allW + zoneW + blockW <= avail) return { shown: [...items], folded: [], zone, block, total: BAR_PAD + allW + zoneW + blockW };
 
-  let used = mustW + zoneW + W.more;
+  let used = mustW + zoneW + blockW + W.more;
   const shown: BarItem[] = [];
   const folded: BarItem[] = [];
   let missed = false;
@@ -243,7 +260,7 @@ export function fitBar(items: readonly BarItem[], viewMode: MapViewMode, maxZ: n
     used -= d.w;
     folded.unshift(d);
   }
-  return { shown, folded, zone, total: BAR_PAD + used };
+  return { shown, folded, zone, block, total: BAR_PAD + used };
 }
 
 // ── Copy ─────────────────────────────────────────────────────────────────────────────────────

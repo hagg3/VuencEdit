@@ -9,7 +9,7 @@ import { contentTier } from "../layout";
 import { tabMetrics, specWidth, solveRow } from "../specs";
 import { useRibbon } from "../context";
 import { TextureGroup } from "../PaletteGroup";
-import { Cmd, CmdSmall } from "../Cmd";
+import { Cmd, CmdCheck, CmdSmall } from "../Cmd";
 import { Badge, Col, Group, GroupDivider } from "../primitives";
 import { GROUP_CONTENT_H } from "../tokens";
 
@@ -29,14 +29,9 @@ export default function ViewTab() {
         <Cmd id="view.mapview.topdown" tier={big} />
         <Cmd id="view.mapview.zslice" tier={big} />
         <Cmd id="view.mapview.cutaway" tier={big} />
-      </Group>
-      <GroupDivider />
-
-      {/* ── Render ────────────────────────────────────────────────────────── */}
-      {/* Relief (13.2) is a shading toggle layered on Tiled, not a render mode. */}
-      <Group id="render" label="Render" tier={tier.render} declaredWidth={W("render")} icon="tiled">
+        {/* Relief (13.2) is a shading option layered on the map, not a fourth mode. */}
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="view.render.relief" full />
+          <CmdCheck id="view.render.relief" />
         </Col>
       </Group>
       <GroupDivider />
@@ -55,9 +50,9 @@ export default function ViewTab() {
       {/* ── Guides (Stage 42.1) ───────────────────────────────────────────── */}
       <Group id="guides" label="Guides" tier={tier.guides} declaredWidth={W("guides")} icon="tiled">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="view.guides.blockGrid" full check />
-          <CmdSmall id="view.guides.chunkGrid" full check />
-          <CmdSmall id="view.guides.crosshair" full check />
+          <CmdCheck id="view.guides.blockGrid" />
+          <CmdCheck id="view.guides.chunkGrid" />
+          <CmdCheck id="view.guides.crosshair" />
         </Col>
       </Group>
       <GroupDivider />
@@ -74,13 +69,13 @@ export default function ViewTab() {
       {/* ── Windows (Stage 14.4, +lens 14.9) ─────────────────────────────── */}
       <Group id="windows" label="Windows" tier={tier.windows} declaredWidth={W("windows")} icon="windows">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="view.windows.view3d" full check icon={p.swapped ? "topdown" : "pane3d"} />
-          <CmdSmall id="view.windows.hotbar" full check />
-          <CmdSmall id="view.windows.lens" full check />
+          <CmdCheck id="view.windows.view3d" />
+          <CmdCheck id="view.windows.hotbar" />
+          <CmdCheck id="view.windows.lens" />
         </Col>
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="view.windows.tools" full check />
-          <CmdSmall id="view.windows.signs" full check />
+          <CmdCheck id="view.windows.tools" />
+          <CmdCheck id="view.windows.signs" />
         </Col>
       </Group>
       <GroupDivider />
@@ -90,8 +85,8 @@ export default function ViewTab() {
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
           <CmdSmall id="view.template.load" full
             badge={p.templateLoaded ? <Badge tone="ok" style={{ marginLeft: "auto" }} /> : undefined} />
-          {p.templateLoaded && <CmdSmall id="view.template.overlay" full check />}
-          <CmdSmall id="view.template.ghost" full check />
+          <CmdCheck id="view.template.overlay" />
+          <CmdCheck id="view.template.ghost" />
         </Col>
       </Group>
       <GroupDivider />

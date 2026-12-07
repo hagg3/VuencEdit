@@ -10,16 +10,17 @@ import { previewCanvas } from "../../previewCanvas";
 import { contentTier } from "../layout";
 import { tabMetrics, specWidth, solveRow } from "../specs";
 import { useRibbon } from "../context";
-import { Cmd, CmdSetting, CmdSmall } from "../Cmd";
+import { Cmd, CmdCheck, CmdSetting, CmdSmall } from "../Cmd";
 import {
   Caption, Col, FieldLabel, Group, GroupDivider, NumField, Row, Segmented,
 } from "../primitives";
 import {
-  ACCENT, BORDER, FONT, GROUP_CONTENT_H, RADIUS, SMALL_H, SURFACE, TEXT, TEXT_DIM,
+  ACCENT, BORDER, FONT, GROUP_CONTENT_H, RADIUS, SMALL_H, SURFACE, TEXT,
   lighten,
 } from "../tokens";
 
 const PREV = 78;
+const ARRAY_WHY = "Choose Array to set the grid";
 /** The preview tile's letterbox. Matches the top bar, so the canvas reads as recessed chrome. */
 const PREV_BG = SURFACE.topbar;
 
@@ -30,7 +31,9 @@ export default function ClipboardTab() {
   const { p, bodyWidth } = useRibbon();
   const tier = useMemo(() => solveRow(SPECS, bodyWidth), [bodyWidth]);
   const cb = p.clipboard;
-  const needsSelection = p.pasteMode === "scatter" && !p.rawBounds;
+  const scatter = p.pasteMode === "scatter";
+  const array = p.pasteMode === "array";
+  const needsSelection = scatter && !p.rawBounds;
 
   const pixels = p.clipboard ? p.clipboardPreview : null;
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -99,12 +102,20 @@ export default function ClipboardTab() {
       <Group id="options" label="Options" tier={tier.options} declaredWidth={W("options")} icon="settings">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
           <Row style={{ height: SMALL_H }}>
-            <CmdSmall id="home.clipboard.skipAir" label="Skip air" />
-            <CmdSmall id="home.clipboard.repeat" label="Repeat" />
+            <CmdCheck id="home.clipboard.skipAir" label="Skip air" />
+            <CmdCheck id="home.clipboard.repeat" label="Repeat" />
           </Row>
           <Row style={{ height: SMALL_H }}>
-            <CmdSmall id="home.clipboard.followTerrain" label="Terrain" />
-            {p.pasteTerrain && <CmdSmall id="paste.options.above" />}
+            <CmdCheck id="home.clipboard.followTerrain" label="Terrain" />
+            <CmdSetting id="paste.options.above">
+            <Segmented ariaLabel="Terrain paste height" accent={ACCENT.clipboard}
+              disabled={!p.pasteTerrain} why="Turn on Follow terrain first"
+              value={p.pasteTerrainAbove ? "above" : "at"} onChange={v => p.setPasteTerrainAbove(v === "above")}
+              options={[
+                { id: "at", label: "At surface", title: "Replace each column's surface block" },
+                { id: "above", label: "Above", title: "Sit one block above each column's surface" },
+              ]} />
+            </CmdSetting>
           </Row>
           <Caption>{p.pasteTerrain ? "Following terrain height" : "Fixed Z anchor"}</Caption>
         </Col>
@@ -113,38 +124,40 @@ export default function ClipboardTab() {
 
       {/* ── Mode ──────────────────────────────────────────────────────────── */}
       <Group id="mode" name="Mode" tier={tier.mode} declaredWidth={W("mode")} icon="pasteMode"
-        label={<>Mode{needsSelection ? <span style={{ color: TEXT_DIM, marginLeft: 4 }}>(needs a selection)</span> : null}</>}>
+        label="Mode">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
           <CmdSetting id="paste.mode.pattern">
             <Segmented ariaLabel="Paste mode" accent={ACCENT.clipboard} value={p.pasteMode} onChange={p.setPasteMode}
               options={[
                 { id: "normal", label: "1×", title: "One copy per click" },
-                { id: "scatter", label: "Scatter", title: "Distribute N copies inside the selection" },
+                { id: "scatter", label: "Scatter", title: "Distribute N copies inside the selection (needs a selection)" },
                 { id: "array", label: "Array", title: "Grid of copies with fixed spacing" },
               ]} />
           </CmdSetting>
-          {p.pasteMode === "scatter" && (
-            <Row style={{ height: SMALL_H }}>
-              <FieldLabel>Count</FieldLabel>
-              <NumField min={1} max={100} value={p.scatterCount} onChange={p.setScatterCount}
-                ariaLabel="Scatter count" width={46} />
-            </Row>
-          )}
-          {p.pasteMode === "array" && (<>
-            <Row style={{ height: SMALL_H }}>
-              <FieldLabel width={30}>Cols</FieldLabel>
-              <NumField min={1} max={20} value={p.arrayCols} onChange={p.setArrayCols} ariaLabel="Array columns" width={38} />
-              <FieldLabel width={30}>Rows</FieldLabel>
-              <NumField min={1} max={20} value={p.arrayRows} onChange={p.setArrayRows} ariaLabel="Array rows" width={38} />
-            </Row>
-            <Row style={{ height: SMALL_H }}>
-              <FieldLabel width={30}>Sp X</FieldLabel>
-              <NumField min={0} value={p.arraySpacingX} onChange={p.setArraySpacingX} ariaLabel="Array X spacing" width={38} />
-              <FieldLabel width={30}>Sp Y</FieldLabel>
-              <NumField min={0} value={p.arraySpacingY} onChange={p.setArraySpacingY} ariaLabel="Array Y spacing" width={38} />
-            </Row>
-          </>)}
-          {p.pasteMode === "normal" && <Caption>One copy per click</Caption>}
+          <Row style={{ height: SMALL_H }}>
+            <FieldLabel>Count</FieldLabel>
+            <NumField min={1} max={100} value={p.scatterCount} onChange={p.setScatterCount}
+              ariaLabel="Scatter count" width={46} disabled={!scatter}
+              title={scatter ? (needsSelection ? "Scatter needs a selection" : undefined) : "Choose Scatter to set the count"} />
+          </Row>
+        </Col>
+        <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
+          <Row style={{ height: SMALL_H }}>
+            <FieldLabel width={30}>Cols</FieldLabel>
+            <NumField min={1} max={20} value={p.arrayCols} onChange={p.setArrayCols} ariaLabel="Array columns" width={38}
+              disabled={!array} title={array ? undefined : ARRAY_WHY} />
+            <FieldLabel width={30}>Rows</FieldLabel>
+            <NumField min={1} max={20} value={p.arrayRows} onChange={p.setArrayRows} ariaLabel="Array rows" width={38}
+              disabled={!array} title={array ? undefined : ARRAY_WHY} />
+          </Row>
+          <Row style={{ height: SMALL_H }}>
+            <FieldLabel width={30}>Sp X</FieldLabel>
+            <NumField min={0} value={p.arraySpacingX} onChange={p.setArraySpacingX} ariaLabel="Array X spacing" width={38}
+              disabled={!array} title={array ? undefined : ARRAY_WHY} />
+            <FieldLabel width={30}>Sp Y</FieldLabel>
+            <NumField min={0} value={p.arraySpacingY} onChange={p.setArraySpacingY} ariaLabel="Array Y spacing" width={38}
+              disabled={!array} title={array ? undefined : ARRAY_WHY} />
+          </Row>
         </Col>
       </Group>
       <GroupDivider />

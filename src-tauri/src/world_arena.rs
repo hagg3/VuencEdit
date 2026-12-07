@@ -347,7 +347,7 @@ fn pages_of_mask(mask: u16, page: usize) -> u64 {
 
 /// Topmost set band of `mask`, 0 for none (the same "nothing" answer as `scan_top_band`).
 #[inline]
-fn top_band(mask: u16) -> usize {
+pub(crate) fn top_band(mask: u16) -> usize {
     if mask == 0 { 0 } else { 15 - mask.leading_zeros() as usize }
 }
 
@@ -572,7 +572,11 @@ impl ColumnArena {
         let before = d.pages;
         d.pages |= add;
         let new = (d.pages & !before).count_ones() as usize * page;
-        *self.resident.get_mut() += new;
+        let r = self.resident.get_mut();
+        *r += new;
+        let now = *r;
+        let peak = self.resident_peak.get_mut();
+        *peak = (*peak).max(now); // pinning grows residency too (A-11)
         if s.pinned {
             self.pinned_bytes += new;
         } else {
@@ -585,6 +589,13 @@ impl ColumnArena {
     /// The pinned slots, in pin order: what a spill encodes (37.N3).
     pub(crate) fn pinned_slots(&self) -> &[u32] {
         &self.pinned_list
+    }
+
+    /// Column slots in the image (the export's `slots.len()`). The creature block starts right
+    /// after the last one, at `192 + slot_count × stride`.
+    #[inline]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.keys.len()
     }
 
     /// The `.emod` key `(x, z)` of slot `i`.
@@ -720,6 +731,14 @@ impl ColumnArena {
         self.slots[i].ready.get().is_some()
     }
 
+    /// Every band any version in slot `i`'s chain sets (a fallback can show an older one), clipped
+    /// to the world's bands. From the index alone, no decode.
+    fn any_mask(&self, i: usize) -> u16 {
+        let (x, z) = self.keys[i];
+        let world = if self.bands >= 16 { u16::MAX } else { (1u16 << self.bands) - 1 };
+        self.source.index.versions(x, z).iter().fold(0u16, |m, v| m | v.mask) & world
+    }
+
     /// What decoding slot `i` into the arena would add, from the index alone (no decode): the set
     /// bands of every version in the chain (a fallback can show an older one) × 8 KB. `0` for a
     /// ready slot (nothing more to decode). The cap/4 routing estimate (P3 §3.5).
@@ -727,10 +746,7 @@ impl ColumnArena {
         if self.is_ready(i) {
             return 0;
         }
-        let (x, z) = self.keys[i];
-        let world = if self.bands >= 16 { u16::MAX } else { (1u16 << self.bands) - 1 };
-        let any = self.source.index.versions(x, z).iter().fold(0u16, |m, v| m | v.mask) & world;
-        any.count_ones() as usize * BAND
+        self.any_mask(i).count_ones() as usize * BAND
     }
 
     /// Invariant H: an upper bound on the topmost non-air band of the chunk at `addr`, from the
@@ -750,10 +766,7 @@ impl ColumnArena {
         if let Some(d) = s.ready.get() {
             return Some(top_band(d.mask));
         }
-        let (x, z) = self.keys[i];
-        let world = if self.bands >= 16 { u16::MAX } else { (1u16 << self.bands) - 1 };
-        let any = self.source.index.versions(x, z).iter().fold(0u16, |m, v| m | v.mask) & world;
-        Some(top_band(any))
+        Some(top_band(self.any_mask(i)))
     }
 
     /// Evict slot `i` (ready, unpinned). Returns whether the OS took the pages back; if it

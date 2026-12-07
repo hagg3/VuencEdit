@@ -150,7 +150,7 @@ function FamilyButton({
       onKeyDown={onKeyDown}
     >
       <IconButton
-        icon={armed.icon} label={armed.label} title={title} active={active}
+        icon={armed.icon} label={armed.label} title={title} active={active} pressed={active}
         onClick={!hasVariants ? () => setTool(armed.tool) : undefined}
       />
       {open && (
@@ -158,7 +158,7 @@ function FamilyButton({
           <div style={{ display: "flex", flexDirection: "column", padding: SPACE.xs, minWidth: 140 }}>
             {family.variants.map(v => (
               <MenuItem
-                key={v.tool} icon={v.icon} label={v.label} shortcut={v.chord || undefined} active={v.tool === tool}
+                key={v.tool} icon={v.icon} label={v.label} shortcut={v.chord || undefined} active={v.tool === tool} mark="dot"
                 onClick={() => { setTool(v.tool); setLastVariant(v.tool); setOpen(false); }}
               />
             ))}

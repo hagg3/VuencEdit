@@ -226,11 +226,11 @@ pub(crate) fn test_undo_and_redo_clear_placements() {
     ws.clipboard = Some(rt_clip(5, None));
     paste_at_inner(&mut ws, 2, 3, 0, false).unwrap();
     assert_eq!(ws.paste_placements.len(), 1);
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert!(ws.paste_placements.is_empty(), "undo clears placements");
     // redo clears whatever was recorded since too
     ws.paste_placements.push(Placement { x: 0, y: 0, z: 0, w: 1, h: 1, d: 1, ax: 0, ay: 0, az: 0, rtid: 1 });
-    redo_edit_inner(&mut ws).expect("redo");
+    step_history(&mut ws, Dir::Redo).expect("redo");
     assert!(ws.paste_placements.is_empty(), "redo clears placements");
 }
 
@@ -440,8 +440,8 @@ pub(crate) fn test_incremental_save_writes_the_tail() {
     assert!(!wal_path(&dest).exists());
     {
         let ws = read_ws(&state);
-        assert!(!ws.dirty.trailer_disk, "the save discharged the trailer");
-        assert!(ws.dirty.trailer_load && ws.dirty.trailer_journal && ws.dirty.trailer_base);
+        assert!(!ws.dirty[Horizon::Disk].trailer, "the save discharged the trailer");
+        assert!(ws.dirty[Horizon::Load].trailer && ws.dirty[Horizon::Journal].trailer && ws.dirty[Horizon::Base].trailer);
         assert_eq!(ws.disk_image.as_ref().unwrap().len, expected.len() as u64);
     }
 
@@ -519,7 +519,7 @@ pub(crate) fn test_wal_tail_recovers_at_either_length() {
 
 /// The autosave journal carries the trailer as a tail record, for a Source lineage (the file's
 /// own length as `base_len`) and a Clone (the temp's), and recovery restores it with
-/// `trailer_load` set.
+/// `Horizon::Load`'s trailer flag set.
 #[test]
 pub(crate) fn test_autosave_tail_record_recovers_the_trailer() {
     for clone in [false, true] {
@@ -539,7 +539,7 @@ pub(crate) fn test_autosave_tail_record_recovers_the_trailer() {
                 .expect("edit");
         }
         autosave_world_inner(&state, &paths, None, None).expect("tick");
-        assert!(!read_ws(&state).dirty.trailer_journal, "the tick discharged the trailer");
+        assert!(!read_ws(&state).dirty[Horizon::Journal].trailer, "the tick discharged the trailer");
         let expected = image_bytes(read_ws(&state).world.as_ref().unwrap());
 
         let fresh: AppState = RwLock::new(WorldState::new());
@@ -549,7 +549,7 @@ pub(crate) fn test_autosave_tail_record_recovers_the_trailer() {
             let w = ws.world.as_ref().unwrap();
             assert_eq!(image_bytes(w), expected, "clone={clone}: the recovered world is the ticked one");
             assert_eq!(w.trailer_bytes(), tail);
-            assert!(ws.dirty.trailer_load && ws.dirty.trailer_disk, "clone={clone}: the replayed trailer is owed");
+            assert!(ws.dirty[Horizon::Load].trailer && ws.dirty[Horizon::Disk].trailer, "clone={clone}: the replayed trailer is owed");
         }
         for s in [&state, &fresh] {
             let t = read_ws(s).temp_path.clone();
@@ -584,8 +584,8 @@ pub(crate) fn test_sidecar_adoption_and_rename_on_save() {
     {
         let ws = read_ws(&state);
         let d = &ws.dirty;
-        assert!(d.trailer_disk && d.trailer_journal && d.trailer_base && d.trailer_adopt_pending);
-        assert!(!d.trailer_load, "adoption alone isn't an unsaved change");
+        assert!(d[Horizon::Disk].trailer && d[Horizon::Journal].trailer && d[Horizon::Base].trailer && d.trailer_adopt_pending);
+        assert!(!d[Horizon::Load].trailer, "adoption alone isn't an unsaved change");
         let r = records_info(ws.world.as_ref().unwrap(), ws.adopted.as_ref());
         assert_eq!((r.signs.len(), r.cmds.len(), r.adopted.cmds), (1, 3, 3));
     }
@@ -756,12 +756,9 @@ pub(crate) fn test_no_file_writer_takes_the_raw_mapping() {
     for (name, src) in [("lib.rs", include_str!("../lib.rs")), ("emod.rs", include_str!("../emod.rs")),
         ("worldgen/mod.rs", include_str!("../worldgen/mod.rs")),
         ("worldgen/flat.rs", include_str!("../worldgen/flat.rs")),
-        ("worldgen/legacy/mod.rs", include_str!("../worldgen/legacy/mod.rs")),
-        ("worldgen/legacy/classic_noise.rs", include_str!("../worldgen/legacy/classic_noise.rs")),
-        ("worldgen/legacy/natural.rs", include_str!("../worldgen/legacy/natural.rs")),
         ("worldgen/spec.rs", include_str!("../worldgen/spec.rs")),
         ("worldgen/writer.rs", include_str!("../worldgen/writer.rs")),
-        ("worldgen/legacy/tg2.rs", include_str!("../worldgen/legacy/tg2.rs")), ("network.rs", include_str!("../network.rs"))] {
+        ("network.rs", include_str!("../network.rs"))] {
         let shipping = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         for (n, line) in shipping.lines().enumerate() {
             let code = line.trim_start();
@@ -771,4 +768,20 @@ pub(crate) fn test_no_file_writer_takes_the_raw_mapping() {
             }
         }
     }
+}
+
+/// Audit C-13, on the real save path: a clipboard holding block bytes ≥ 128 (damaged world, crafted
+/// `.epfab`) saves and tallies without panicking, and the file round-trips.
+#[test]
+pub(crate) fn save_prefab_survives_block_bytes_over_127() {
+    let mut ws = WorldState::new();
+    let mut cb = golden_clip(None, None);
+    cb.block_types = vec![200, 255];
+    ws.clipboard = Some(cb);
+    let path = std::env::temp_dir().join(format!("vx-c13-{}.epfab", std::process::id()));
+    let warnings = save_prefab_ws(&ws, &path);
+    let back = std::fs::read(&path).map(|b| deserialize_prefab(&b));
+    let _ = std::fs::remove_file(&path);
+    assert!(warnings.is_ok(), "{warnings:?}");
+    assert_eq!(back.unwrap().unwrap().block_types, vec![200, 255]);
 }

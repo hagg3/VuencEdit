@@ -46,6 +46,8 @@ export interface ContextPanelDef {
  */
 export const CONTEXT_PANELS: Partial<Record<WinId, ContextPanelDef>> = {
   lens: { userToggle: true, resize: "both", cue: false },
+  // Preferences (53.6): modeless window, shown while App's `showSettings` holds.
+  prefs: { userToggle: false, resize: "both", cue: true },
 };
 
 export function isContextPanel(id: WinId): boolean {

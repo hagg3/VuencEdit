@@ -21,12 +21,12 @@ describe("blockDisplayName", () => {
 });
 
 describe("resolveColor", () => {
-  it("returns the declared new-format colour, not the generic grey fallback", () => {
+  it("returns the declared new-format color, not the generic gray fallback", () => {
     expect(resolveColor(112, 0)).not.toEqual([128, 128, 128]);
     expect(resolveColor(112, 0)).toEqual([133, 67, 58]); // Ore Sand
   });
 
-  it("every NEW_FORMAT_BLOCKS entry resolves to its declared colour unpainted", () => {
+  it("every NEW_FORMAT_BLOCKS entry resolves to its declared color unpainted", () => {
     for (const b of NEW_FORMAT_BLOCKS) {
       expect(resolveColor(b.type, 0)).toEqual(b.color);
     }

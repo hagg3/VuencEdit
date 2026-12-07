@@ -7,7 +7,7 @@ import WorldInfoPanel from "./panels/WorldInfoPanel";
  */
 export default function WorldInfoModal({ onClose }: { onClose: () => void }) {
   return (
-    <Dialog size="md" icon="properties" title="World Info" onClose={onClose}>
+    <Dialog size="md" icon="properties" title="World Properties" onClose={onClose}>
       <WorldInfoPanel />
     </Dialog>
   );

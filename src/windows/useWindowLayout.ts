@@ -127,6 +127,11 @@ export function loadWorld(path: string | null, identity: string, fresh = false):
   return source;
 }
 
+/** Write any pending debounced layout now (quit path: the last 500 ms of a window move). */
+export function flushLayout() {
+  if (persistTimer) persistNow();
+}
+
 /** The world was closed: flush, and stop recording. */
 export function closeWorld() {
   if (persistTimer) persistNow();

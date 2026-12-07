@@ -24,7 +24,7 @@ import { BORDER, RADIUS, SPACE, SURFACE } from "../ribbon/tokens";
 import { sfx } from "../sound/sfx";
 
 /** Which block/paint picker the shared portal is currently showing. */
-export type PickerKind = "block-draw" | "block-fill" | "filter" | "gradient-to" | "build-3d";
+export type PickerKind = "block-draw" | "filter" | "gradient-to";
 
 export interface PickerHostShell {
   /** Currently-open picker, or null. */
@@ -141,16 +141,11 @@ export function PickerProvider({
           boxShadow: `inset 0 0 0 1px ${BORDER.outline}, inset 0 1px 0 ${BORDER.bevel}, 0 10px 28px rgba(0,0,0,.6)`,
           borderRadius: RADIUS.lg, padding: SPACE.lg,
         }}>
-          {(picker.kind === "block-draw" || picker.kind === "block-fill") ? (
+          {picker.kind === "block-draw" ? (
             <BlockPaintPicker mode="fill" blockType={fillBlockType} paint={fillPaint}
               onBlockTypeChange={bt => { if (bt !== null) setFillBlockType(bt); }}
               onPaintChange={paint => setFillPaint(paint ?? 0)}
               onFill={fillSelection} selectionExists={!!rawBounds}
-              texturePack={texturePack} allowNewFormat={world?.max_z === 255} />
-          ) : picker.kind === "build-3d" ? (
-            <BlockPaintPicker mode="fill" blockType={fillBlockType} paint={fillPaint}
-              onBlockTypeChange={bt => { if (bt !== null) setFillBlockType(bt); }}
-              onPaintChange={paint => setFillPaint(paint ?? 0)}
               texturePack={texturePack} allowNewFormat={world?.max_z === 255} />
           ) : picker.kind === "gradient-to" ? (
             <BlockPaintPicker mode="fill" blockType={gradientToBlock} paint={gradientToPaint}

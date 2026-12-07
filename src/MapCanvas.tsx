@@ -1,6 +1,6 @@
 import { useEffect, useRef, useCallback, forwardRef, useImperativeHandle } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { constrainShape, shapePixels, shapeSizeLabel, type ShapeMods, brushFootprint, bresenhamLine, polygonPixels, rectRects, ellipseFillRuns, cellKey, straightStrokeCells, cellKeyX, cellKeyY, isDwellIdempotent, type WP, type BrushShape, type FillMode } from "./drawTools";
+import { constrainShape, shapePixels, shapeSizeLabel, type ShapeMods, brushFootprint, bresenhamLine, polygonPixels, shapeCellEstimate, polygonCellEstimate, shapeTooLargeMessage, MAX_SHAPE_CELLS, rectRects, ellipseFillRuns, cellKey, straightStrokeCells, cellKeyX, cellKeyY, isDwellIdempotent, type WP, type BrushShape, type FillMode } from "./drawTools";
 import { type WorldMeta, type PixelPatch, decodePixelPatch } from "./types";
 import { zoomAtPoint, resizeCanvasToContainer, makeSeqGuard, putPatchPixels, beginFrame, canvasDpr, cssWidth, cssHeight, isTypingTarget, shouldPasteOnPointerUp, chunkToWorld, worldToChunk, CHUNK_SIZE_BLOCKS, tileWindowFits } from "./viewportUtils";
 import { maskOutline, type OutlinePt } from "./maskUtils";
@@ -478,6 +478,8 @@ interface Props {
   /** Draw tool configuration — only read when tool is pen/brush/rect/ellipse. */
   drawConfig?: DrawConfig;
   /** Called when a draw stroke or shape is committed with the list of world positions, the z override (null = surface), the pointer-down anchor column (sculpt tools), (grab tool) the drag-controlled vertical delta in blocks, a group id coalescing one stroke's stamps into one undo entry, and (smear tool) the per-tick drag delta in blocks to pull height from. */
+  /** A refusal worth showing (a 2D shape over `MAX_SHAPE_CELLS`). */
+  onNotice?: (msg: string) => void;
   onDrawStroke?: (pts: [number, number][], zOverride: number | null, anchor?: [number, number], grabDelta?: number, groupId?: number, smear?: [number, number]) => void | Promise<void>;
   /** Live-brush sculpt (Row 6): a batch of stamp centres for one flush, the stamp radius, the stroke's
    *  group id, and the anchor column captured at pointer-down (used by flatten/slope). Fired repeatedly
@@ -567,7 +569,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   { world, worldEpoch, tool, viewMode, zSliceZ, viewCapZ = null, capPending = false, viewRelief = null,
     committedSelection, onSelectionChange, pastePreview, clipboardPreviewPixels, onPasteAt,
     lockedPastePos = null,
-    drawConfig, onDrawStroke, onSculptStroke, onCancelStroke, drawZOverride = null,
+    drawConfig, onDrawStroke, onNotice, onSculptStroke, onCancelStroke, drawZOverride = null,
     extrudePreview = null, lastPasteDelta = null, onCursorMove, onMagicWand, onLassoSelect, onPolySelect, selectionMask = null,
     spawnPos = null, playerPos = null, signs = [], cmds = [],
     pasteElevationOffset = 0, onEyedropper, onPoolFillPick,
@@ -711,6 +713,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   const lockedPastePosRef = useRef(lockedPastePos);
   const drawConfigRef     = useRef(drawConfig);
   const onDrawStrokeRef   = useRef(onDrawStroke);
+  const onNoticeRef       = useRef(onNotice);
   const onSculptStrokeRef = useRef(onSculptStroke);
   const onCancelStrokeRef = useRef(onCancelStroke);
   const drawZOverrideRef  = useRef(drawZOverride);
@@ -741,6 +744,8 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   // "cx,cy" → occupied, populated by chunk_occupancy queries scoped to the active/committed
   // materialize-select rect (not the whole viewport — see the plan's scope note in draw()).
   const materializeOccupancyRef = useRef<Map<string, boolean>>(new Map());
+  // Bumped on every world swap; a chunk_occupancy reply from an older world is discarded.
+  const occupancyEpochRef = useRef(0);
   const materializeFetchTimerRef = useRef<number | null>(null);
   // Monotonic per-stroke id: bumped once at every stroke/gesture start (draw-stroke, sculpt-grab)
   // and threaded through every onDrawStroke call of that stroke (timer ticks + the final commit) so
@@ -802,6 +807,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   useEffect(() => { lockedPastePosRef.current = lockedPastePos; }, [lockedPastePos]);
   useEffect(() => { drawConfigRef.current = drawConfig; }, [drawConfig]);
   useEffect(() => { onDrawStrokeRef.current = onDrawStroke; }, [onDrawStroke]);
+  useEffect(() => { onNoticeRef.current = onNotice; }, [onNotice]);
   useEffect(() => { onSculptStrokeRef.current = onSculptStroke; }, [onSculptStroke]);
   useEffect(() => { onCancelStrokeRef.current = onCancelStroke; }, [onCancelStroke]);
   useEffect(() => { drawZOverrideRef.current = drawZOverride; }, [drawZOverride]);
@@ -1842,8 +1848,10 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
   // materializeOccupancyRef and redraws. Never rejects a later result as "stale": each response only
   // ever writes the keys it queried, so out-of-order completions can't corrupt the cache.
   const fetchMaterializeOccupancy = useCallback((cx1: number, cy1: number, cx2: number, cy2: number) => {
+    const epoch = occupancyEpochRef.current;
     invoke<number[]>("chunk_occupancy", { x1: cx1, y1: cy1, x2: cx2, y2: cy2 })
       .then((flags) => {
+        if (epoch !== occupancyEpochRef.current) return;
         const w = cx2 - cx1 + 1;
         for (let cy = cy1; cy <= cy2; cy++) {
           for (let cx = cx1; cx <= cx2; cx++) {
@@ -2110,6 +2118,14 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
 
   // ── Exposed API ───────────────────────────────────────────────────────────
 
+  // Runs `apply` with the canvas size now, or — on a detached (0×0) map host — once the resize
+  // handler first measures a real size (the same `pendingFitRef` slot the world-load fit uses).
+  const whenSized = (canvas: HTMLCanvasElement, apply: (cw: number, ch: number) => void) => {
+    const cw = cssWidth(canvas), ch = cssHeight(canvas);
+    if (cw > 1 && ch > 1) apply(cw, ch);
+    else pendingFitRef.current = apply;
+  };
+
   useImperativeHandle(ref, () => ({
     applyPatch(patch: PixelPatch) {
       // A patch is `patch.width × patch.height` *sampled* pixels covering `×patch.lod` that many
@@ -2179,15 +2195,16 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       if (!canvas) return;
       const mW = mapWRef.current;
       const mH = mapHRef.current;
-      const cw = cssWidth(canvas), ch = cssHeight(canvas);
-      const scale = fitScale(cw, ch, mW, mH);
-      viewRef.current = {
-        scale,
-        x: (cw - mW * scale) / 2,
-        y: (ch - mH * scale) / 2,
-      };
-      notifyZoom(scale);
-      ensureTiles();
+      whenSized(canvas, (cw, ch) => {
+        const scale = fitScale(cw, ch, mW, mH);
+        viewRef.current = {
+          scale,
+          x: (cw - mW * scale) / 2,
+          y: (ch - mH * scale) / 2,
+        };
+        notifyZoom(scale);
+        ensureTiles();
+      });
     },
     zoomBy(factor: number) {
       const canvas = canvasRef.current;
@@ -2195,6 +2212,7 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       // Same anchored-zoom math as the wheel handler, anchored at the viewport centre rather than
       // the cursor (a keyboard zoom has no cursor to zoom toward).
       const cw = cssWidth(canvas), ch = cssHeight(canvas);
+      if (cw <= 1 || ch <= 1) return; // detached host: nothing to zoom around
       const v = viewRef.current;
       const next = Math.max(minScaleFor(cw, ch, mapWRef.current, mapHRef.current),
                             Math.min(MAX_SCALE, v.scale * factor));
@@ -2212,16 +2230,17 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       if (!canvas) return;
       const bw = Math.max(1, x2 - x1 + 1);
       const bh = Math.max(1, y2 - y1 + 1);
-      const cw = cssWidth(canvas), ch = cssHeight(canvas);
-      const scale = Math.max(minScaleFor(cw, ch, mapWRef.current, mapHRef.current),
-                             fitScale(cw, ch, bw, bh, 0.85));
-      viewRef.current = {
-        scale,
-        x: cw / 2 - (x1 + bw / 2) * scale,
-        y: ch / 2 - (y1 + bh / 2) * scale,
-      };
-      notifyZoom(scale);
-      ensureTiles();
+      whenSized(canvas, (cw, ch) => {
+        const scale = Math.max(minScaleFor(cw, ch, mapWRef.current, mapHRef.current),
+                               fitScale(cw, ch, bw, bh, 0.85));
+        viewRef.current = {
+          scale,
+          x: cw / 2 - (x1 + bw / 2) * scale,
+          y: ch / 2 - (y1 + bh / 2) * scale,
+        };
+        notifyZoom(scale);
+        ensureTiles();
+      });
     },
     viewCenter() {
       const canvas = canvasRef.current;
@@ -2233,10 +2252,11 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       const canvas = canvasRef.current;
       if (!canvas) return;
       // Recenter only — keep the current zoom level, unlike zoomToBox/resetView.
-      const cw = cssWidth(canvas), ch = cssHeight(canvas);
-      const v = viewRef.current;
-      viewRef.current = { scale: v.scale, x: cw / 2 - wx * v.scale, y: ch / 2 - wy * v.scale };
-      ensureTiles();
+      whenSized(canvas, (cw, ch) => {
+        const v = viewRef.current;
+        viewRef.current = { scale: v.scale, x: cw / 2 - wx * v.scale, y: ch / 2 - wy * v.scale };
+        ensureTiles();
+      });
     },
     setCameraDot(wx: number, wy: number, yaw?: number, hfov?: number) {
       cameraPos3dRef.current = { x: wx, y: wy, yaw, hfov };
@@ -2248,14 +2268,15 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     focusOn(wx: number, wy: number, minScale: number) {
       const canvas = canvasRef.current;
       if (!canvas) return;
-      const cw = cssWidth(canvas), ch = cssHeight(canvas);
-      const v = viewRef.current;
-      // Raise the zoom to `minScale` if we're below it, but never pull back from a closer view the
-      // user has already set — repeat clicks on the same target then settle instead of ratcheting.
-      const scale = Math.min(MAX_SCALE, Math.max(v.scale, minScale));
-      viewRef.current = { scale, x: cw / 2 - wx * scale, y: ch / 2 - wy * scale };
-      notifyZoom(scale);
-      ensureTiles();
+      whenSized(canvas, (cw, ch) => {
+        const v = viewRef.current;
+        // Raise the zoom to `minScale` if we're below it, but never pull back from a closer view the
+        // user has already set — repeat clicks on the same target then settle instead of ratcheting.
+        const scale = Math.min(MAX_SCALE, Math.max(v.scale, minScale));
+        viewRef.current = { scale, x: cw / 2 - wx * scale, y: ch / 2 - wy * scale };
+        notifyZoom(scale);
+        ensureTiles();
+      });
     },
     subscribeGhost(cb: (g: GhostInfo | null) => void) {
       ghostSubscribersRef.current.add(cb);
@@ -2345,6 +2366,11 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
     // Occupancy is per-world: the same absolute chunk coord is occupied in one world and a hole in
     // the next, so carrying the cache across a load would mis-tint the overlay.
     materializeOccupancyRef.current.clear();
+    occupancyEpochRef.current++;
+    if (materializeFetchTimerRef.current !== null) {
+      window.clearTimeout(materializeFetchTimerRef.current);
+      materializeFetchTimerRef.current = null;
+    }
     onSelChangeRef.current(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [worldEpoch]);
@@ -2470,7 +2496,11 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       if (verts.length >= 3) onPolySelectRef.current?.(verts.map(p => [p.x, p.y]));
     } else if (verts.length >= 2 && onDrawStrokeRef.current) {
       const mode: FillMode = drawConfigRef.current?.fillMode ?? "fill";
-      const pts = polygonPixels(verts, mode);
+      // Refuse before building a cell: the estimate (× symmetry copies) is what the heap pays for.
+      const est = polygonCellEstimate(verts, mode) * symmetryCopies(symmetryRef.current);
+      if (est > MAX_SHAPE_CELLS) { onNoticeRef.current?.(shapeTooLargeMessage(est)); draw(); return; }
+      const pts = polygonPixels(verts, mode)
+        .filter(p => p.x >= 0 && p.y >= 0 && p.x < mapWRef.current && p.y < mapHRef.current);
       strokeIdRef.current++; // one polygon fill = one undo group
       if (pts.length > 0) onDrawStrokeRef.current(symTuples(pts), drawZOverrideRef.current, undefined, undefined, strokeIdRef.current);
     }
@@ -3128,6 +3158,8 @@ const MapCanvas = forwardRef<MapCanvasRef, Props>(function MapCanvas(
       if (onDrawStrokeRef.current && cfg) {
         modsRef.current = { shift: e.shiftKey, alt: e.altKey };
         const { a: ca, b: cb } = constrainShape(drag.start, end, drag.tool, modsRef.current);
+        const est = shapeCellEstimate(drag.tool, ca, cb, cfg.fillMode) * symmetryCopies(symmetryRef.current);
+        if (est > MAX_SHAPE_CELLS) { onNoticeRef.current?.(shapeTooLargeMessage(est)); return; }
         const pts = shapePixels(drag.tool, ca, cb, cfg.fillMode, cfg.brushSize, cfg.brushShape)
           .filter(p => p.x >= 0 && p.y >= 0 && p.x < mapW && p.y < mapH);
         if (pts.length > 0) {

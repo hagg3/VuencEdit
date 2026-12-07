@@ -21,3 +21,10 @@ flate2 = "1"
 crc32fast = "1"
 # the state digest (emod.py `digest`), later PROVENANCE's source hash.
 sha2 = "0.10"
+
+[features]
+# Test-only writers that break the spec on purpose, to build the damaged files a reader must
+# survive (`Store::put_column_unaddressable`). Only an app's dev-dependency turns it on (resolver 2
+# keeps dev-dependency features out of every normal build); this crate's own unit tests get the
+# writer through `cfg(test)`, since this crate takes no dev-dependencies (`tests/manifest.rs`).
+test-support = []

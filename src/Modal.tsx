@@ -102,7 +102,11 @@ export default function Modal({
     <div
       style={{ ...glassBackdrop, zIndex, ...backdropStyle }}
       onMouseDown={(e) => {
-        if (closeOnBackdrop && e.target === e.currentTarget) onClose();
+        if (e.target !== e.currentTarget) return;
+        // Keep focus inside the dialog: a backdrop click would otherwise blur to <body>, and Esc
+        // (listened for on the panel) would stop working until the user clicked back in.
+        e.preventDefault();
+        if (closeOnBackdrop) onClose();
       }}
     >
       <div

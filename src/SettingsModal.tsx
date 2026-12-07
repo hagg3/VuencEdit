@@ -13,7 +13,9 @@ import { SOUND_PACK_OPTIONS, type PackId } from "./sound/packs";
 import type { ShadowMode, ShadowStyle } from "./types";
 import type { WheelMode } from "./input/wheel";
 import { sfx } from "./sound/sfx";
-import Dialog, { DialogButton } from "./ui/Dialog";
+import Dialog, { DialogButton, DialogLayerContext } from "./ui/Dialog";
+import ContextPanel from "./windows/ContextPanel";
+import { v } from "./theme/cssVars";
 import { DialogNav, type DialogNavItem } from "./ui/DialogNav";
 import { SectionHeading, SettingRow, rowDivider } from "./ui/SettingRow";
 
@@ -140,12 +142,6 @@ export interface AppSettings {
   uiSoundPack: PackId;
   /** Master cue volume, 0–1. Default 0.8. */
   uiSoundVolume: number;
-  /** Opt-in compact command-bar ribbon (UI redesign r3, Stage 14.10): a 32px icon-only command row
-   *  over a 28px settings row, in place of the labelled ~96px body. Never the default — off means
-   *  byte-for-byte the pre-14.10 ribbon. Also toggleable live from the ribbon's own bottom-right
-   *  "Compact"/"Labels" chip and from ⌘K ("Compact Ribbon"), both of which write straight through
-   *  `saveSettings` rather than waiting for this modal's Save button. */
-  ribbonCompact: boolean;
   /** macOS-only experiment: hide the traffic lights and draw the custom minimise/maximise/close
    *  cluster Windows gets (frameless there), to preview it. Ignored off macOS (`windowChrome.ts`).
    *  Additive — no version bump; the DEFAULTS merge supplies `false`. */
@@ -195,7 +191,7 @@ export const MEMORY_PRESETS: Record<AppSettings["memoryBudget"], {
 };
 
 /** Current settings schema version. Bump + add a case to `migrate()` when a stored default must change. */
-const SETTINGS_VERSION = 25;
+const SETTINGS_VERSION = 26;
 
 /** Exported so Stage 10.3's potato-profile check can test "still at the stock default" without
  *  duplicating the magic numbers — the same heuristic `migrate()` itself uses per-field above. */
@@ -245,7 +241,6 @@ export const DEFAULTS: AppSettings = {
   uiSounds: true,
   uiSoundPack: "classic",
   uiSoundVolume: 0.8,
-  ribbonCompact: false,
   previewWindowControls: false,
   showSigns: true,
   showBlockGrid: false,
@@ -400,6 +395,8 @@ function migrate(s: Record<string, unknown>): boolean {
   // v24 → v25: the sidebar's Inspector tab became the World navigator (ROADMAP-EDIT 24.1). Remap
   // installs parked on it; runs after v4's "elevation" → "inspector", so that chain lands here too.
   if (from < 25 && s.sidebarTab === "inspector") s.sidebarTab = "world";
+  // v25 → v26: the opt-in compact ribbon was removed (ROADMAP-EDIT 47.2) — strip its stored key.
+  if (from < 26) delete s.ribbonCompact;
   // (Stage 15.8 added sky3dZenith/sky3dHorizon/fog3dColor/fog3dSoft/show3dHud/show3dGrid with no
   // version bump: purely additive, so the `{...DEFAULTS, ...parsed}` merge below supplies every
   // existing install the same look the pane always had.)
@@ -497,7 +494,12 @@ interface Props {
   onLensFlags?: (f: { pasteOn?: boolean; selOn?: boolean }) => void;
   /** Which tab to open on (⌘K "Sound Settings…" opens straight on Sounds). */
   initialTab?: SettingsTab;
+  /** Render as a modeless floating window (the editor) instead of the dialog (the splash). */
+  windowed?: boolean;
 }
+
+/** Popover/Select stacking inside the Preferences window: above the window layer. */
+const PREFS_Z = 1000;
 
 export type SettingsTab = "general" | "layout" | "3d" | "editor" | "sounds" | "files" | "experiments";
 
@@ -508,11 +510,12 @@ const NAV_ITEMS: DialogNavItem[] = [
   { id: "editor", icon: "pen", label: "Editor" },
   { id: "sounds", icon: "wavy", label: "Sounds" },
   { id: "files", icon: "open", label: "Files" },
-  { id: "experiments", icon: "sparkle", label: "Experiments" },
+  // Experiments only holds the macOS title-bar preview now, so it is absent elsewhere.
+  ...(IS_MAC ? [{ id: "experiments", icon: "sparkle", label: "Experiments" } as DialogNavItem] : []),
 ];
 
 export default function SettingsModal({
-  onClose, onSave, onResetWindows, lensFlags, onLensFlags, initialTab = "general",
+  onClose, onSave, onResetWindows, lensFlags, onLensFlags, initialTab = "general", windowed = false,
 }: Props) {
   const [local, setLocal] = useState<AppSettings>(() => loadSettings());
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -582,30 +585,29 @@ export default function SettingsModal({
     if (selected && !Array.isArray(selected)) set("emodWorldsDir", selected);
   }
 
-  return (
-    <Dialog
-      size="md" icon="settings" title="Settings" onClose={close}
-      nav={<DialogNav items={NAV_ITEMS} value={tab} onChange={id => setTab(id as SettingsTab)} />}
-      footer={
-        // Restores every persisted preference, applied at once. D0's left-slot convention: a footer
-        // child with marginRight:"auto". No Save/Cancel — closing is ✕/Esc (D8).
-        <DialogButton style={{ marginRight: "auto" }} onClick={() => {
-          // Preferences only: tour/profile gates, both paths and the device-aware budget survive.
-          commit({
-            ...DEFAULTS,
-            memoryBudget: deviceAwareDefaultMemoryBudget(),
-            tourVersion: local.tourVersion,
-            potatoProfileApplied: local.potatoProfileApplied,
-            ramPresetChecked: local.ramPresetChecked,
-            texturePackPath: local.texturePackPath,
-            prefabDirectory: local.prefabDirectory,
-            emodWorldsDir: local.emodWorldsDir,
-          });
-        }}>
-          Reset to defaults
-        </DialogButton>
-      }
-    >
+  // Restores every persisted preference, applied at once. D0's left-slot convention: a footer
+  // child with marginRight:"auto". No Save/Cancel: preferences apply live (D8).
+  const resetButton = (
+    <DialogButton style={{ marginRight: "auto" }} onClick={() => {
+      // Preferences only: tour/profile gates, both paths and the device-aware budget survive.
+      commit({
+        ...DEFAULTS,
+        memoryBudget: deviceAwareDefaultMemoryBudget(),
+        tourVersion: local.tourVersion,
+        potatoProfileApplied: local.potatoProfileApplied,
+        ramPresetChecked: local.ramPresetChecked,
+        texturePackPath: local.texturePackPath,
+        prefabDirectory: local.prefabDirectory,
+        emodWorldsDir: local.emodWorldsDir,
+      });
+    }}>
+      Reset to Defaults
+    </DialogButton>
+  );
+  const nav = <DialogNav items={NAV_ITEMS} value={tab} onChange={id => setTab(id as SettingsTab)} />;
+
+  const content = (
+    <>
       {tab === "general" && (
         <>
           <SettingRow label="Check for updates on launch"
@@ -647,7 +649,7 @@ export default function SettingsModal({
         <>
           <SectionHeading first>Work area</SectionHeading>
           <SettingRow last={!onLensFlags && !onResetWindows} label="Snap windows"
-            description="Windows snap to edges and the centre line while dragged">
+            description="Windows snap to edges and the center line while dragged">
             <Check checked={local.snapWindows} onChange={v => set("snapWindows", v)} label="" title="Snap windows" />
           </SettingRow>
 
@@ -667,7 +669,7 @@ export default function SettingsModal({
           {onResetWindows && (
             <SettingRow last label="Reset window positions"
               description="Move every window back to its default place (this world only)">
-              <DialogButton onClick={onResetWindows}>Reset window positions</DialogButton>
+              <DialogButton onClick={onResetWindows}>Reset Window Positions</DialogButton>
             </SettingRow>
           )}
         </>
@@ -886,24 +888,55 @@ export default function SettingsModal({
 
       {tab === "experiments" && (
         <>
-          <SectionHeading first>Ribbon</SectionHeading>
-          <SettingRow
-            last label="Compact ribbon (command bar)" badge={<Badge>exp</Badge>}
-            description="An icon-only ribbon.">
-            <Check checked={local.ribbonCompact} onChange={v => set("ribbonCompact", v)} label="" title="Compact ribbon" />
-          </SettingRow>
           {IS_MAC && (
             <>
-              <SectionHeading>Window</SectionHeading>
+              <SectionHeading first>Window</SectionHeading>
               <SettingRow
                 last label="Preview Windows title-bar controls" badge={<Badge>exp</Badge>}
-                description="Hides the traffic lights and shows the minimise / maximise / close buttons Windows uses instead.">
+                description="Hides the traffic lights and shows the minimize / maximize / close buttons Windows uses instead.">
                 <Check checked={local.previewWindowControls} onChange={v => set("previewWindowControls", v)} label="" title="Preview Windows title-bar controls" />
               </SettingRow>
             </>
           )}
         </>
       )}
+    </>
+  );
+
+  // In the editor Preferences is a modeless floating window (Stage 53.6); the splash screen has no
+  // window layer, so it keeps the dialog.
+  if (windowed) {
+    return (
+      <ContextPanel
+        id="prefs" title="Preferences" icon="settings" when worldLoaded={true} onExit={close}
+        bodyStyle={{ padding: 0 }}
+      >
+        <DialogLayerContext.Provider value={PREFS_Z}>
+          <div style={{
+            position: "absolute", inset: 0, display: "flex", flexDirection: "column",
+            background: v("surface-modal"), color: MODAL_TEXT.primary, fontSize: FONT.body,
+          }}>
+            <div style={{ flex: 1, minHeight: 0, display: "flex", overflow: "hidden" }}>
+              {nav}
+              <div className="vx-selectable" style={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "auto", padding: "10px 12px" }}>
+                {content}
+              </div>
+            </div>
+            <div style={{
+              height: 40, flexShrink: 0, display: "flex", alignItems: "center", gap: 8, padding: "0 12px",
+              boxShadow: `inset 0 1px 0 ${v("border-modalHairline")}`,
+            }}>
+              {resetButton}
+            </div>
+          </div>
+        </DialogLayerContext.Provider>
+      </ContextPanel>
+    );
+  }
+
+  return (
+    <Dialog size="md" icon="settings" title="Preferences" onClose={close} nav={nav} footer={resetButton}>
+      {content}
     </Dialog>
   );
 }

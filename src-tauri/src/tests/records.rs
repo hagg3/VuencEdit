@@ -63,7 +63,7 @@ pub(crate) fn test_air_rule_drops_only_cells_that_went_air() {
     assert_eq!((r.records.dropped_signs, r.records.dropped_cmds), (1, 1));
     assert_eq!(r.records.seq, seq + 1, "one bump per edit");
     assert_eq!(ws.dirty.records_seq, r.records.seq);
-    assert!(ws.dirty.trailer_load && ws.dirty.trailer_disk && ws.dirty.trailer_journal);
+    assert!(ws.dirty[Horizon::Load].trailer && ws.dirty[Horizon::Disk].trailer && ws.dirty[Horizon::Journal].trailer);
 
     // Deleting over the now-air cells again changes nothing: no drop, no bump.
     let r = delete(&mut ws, 5, 5, 6, 5, 18, 25);
@@ -92,16 +92,16 @@ pub(crate) fn test_air_rule_undo_is_byte_identical_and_redo_reproduces() {
     assert_ne!(after, before);
 
     let seq = ws.dirty.records_seq;
-    let u = undo_edit_inner(&mut ws).expect("undo");
+    let u = step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(tail(&ws), before, "T6: edit + undo is byte-identical");
     assert_eq!(sign_texts(&ws), ["test", "drop 1", "keep", "drop 3", "keep far"], "same indices");
     assert_eq!(tr(&ws).find_cmd(pos(&ws, 2, 3, 20)), Some(1), "the command block is back at its index");
     assert_eq!((u.records.seq, u.records.dropped_signs, u.records.dropped_cmds), (seq + 1, 0, 0), "undo never toasts");
 
-    let r2 = redo_edit_inner(&mut ws).expect("redo");
+    let r2 = step_history(&mut ws, Dir::Redo).expect("redo");
     assert_eq!(tail(&ws), after, "g: redo reproduces the post-edit encode");
     assert_eq!((r2.records.dropped_signs, r2.records.seq), (0, seq + 2));
-    undo_edit_inner(&mut ws).expect("undo again");
+    step_history(&mut ws, Dir::Undo).expect("undo again");
     assert_eq!(tail(&ws), before);
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn test_air_rule_bulk_drop_round_trips() {
     let entry = ws.undo_stack.back().unwrap();
     assert!(matches!(entry.records.as_slice(), [RecordOp::Dropped { .. }]), "one bulk op");
     assert!(entry.bytes >= 32 * 32 * 3 * UNDO_SIGN_BYTES, "records are priced into the undo budget");
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(tail(&ws), before);
 }
 
@@ -180,8 +180,8 @@ pub(crate) fn test_text_only_edit_is_undoable_and_saved() {
     assert_eq!(r.records.seq, rseq + 1);
     assert_eq!((r.records.dropped_signs, r.records.dropped_cmds), (0, 0), "explicit edits don't toast");
     assert_eq!(r.undo_depth, 1, "a byte-less edit still gets an undo entry");
-    assert!(ws.dirty.since_disk.is_empty(), "no chunk changed");
-    assert!(ws.dirty.trailer_disk && ws.dirty.trailer_load && ws.dirty.trailer_journal && ws.dirty.trailer_base);
+    assert!(ws.dirty[Horizon::Disk].chunks.is_empty(), "no chunk changed");
+    assert!(ws.dirty[Horizon::Disk].trailer && ws.dirty[Horizon::Load].trailer && ws.dirty[Horizon::Journal].trailer && ws.dirty[Horizon::Base].trailer);
     assert_eq!(sign_texts(&ws), ["renamed"]);
 
     let dir = stage4_dir("records_text_edit");
@@ -193,10 +193,10 @@ pub(crate) fn test_text_only_edit_is_undoable_and_saved() {
     assert_eq!(saved.trailer_bytes(), tail(&ws), "the save wrote the edited trailer");
     let _ = fs::remove_dir_all(&dir);
 
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(tail(&ws), before);
     assert_eq!(ws.dirty.records_seq, rseq + 2);
-    redo_edit_inner(&mut ws).expect("redo");
+    step_history(&mut ws, Dir::Redo).expect("redo");
     assert_eq!(sign_texts(&ws), ["renamed"]);
 }
 
@@ -214,7 +214,7 @@ pub(crate) fn test_opaque_trailer_never_blocks_an_edit() {
     let r = delete(&mut ws, 0, 0, 31, 31, 0, 63);
     assert_eq!(r.records, RecordChange { seq: rseq, dropped_signs: 0, dropped_cmds: 0 });
     assert_eq!(tail(&ws), before);
-    assert!(!ws.dirty.trailer_load);
+    assert!(!ws.dirty[Horizon::Load].trailer);
     let p = pos(&ws, 5, 5, 0);
     let refused = with_edit(&mut ws, "sign", (5, 5, 5, 5), |w| match w.add_sign(p, 3, 2, 0, b"x") {
         Err(trailer::Refusal::Opaque) => Ok(()),
@@ -251,7 +251,7 @@ pub(crate) fn test_sculpt_lowering_drops_signs_and_undoes() {
     assert!(surf(&ws, 8, 8) < 20, "the stamp lowered the column");
     assert_eq!(r.records.dropped_signs, 1);
     assert_eq!(sign_texts(&ws), ["test"]);
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(tail(&ws), before);
 }
 
@@ -269,10 +269,10 @@ pub(crate) fn test_grouped_edits_undo_their_records_together() {
     }
     assert_eq!(sign_texts(&ws), ["test"]);
     assert_eq!(ws.undo_stack.len(), 2);
-    undo_edit_inner(&mut ws).expect("undo the stroke");
+    step_history(&mut ws, Dir::Undo).expect("undo the stroke");
     assert!(ws.undo_stack.is_empty());
     assert_eq!(tail(&ws), before);
-    redo_edit_inner(&mut ws).expect("redo the stroke");
+    step_history(&mut ws, Dir::Redo).expect("redo the stroke");
     assert_eq!(sign_texts(&ws), ["test"]);
 }
 
@@ -295,9 +295,9 @@ pub(crate) fn test_explicit_record_writers_round_trip() {
     assert_eq!(sign_texts(&ws), ["new"]);
     assert!(tr(&ws).cmds().is_empty());
     let after = tail(&ws);
-    for _ in 0..5 { undo_edit_inner(&mut ws).expect("undo"); }
+    for _ in 0..5 { step_history(&mut ws, Dir::Undo).expect("undo"); }
     assert_eq!(tail(&ws), before);
-    for _ in 0..5 { redo_edit_inner(&mut ws).expect("redo"); }
+    for _ in 0..5 { step_history(&mut ws, Dir::Redo).expect("redo"); }
     assert_eq!(tail(&ws), after);
     // A refused write changes nothing and logs nothing: no entry for a closure that only failed.
     let depth = ws.undo_stack.len();
@@ -366,9 +366,9 @@ pub(crate) fn test_changed_cells_counts_and_no_op_edit_stays_clean() {
     // Sparse: 2×1 columns, z 18..=20 solid → 6 cells.
     let r = delete(&mut ws, 5, 5, 6, 5, 18, 22);
     assert_eq!(r.changed_cells, 6);
-    let r = undo_edit_inner(&mut ws).expect("undo");
+    let r = step_history(&mut ws, Dir::Undo).expect("undo");
     assert_eq!(r.changed_cells, 6, "undo restores the same cells");
-    let r = redo_edit_inner(&mut ws).expect("redo");
+    let r = step_history(&mut ws, Dir::Redo).expect("redo");
     assert_eq!(r.changed_cells, 6, "redo too");
 
     // Same cell, block unchanged + paint changed = 1; block and paint both changed = 1.
@@ -382,9 +382,9 @@ pub(crate) fn test_changed_cells_counts_and_no_op_edit_stays_clean() {
     // Dense: one whole chunk column z 1..=20 → 16·16·20 cells, delta stored `Full`.
     let r = delete(&mut ws, 16, 16, 31, 31, 0, 30);
     assert_eq!(r.changed_cells, 16 * 16 * 20);
-    let r = undo_edit_inner(&mut ws).expect("undo dense");
+    let r = step_history(&mut ws, Dir::Undo).expect("undo dense");
     assert_eq!(r.changed_cells, 16 * 16 * 20);
-    redo_edit_inner(&mut ws).expect("redo dense");
+    step_history(&mut ws, Dir::Redo).expect("redo dense");
 
     // No-op: delete over the air just made.
     let (undo, seq, rseq) = (ws.undo_groups, ws.dirty.seq, ws.dirty.records_seq);
@@ -394,4 +394,27 @@ pub(crate) fn test_changed_cells_counts_and_no_op_edit_stays_clean() {
     assert_eq!((r.undo_depth, ws.undo_groups), (undo, undo), "no undo entry");
     assert_eq!(ws.dirty.seq, seq, "nothing marked dirty");
     assert_eq!(r.redo_depth, 0);
+}
+
+/// A-5: recovery doesn't know what was adopted, so the first save to a `.eden` retires that file's
+/// sidecars for each kind the trailer holds, and leaves a kind with no records alone. A world that
+/// wasn't recovered, and a save elsewhere, retire nothing.
+#[test]
+fn recovered_world_retires_sidecars_of_the_kinds_it_holds() {
+    let dir = std::env::temp_dir().join(format!("eden_test_recadopt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (signs, cmds) = (dir.join("signs_w.eden.dat"), dir.join("cmd_w.eden.dat"));
+    std::fs::write(&signs, b"s").unwrap();
+    std::fs::write(&cmds, b"c").unwrap();
+    let mut ws = rec_ws(); // one sign, no commands
+    assert_eq!((tr(&ws).signs().len(), tr(&ws).cmds().len()), (1, 0));
+    assert!(take_adopted_for(&mut ws, &dir.join("w.eden")).is_empty(), "not recovered: nothing");
+    ws.recovered_adoption_unknown = true;
+    assert!(take_adopted_for(&mut ws, &dir.join("w.emod")).is_empty(), "an .emod owns no sidecars");
+    assert!(ws.recovered_adoption_unknown);
+    assert_eq!(take_adopted_for(&mut ws, &dir.join("w.eden")), vec![signs.clone()], "the held kind only");
+    assert!(!ws.recovered_adoption_unknown, "once");
+    assert!(take_adopted_for(&mut ws, &dir.join("w.eden")).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

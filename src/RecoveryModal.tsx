@@ -68,7 +68,7 @@ export default function RecoveryModal({
   const footer = confirmDiscard ? (
     <>
       <DialogButton onClick={() => setConfirmDiscard(false)} disabled={recovering}>Keep</DialogButton>
-      <DialogButton variant="danger" onClick={onDiscard} disabled={recovering}>Delete autosave</DialogButton>
+      <DialogButton variant="danger" onClick={onDiscard} disabled={recovering}>Delete Autosave</DialogButton>
     </>
   ) : (
     <>
@@ -78,7 +78,7 @@ export default function RecoveryModal({
       >Not now</DialogButton>
       <DialogButton onClick={() => setConfirmDiscard(true)} disabled={recovering}>Discard</DialogButton>
       {status === "changed" ? (
-        <DialogButton variant="primary" onClick={onOpenBase} disabled={recovering}>Open file</DialogButton>
+        <DialogButton variant="primary" onClick={onOpenBase} disabled={recovering}>Open File</DialogButton>
       ) : (
         <DialogButton variant="primary" onClick={onRecover} disabled={recovering}>
           {recovering ? "Recovering…" : status === "missing" ? "Try again" : status === "copy" ? "Recover copy" : "Recover"}

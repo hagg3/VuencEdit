@@ -24,8 +24,8 @@ const panel = (h = 80, extra: Partial<WinState> = {}): WinState => ({ ...context
 const wins = (over: Partial<Record<WinId, WinState>>): Record<WinId, WinState> => ({ ...DEF, ...over });
 
 describe("registry", () => {
-  it("the lens is the only context panel (34.2 moved the mode panels into the options bar); the other windows aren't", () => {
-    expect(contextIds()).toEqual(["lens"]);
+  it("the lens and Preferences (53.6) are the only context panels (34.2 moved the mode panels into the options bar); the other windows aren't", () => {
+    expect(contextIds()).toEqual(["lens", "prefs"]);
     for (const id of contextIds()) expect(isContextPanel(id)).toBe(true);
     for (const id of ["tools", "view3d", "hotbar"] as const) expect(isContextPanel(id)).toBe(false);
   });

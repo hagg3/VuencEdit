@@ -312,16 +312,17 @@ mod imp {
         ) -> i32;
     }
 
-    fn sysctl_u64(name: &str) -> Option<u64> {
+    /// Reads one `sysctlbyname` value of type `T` (the kernel fails with ENOMEM on a size mismatch).
+    fn sysctl<T: Default>(name: &str) -> Option<T> {
         let name = std::ffi::CString::new(name).ok()?;
-        let mut value: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
+        let mut value = T::default();
+        let mut len = std::mem::size_of::<T>();
         // SAFETY: `value`/`len` describe each other's size; `name` is a valid, NUL-terminated
         // C string owned for the duration of the call.
         let rc = unsafe {
             sysctlbyname(
                 name.as_ptr(),
-                &mut value as *mut u64 as *mut core::ffi::c_void,
+                &mut value as *mut T as *mut core::ffi::c_void,
                 &mut len,
                 std::ptr::null_mut(),
                 0,
@@ -335,7 +336,7 @@ mod imp {
         // the closest cheap approximation without a `host_statistics64` vm-stats round trip is
         // "not pinned to the wired set", which sysctl doesn't expose directly either. Report total
         // only; available stays 0 (rendered as "unknown" by the frontend) rather than guessing.
-        SystemMemory { total_bytes: sysctl_u64("hw.memsize").unwrap_or(0), available_bytes: 0 }
+        SystemMemory { total_bytes: sysctl::<u64>("hw.memsize").unwrap_or(0), available_bytes: 0 }
     }
 
     // <sys/sysctl.h> `struct xsw_usage`, the payload of `vm.swapusage`.
@@ -349,43 +350,13 @@ mod imp {
         encrypted: u8,
     }
 
-    fn sysctl_swap() -> Option<XswUsage> {
-        let name = std::ffi::CString::new("vm.swapusage").ok()?;
-        let mut value = XswUsage::default();
-        let mut len = std::mem::size_of::<XswUsage>();
-        // SAFETY: `value`/`len` describe each other's size; `name` is a valid C string.
-        let rc = unsafe {
-            sysctlbyname(
-                name.as_ptr(),
-                &mut value as *mut XswUsage as *mut core::ffi::c_void,
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (rc == 0).then_some(value)
-    }
-
     pub(super) fn platform_state() -> PlatformState {
         let mut state = PlatformState::default();
-        // The level is a 4-byte int; `sysctl_u64` would fail with ENOMEM on the size mismatch.
-        let level = std::ffi::CString::new("kern.memorystatus_vm_pressure_level").unwrap();
-        let mut v: i32 = 0;
-        let mut len = std::mem::size_of::<i32>();
-        // SAFETY: `v`/`len` describe each other's size; `level` is a valid C string.
-        let rc = unsafe {
-            sysctlbyname(
-                level.as_ptr(),
-                &mut v as *mut i32 as *mut core::ffi::c_void,
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && v > 0 {
+        // The level is a 4-byte int, so it must be read as an i32.
+        if let Some(v) = sysctl::<i32>("kern.memorystatus_vm_pressure_level").filter(|&v| v > 0) {
             state.memory_pressure_level = v as u32;
         }
-        if let Some(swap) = sysctl_swap() {
+        if let Some(swap) = sysctl::<XswUsage>("vm.swapusage") {
             state.swap_used_bytes = swap.used;
             state.swap_total_bytes = swap.total;
         }

@@ -4,7 +4,7 @@ import { DEFAULT_SYMMETRY, axisAt, type SymmetryConfig } from "./symmetry";
 import { createSelectionMover } from "./selectionMover";
 import {
   type WorldMeta,
-  decodeEditResult, isNoOpEdit, decodePreviewData, decodeSelectionMask, recordsDroppedMessage,
+  decodeEditResult, isNoOpEdit, WORLD_CHANGED, decodePreviewData, decodeSelectionMask, recordsDroppedMessage,
   type SelectionInfo, type ClipboardInfo, type ExtrudeAxis, type AutosaveInfo, type SignInfo, type CmdInfo, type RecordsInfo,
   type PreviewData, classifyWorldFormat,
   type ShadowMode, type ShadowStyle, asShadowMode, asShadowStyle,
@@ -12,7 +12,7 @@ import {
 import ExportPngModal, { type ExportPngOpts } from "./ExportPngModal";
 import { useRecentWorlds, timeAgo } from "./useRecentWorlds";
 import { useState, useCallback, useEffect, useRef, useMemo, useImperativeHandle, forwardRef, useSyncExternalStore, lazy, Suspense } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -25,6 +25,7 @@ import ExpandModal from "./ExpandModal";
 import GoToModal from "./GoToModal";
 import Sidebar, { type SidebarTab } from "./Sidebar";
 import ToolsWindow from "./windows/ToolsWindow";
+import ScreenTipHost from "./ribbon/ScreenTipHost";
 import HotbarWindow from "./windows/HotbarWindow";
 import LensWindow from "./windows/LensWindow";
 import { lensArmed, lensToggle } from "./lens/lensMode";
@@ -35,7 +36,7 @@ import { computePane3dLive, computePlacement } from "./windows/layoutState";
 import { useHotbar } from "./hotbar/useHotbar";
 import { PickerProvider, usePickerHost } from "./picker/PickerHost";
 import {
-  closeWorld as closeWindowWorld, collapseWin, getWindowState, loadWorld as loadWindowLayout,
+  closeWorld as closeWindowWorld, flushLayout as flushWindowLayout, collapseWin, getWindowState, loadWorld as loadWindowLayout,
   openWin, resetWindows, saveAs as saveWindowLayoutAs, setDefaultOpts as setWindowDefaultOpts,
   setLensFlags, setPassThrough as setWindowPassThrough, setSnap as setWindowSnap, setSwapped,
   subscribe as subscribeWindows, toggleWin,
@@ -120,6 +121,13 @@ type LongOpState = {
 
 /** The error string a cancelled long operation returns — mirrors `LONG_OP_CANCELLED` in lib.rs. */
 const LONG_OP_CANCELLED = "Cancelled";
+
+/** An edit reply's world footprint (`applyEditResult` / `runEdit`). */
+type EditRect = { x: number; y: number; w: number; h: number };
+type EditKind = "edit" | "undo" | "redo";
+/** `runEdit` options for undo/redo: their "nothing to do" refusals aren't errors. */
+const UNDO_OPTS = { kind: "undo", quiet: ["Nothing to undo"] } as const satisfies { kind: EditKind; quiet: readonly string[] };
+const REDO_OPTS = { kind: "redo", quiet: ["Nothing to redo"] } as const satisfies { kind: EditKind; quiet: readonly string[] };
 
 const STATUS_BAR_HEIGHT = 22; // px reserved at the bottom of the window for statusBarEl (14.7: type T.A's 22px minimum)
 /** Relief shading strength sent to `set_view_relief` — percent of the backend's `RELIEF_BASE`.
@@ -613,7 +621,8 @@ function App() {
   const worldRef = useRef<WorldMeta | null>(null);
   useEffect(() => { worldRef.current = world; }, [world]);
   // World generation (29.7): bumped when a world is loaded and when it is closed. Async replies
-  // (describe_selection, edit results) captured under an older generation are dropped.
+  // (describe_selection, the magic wand) captured under an older generation are dropped. Edit
+  // replies check the backend's `world_epoch` instead (`applyEditResult`, 45.3).
   const worldGenRef = useRef(0);
   // Monotonically increments only on full world load; triggers view+selection reset in MapCanvas.
   const [worldEpoch, setWorldEpoch] = useState(0);
@@ -640,17 +649,12 @@ function App() {
   // toggle ticked in the Save menu would otherwise not reach a following ⌘S.
   const backupCompressedRef = useRef(backupCompressed);
   backupCompressedRef.current = backupCompressed;
-  const { recentWorlds, addRecentWorld, removeRecentWorld } = useRecentWorlds();
+  const { recentWorlds, addRecentWorld, removeRecentWorld, clearRecentWorlds } = useRecentWorlds();
   /** Splash "More…" disclosure — collapsed shows SPLASH_RECENT_COLLAPSED of the MAX_RECENT entries. */
   const [showAllRecent, setShowAllRecent] = useState(false);
   const [ribbonCollapsed, setRibbonCollapsed] = useState(() => {
     try { return localStorage.getItem("ribbon_collapsed") === "true"; } catch { return false; }
   });
-  // Opt-in compact command-bar ribbon (UI redesign r3, Stage 14.10) — never the default. Same
-  // "individual useState(() => loadSettings()...)" pattern as every other setting; unlike
-  // `ribbonCollapsed` (a raw localStorage key, per-session UI state) this is a real `AppSettings`
-  // field, so it also flows through `applySettings`.
-  const [ribbonCompact, setRibbonCompact] = useState(() => loadSettings().ribbonCompact);
   // Title-bar chrome (windowChrome.ts): drag regions + the frameless window's own controls. The
   // macOS-only Experiments preview is applied once at startup (it hides the native traffic lights).
   const windowChrome = useWindowChrome();
@@ -658,7 +662,7 @@ function App() {
   // The ribbon body is a fixed height now (the drag-resize handle is gone, collapse remains), so
   // this is derived rather than stored. Everything downstream — the
   // sidebar's `topPx`, the options bar's `top` — reads it.
-  const effectiveRibbonHeight = ribbonHeight(ribbonCollapsed, ribbonCompact);
+  const effectiveRibbonHeight = ribbonHeight(ribbonCollapsed);
   // Drop the retired `ribbon_body_height` key on first run so it doesn't linger forever.
   useEffect(() => { try { localStorage.removeItem("ribbon_body_height"); } catch { /* ignore */ } }, []);
   const [checkForUpdatesOnLaunch, setCheckForUpdatesOnLaunch] = useState(() => loadSettings().checkForUpdatesOnLaunch);
@@ -691,6 +695,8 @@ function App() {
   const registerRibbonTabSetter = useCallback((fn: (t: RibbonTab) => void) => { ribbonTabSetterRef.current = fn; }, []);
   const [undoDepth, setUndoDepth] = useState(0);
   const [redoDepth, setRedoDepth] = useState(0);
+  const [undoTop, setUndoTop] = useState("");
+  const [redoTop, setRedoTop] = useState("");
 
   // Onboarding coach-mark tour (src/tour/) — auto-fires once per TOUR_VERSION on the first world
   // that loads, replayable any time via Help/AppMenu.
@@ -723,7 +729,7 @@ function App() {
   const prevToolRef = useRef<Tool>("pan");
   const [materializeSelection, setMaterializeSelection] = useState<MaterializeSelectionBounds | null>(null);
   const [showMaterializeModal, setShowMaterializeModal] = useState(false);
-  const [goToFrom, setGoToFrom] = useState<{ x: number; y: number } | null>(null); // Go to X, Y dialog (pre-fill = map centre)
+  const [goToFrom, setGoToFrom] = useState<{ x: number; y: number } | null>(null); // Go to X, Y dialog (pre-fill = map center)
   const openGoTo = useCallback(() => { setGoToFrom(mapCanvasRef.current?.viewCenter() ?? { x: 0, y: 0 }); }, []);
   // Tool to re-arm when the Space hold-to-pan key is released (null = not holding).
   const spaceReturnToolRef = useRef<Tool | null>(null);
@@ -816,6 +822,9 @@ function App() {
    */
   const reportError = useCallback((e: unknown) => {
     const msg = String(e);
+    // 45.2: a load or close landed between a split edit's plan and its commit; the backend wrote
+    // nothing, and the user is already looking at the other world.
+    if (msg.includes(WORLD_CHANGED)) return;
     setError(msg);
     pushToast(msg, "error");
   }, [pushToast]);
@@ -834,7 +843,7 @@ function App() {
   const [showAbout, setShowAbout] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  // Tab Settings opens on — reset to General on every plain open, set by ⌘K "Sound Settings…".
+  // Tab Preferences opens on — reset to General on every plain open, set by ⌘K "Sound Preferences…".
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const openSettingsTab = useCallback((t: SettingsTab) => { setSettingsTab(t); setShowSettings(true); }, []);
   const [showWorldInfo, setShowWorldInfo] = useState(false);
@@ -1101,10 +1110,10 @@ function App() {
       const next: AppSettings = { ...s, renderDistance: RD_MIN, memoryBudget: "low", potatoProfileApplied: true };
       applySettings(next);
       saveSettings(next);
-      showToast(`Software rendering detected (${info.renderer}). 3D render distance and memory use were lowered. You can raise them in Settings ▸ 3D View, but 3D will be slow.`);
+      showToast(`Software rendering detected (${info.renderer}). 3D render distance and memory use were lowered. You can raise them in Preferences ▸ 3D View, but 3D will be slow.`);
     } else {
       saveSettings({ potatoProfileApplied: true });
-      showToast(`Software rendering detected (${info.renderer}), so 3D will be slow. Lower the render distance or memory budget in Settings.`);
+      showToast(`Software rendering detected (${info.renderer}), so 3D will be slow. Lower the render distance or memory budget in Preferences.`);
     }
   }, [showToast]);
 
@@ -1135,7 +1144,6 @@ function App() {
     setSaveCompressed(s.defaultSaveCompressed);
     setBackupCompressed(s.backupCompressed);
     setFogEnabled(s.enableFog);
-    setRibbonCompact(s.ribbonCompact);
     setWindowControlsPreview(s.previewWindowControls);
     setCheckForUpdatesOnLaunch(s.checkForUpdatesOnLaunch);
     setUiSounds(s.uiSounds);
@@ -1201,6 +1209,11 @@ function App() {
   const centreOnCam3d = useCallback(() => {
     const cp = cam3dPosRef.current;
     if (cp) mapCanvasRef.current?.centerOn(cp.x, cp.y);
+  }, []);
+  /** 53.5: Move 3D Camera to Map Center — the same teleport the map's right-click item uses. */
+  const moveCam3dToMapCenter = useCallback(() => {
+    const vc = mapCanvasRef.current?.viewCenter();
+    if (vc) flyView3dRef.current?.teleport(vc.x, vc.y);
   }, []);
   const [showWorldBrowser, setShowWorldBrowser] = useState(false);
   const [showEmodWorlds, setShowEmodWorlds] = useState(false);
@@ -1761,39 +1774,30 @@ function App() {
 
   async function handleGenerateTrees(treeTypes: string[], density: number, leafPaints: number[], smartPlacement: boolean) {
     if (!selection) return;
-    try {
-      const result = await invoke<ArrayBuffer>("generate_trees", {
-        x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
-        treeTypes, density, leafPaints, smartPlacement,
-      });
-      await applyEditResult(result);
-    } catch (e) { reportError(e); }
+    await runEdit("generate_trees", {
+      x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
+      treeTypes, density, leafPaints, smartPlacement,
+    });
   }
 
   async function handleExtrude(ignoreAir: boolean) {
     if (!selection) return;
-    try {
-      const result = await invoke<ArrayBuffer>("extrude_selection", {
-        x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
-        zMin: selection.z_min, zMax: selection.z_max,
-        axis: extrudeAxis, count: extrudeCount, ignoreAir,
-      });
-      await applyEditResult(result);
-    } catch (e) { reportError(e); }
+    await runEdit("extrude_selection", {
+      x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
+      zMin: selection.z_min, zMax: selection.z_max,
+      axis: extrudeAxis, count: extrudeCount, ignoreAir,
+    });
   }
 
   // ── Fluid Flow Toolkit ────────────────────────────────────────────────────
 
   async function handleSimulateFlow() {
     if (!selection) return;
-    try {
-      const result = await invoke<ArrayBuffer>("simulate_flow", {
-        x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
-        zMin: selection.z_min, zMax: selection.z_max,
-        includeExistingSources: fluidIncludeExisting, base: fluidBase,
-      });
-      await applyEditResult(result);
-    } catch (e) { reportError(e); }
+    await runEdit("simulate_flow", {
+      x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
+      zMin: selection.z_min, zMax: selection.z_max,
+      includeExistingSources: fluidIncludeExisting, base: fluidBase,
+    });
   }
 
   /** Pool Fill's armed click ("poolfill" tool) — the click picks the basin floor cell; the current
@@ -1803,35 +1807,30 @@ function App() {
     const prev = prevToolRef.current;
     setTool(prev === "poolfill" ? "select" : prev);
     if (!selection) { reportError("Make a selection around the basin first."); return; }
-    try {
-      const result = await invoke<ArrayBuffer>("pool_fill", {
-        x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
-        clickX: wx, clickY: wy, clickZ: zSliceZRef.current,
-        targetZ: poolFillTargetZ, base: fluidBase, paint: 0,
-      });
-      await applyEditResult(result);
-    } catch (e) { reportError(e); }
+    await runEdit("pool_fill", {
+      x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
+      clickX: wx, clickY: wy, clickZ: zSliceZRef.current,
+      targetZ: poolFillTargetZ, base: fluidBase, paint: 0,
+    });
   }
 
   async function handleGenerateWavySurface() {
     if (!selection) return;
-    try {
-      const result = await invoke<ArrayBuffer>("generate_wavy_surface", {
-        x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
-        base: fluidBase, paint: 0,
-        wavelength: wavyWavelength, amplitude: wavyAmplitude, mode: wavyMode,
-      });
-      await applyEditResult(result);
-    } catch (e) { reportError(e); }
+    await runEdit("generate_wavy_surface", {
+      x1: selection.x1, y1: selection.y1, x2: selection.x2, y2: selection.y2,
+      base: fluidBase, paint: 0,
+      wavelength: wavyWavelength, amplitude: wavyAmplitude, mode: wavyMode,
+    });
   }
 
   const applyEditResult = useCallback(async (
-    buf: ArrayBuffer, kind: "edit" | "undo" | "redo" = "edit", opts?: { silent?: boolean; noOutline?: boolean },
-  ) => {
-    // 29.7: a reply for an edit that finished after ⌘W (no world open) must not touch the UI or
-    // bump editEpoch — quit would then prompt and autosave with no world.
-    if (!worldRef.current) return;
+    buf: ArrayBuffer, kind: EditKind = "edit", opts?: { silent?: boolean; noOutline?: boolean },
+  ): Promise<EditRect | null> => {
     const raw = decodeEditResult(buf);
+    // 45.3 (was 29.7's bare `!worldRef.current`): a reply from another world — committed on the old
+    // world before a load or ⌘W swapped it (the backend refuses one that straddles the swap, 45.2) —
+    // must not touch this world's UI or bump editEpoch. Not App's `worldEpoch` state, a view counter.
+    if (!worldRef.current || raw.world_epoch !== worldRef.current.world_epoch) return null;
     // The patch is sampled at `patch.lod` (audit M3), so its *world* footprint is its pixel
     // dimensions times that step — every consumer below that speaks world coordinates uses these.
     const editW = raw.patch.width * raw.patch.lod;
@@ -1865,6 +1864,8 @@ function App() {
     }
     setUndoDepth(raw.undo_depth);
     setRedoDepth(raw.redo_depth);
+    setUndoTop(raw.undo_top);
+    setRedoTop(raw.redo_top);
     setEditEpoch(e => e + 1);
     bumpPerf("editsApplied");
     // H1: a grouped build stamp (part of a gesture) suppresses its own toast — the gesture emits one
@@ -1878,7 +1879,7 @@ function App() {
     // one case where ⌘Z won't get the user's work back.
     if (raw.undo_dropped) {
       pushToast("This edit was too large to undo, so undo history was cleared. " +
-                "Raise the memory budget in Settings ▸ General to keep it.", "error");
+                "Raise the memory budget in Preferences ▸ General to keep it.", "error");
     }
     // Risky-block density warnings (dense doors/flowers packed into one footprint — see
     // RISKY_BLOCK_GROUPS in lib.rs). Advisory only, shown regardless of `silent` since it's a safety
@@ -1897,6 +1898,27 @@ function App() {
     if (dropped) pushToast(dropped, "info");
     return { x: raw.patch.x, y: raw.patch.y, w: editW, h: editH };
   }, [showToast, pushToast, refreshRecords]);
+
+  /**
+   * The one path for an EditResult command (45.3): refuse while a load or save runs → invoke →
+   * `applyEditResult` (which drops another world's reply) → `reportError` (which swallows
+   * `WORLD_CHANGED`) unless the error is in `quiet` ("Nothing to undo"). Returns the edit's world
+   * rect when it applied (a no-op counts), else null: work after the reply runs only on non-null.
+   * Never throws. `applyEditResult` has no other caller (`editReplies.test.ts`).
+   */
+  const runEdit = useCallback(async (
+    cmd: string, args?: InvokeArgs,
+    opts?: { kind?: EditKind; silent?: boolean; noOutline?: boolean; quiet?: readonly string[] },
+  ): Promise<EditRect | null> => {
+    if (fileOpBusyRef.current()) return null;
+    try {
+      const buf = await invoke<ArrayBuffer>(cmd, args);
+      return await applyEditResult(buf, opts?.kind, opts);
+    } catch (e) {
+      if (!opts?.quiet?.includes(String(e))) reportError(e);
+      return null;
+    }
+  }, [applyEditResult, reportError]);
 
   // 22.4: a live sculpt stroke flushes every ~140 ms; each flush used to toast and restart the
   // completion outline. Flushes now apply silently and fold into this record; one toast + one
@@ -1967,6 +1989,8 @@ function App() {
     setTool("pan");
     setUndoDepth(0);
     setRedoDepth(0);
+    setUndoTop("");
+    setRedoTop("");
     setViewMode("topdown");
     setZSliceZ(32);
     setClipboard(null);
@@ -2119,11 +2143,12 @@ function App() {
       const bounds = rawBoundsRef.current;
       return bounds ? { bounds, zMin: zMinRef.current, zMax: zMaxRef.current } : null;
     },
-    move: async (s, d) => {
-      const result = await invoke<ArrayBuffer>("move_selection", {
-        ...s.bounds, zMin: s.zMin, zMax: s.zMax, dx: d.dx, dy: d.dy, dz: d.dz,
-      });
-      await applyEditResult(result);
+    move: async (s, d) => (await runEdit("move_selection", {
+      ...s.bounds, zMin: s.zMin, zMax: s.zMax, dx: d.dx, dy: d.dy, dz: d.dz,
+    })) !== null,
+    limits: () => {
+      const w = worldRef.current;
+      return w ? { maxX: chunkToWorld(w.width_chunks) - 1, maxY: chunkToWorld(w.height_chunks) - 1, maxZ: w.max_z } : null;
     },
     commit: (n) => {
       // Shape-preserving move: move_selection shifted the backend mask's bbox by the delta when one
@@ -2136,8 +2161,7 @@ function App() {
       setZMin(n.zMin);
       setZMax(n.zMax);
     },
-    onError: reportError,
-  }), [applyEditResult, reportError]);
+  }), [runEdit]);
 
   const nudgeSelectionContents = useCallback(
     (dx: number, dy: number) => requestSelectionMove({ dx, dy, dz: 0 }),
@@ -2233,33 +2257,29 @@ function App() {
   }
 
   async function pasteAt(pos: { x: number; y: number }) {
-    try {
-      const result = pasteTerrain
-        ? await invoke<ArrayBuffer>("paste_terrain", {
-            pasteX: pos.x, pasteY: pos.y,
-            elevationOffset: pasteElevationOffset,
-            ignoreAir: pasteIgnoreAir,
-            aboveSurface: pasteTerrainAbove,
-          })
-        : await invoke<ArrayBuffer>("paste_at", {
-            pasteX: pos.x, pasteY: pos.y,
-            elevationOffset: pasteElevationOffset,
-            ignoreAir: pasteIgnoreAir,
-          });
-      // Track last paste direction for repeat-paste trail and `.` shortcut.
-      const prev = lastPastePosRef.current;
-      if (prev) {
-        const delta = { dx: pos.x - prev.x, dy: pos.y - prev.y };
-        lastPasteDeltaRef.current = delta;
-        setLastPasteDelta(delta);
-      }
-      lastPastePosRef.current = pos;
-      if (!persistPaste) setTool("pan");
-      await applyEditResult(result);
-      sfx.play("paste");
-    } catch (e) {
-      reportError(e);
+    const r = pasteTerrain
+      ? await runEdit("paste_terrain", {
+          pasteX: pos.x, pasteY: pos.y,
+          elevationOffset: pasteElevationOffset,
+          ignoreAir: pasteIgnoreAir,
+          aboveSurface: pasteTerrainAbove,
+        })
+      : await runEdit("paste_at", {
+          pasteX: pos.x, pasteY: pos.y,
+          elevationOffset: pasteElevationOffset,
+          ignoreAir: pasteIgnoreAir,
+        });
+    if (!r) return;
+    // Track last paste direction for repeat-paste trail and `.` shortcut.
+    const prev = lastPastePosRef.current;
+    if (prev) {
+      const delta = { dx: pos.x - prev.x, dy: pos.y - prev.y };
+      lastPasteDeltaRef.current = delta;
+      setLastPasteDelta(delta);
     }
+    lastPastePosRef.current = pos;
+    if (!persistPaste) setTool("pan");
+    sfx.play("paste");
   }
 
   // Stable ref so keyboard handler can always call the latest pasteAt closure.
@@ -2358,53 +2378,47 @@ function App() {
     }
     const seed = (t === "noise" || t === "hydro") ? sculptSeedRef.current : 0;
     if (t === "noise" || t === "hydro") sculptSeedRef.current = ((sculptSeedRef.current * 1664525 + 1013904223) >>> 0);
-    try {
-      const result = await invoke<ArrayBuffer>("sculpt_terrain", {
-        points: points ?? null,
-        stampCx: opts.stampCx ?? null,
-        stampCy: opts.stampCy ?? null,
-        stampRadius: opts.stampRadius ?? null,
-        mode: t, strength: sculptStrength, seed,
-        // Only palette tools (Rock) take the armed block; for the rest a non-null value would make
-        // Raise & co. build with Stone instead of the surface block (21.10).
-        blockType: SCULPT_USES_PALETTE(t) ? (fillBlockType || null) : null,
-        paint: SCULPT_USES_PALETTE(t) ? (fillPaint || null) : null,
-        freq: 1 / Math.max(4, noiseFeatureSize),
-        noiseMode,
-        softness: sculptSoftness,
-        profile: sculptProfile,
-        grabDelta: opts.grabDelta ?? null,
-        anchorX: opts.anchor ? opts.anchor[0] : null,
-        anchorY: opts.anchor ? opts.anchor[1] : null,
-        groupId: opts.groupId ?? null,
-        useCap: opts.useCap ?? null, // null → backend default (true); 3D passes false
-        slopeDx: slopeGradeX / 100, slopeDy: slopeGradeY / 100,
-        smearDx: opts.smear ? opts.smear[0] : null,
-        smearDy: opts.smear ? opts.smear[1] : null,
-        // Row 6: server-side selection clip (per-cell mask) — sent alongside the legacy point/
-        // centre filter above; the backend weight-0's cells outside the rect. `stampCenters`/
-        // `strengthF` are the live-batch hooks (frontend controller not wired yet — Step 3).
-        clipRect: (sculptClipToSelection && rawBounds)
-          ? [rawBounds.x1, rawBounds.y1, rawBounds.x2, rawBounds.y2]
-          : null,
-        // Row 6 live brush: batched stamp centres for this flush. The backend applies them
-        // sequentially into one grouped-undo entry and returns a single union patch. When present,
-        // the legacy points/centre path is unused — per-cell clip comes from `clipRect` above.
-        stampCenters: opts.stampCenters ?? null,
-        strengthF: null,
-        rock: (t === "rock" || t === "carve") ? {
-          noisiness: rockNoisiness, noiseRadius: rockNoiseRadius, smoothing: rockSmoothing,
-          meld: rockMeld, flatten: rockFlatten, sink: rockSink, drape: rockDrape, strata: rockStrata,
-        } : null,
-      });
-      // Grouped (live) flushes report once per gesture, not once per flush (22.4).
-      if (opts.groupId != null && (opts.stampCenters || opts.stampCx != null)) {
-        const r = await applyEditResult(result, "edit", { silent: true, noOutline: true });
-        noteSculptFlush(t.charAt(0).toUpperCase() + t.slice(1), opts.stampCenters?.length ?? 1, r);
-      } else {
-        await applyEditResult(result);
-      }
-    } catch (e) { reportError(e); }
+    // Grouped (live) flushes report once per gesture, not once per flush (22.4).
+    const grouped = opts.groupId != null && (opts.stampCenters || opts.stampCx != null);
+    const r = await runEdit("sculpt_terrain", {
+      points: points ?? null,
+      stampCx: opts.stampCx ?? null,
+      stampCy: opts.stampCy ?? null,
+      stampRadius: opts.stampRadius ?? null,
+      mode: t, strength: sculptStrength, seed,
+      // Only palette tools (Rock) take the armed block; for the rest a non-null value would make
+      // Raise & co. build with Stone instead of the surface block (21.10).
+      blockType: SCULPT_USES_PALETTE(t) ? (fillBlockType || null) : null,
+      paint: SCULPT_USES_PALETTE(t) ? (fillPaint || null) : null,
+      freq: 1 / Math.max(4, noiseFeatureSize),
+      noiseMode,
+      softness: sculptSoftness,
+      profile: sculptProfile,
+      grabDelta: opts.grabDelta ?? null,
+      anchorX: opts.anchor ? opts.anchor[0] : null,
+      anchorY: opts.anchor ? opts.anchor[1] : null,
+      groupId: opts.groupId ?? null,
+      useCap: opts.useCap ?? null, // null → backend default (true); 3D passes false
+      slopeDx: slopeGradeX / 100, slopeDy: slopeGradeY / 100,
+      smearDx: opts.smear ? opts.smear[0] : null,
+      smearDy: opts.smear ? opts.smear[1] : null,
+      // Row 6: server-side selection clip (per-cell mask) — sent alongside the legacy point/
+      // centre filter above; the backend weight-0's cells outside the rect. `stampCenters`/
+      // `strengthF` are the live-batch hooks (frontend controller not wired yet — Step 3).
+      clipRect: (sculptClipToSelection && rawBounds)
+        ? [rawBounds.x1, rawBounds.y1, rawBounds.x2, rawBounds.y2]
+        : null,
+      // Row 6 live brush: batched stamp centres for this flush. The backend applies them
+      // sequentially into one grouped-undo entry and returns a single union patch. When present,
+      // the legacy points/centre path is unused — per-cell clip comes from `clipRect` above.
+      stampCenters: opts.stampCenters ?? null,
+      strengthF: null,
+      rock: (t === "rock" || t === "carve") ? {
+        noisiness: rockNoisiness, noiseRadius: rockNoiseRadius, smoothing: rockSmoothing,
+        meld: rockMeld, flatten: rockFlatten, sink: rockSink, drape: rockDrape, strata: rockStrata,
+      } : null,
+    }, grouped ? { silent: true, noOutline: true } : undefined);
+    if (grouped && r) noteSculptFlush(t.charAt(0).toUpperCase() + t.slice(1), opts.stampCenters?.length ?? 1, r);
   }
 
   /** One 3D sculpt stamp (from FlyView3D). Backend generates the disc; the 3D view is not cut by the
@@ -2437,21 +2451,19 @@ function App() {
       } else if (t === "fill") {
         if (pts.length === 0) return;
         const [x, y] = pts[0];
-        const result = await invoke<ArrayBuffer>("fill_surface", {
+        const r = await runEdit("fill_surface", {
           wx: x, wy: y, newType: fillBlockType, newPaint: fillBlockType === 0 ? 0 : fillPaint, maxFill: 50000,
         });
-        await applyEditResult(result);
-        trackRecentBlock(fillBlockType, fillPaint);
+        if (r) trackRecentBlock(fillBlockType, fillPaint);
       } else {
         const blocks = pts.map(([x, y]) => ({ x, y, z: zOverride }));
         const zOffset = drawAbove && zOverride === null ? 1 : 0;
-        const result = await invoke<ArrayBuffer>("paint_blocks", {
+        const r = await runEdit("paint_blocks", {
           blocks, blockType: fillBlockType, paint: fillBlockType === 0 ? 0 : fillPaint, zOffset,
           maskType: maskEnabled ? maskBlockType : null,
           maskPaint: maskEnabled ? maskPaint : null,
         });
-        await applyEditResult(result);
-        trackRecentBlock(fillBlockType, fillPaint);
+        if (r) trackRecentBlock(fillBlockType, fillPaint);
       }
     } catch (e) {
       reportError(e);
@@ -2496,10 +2508,14 @@ function App() {
 
 
   async function handleMagicWand(wx: number, wy: number) {
+    // 45.3: a reply that lands after a load or ⌘W describes the old world's mask; drop it, like
+    // describe_selection's fetch. (A swap mid-wand is refused backend-side with WORLD_CHANGED.)
+    const gen = worldGenRef.current;
     try {
       const rect = await invoke<{ x1: number; y1: number; x2: number; y2: number; truncated: boolean } | null>("magic_wand_select", {
         wx, wy, matchPaint: wandMatchPaint,
       });
+      if (gen !== worldGenRef.current) return;
       if (rect) {
         // magic_wand_select stored the shaped footprint as the backend mask, keyed to this exact
         // rect. Record it BEFORE committing rawBounds so the mask-clearing effect sees a match and
@@ -2547,44 +2563,32 @@ function App() {
       showToast("Scatter needs a selection to place copies into");
       return;
     }
-    try {
-      const result = await invoke<ArrayBuffer>("scatter_paste", {
-        x1: rawBounds.x1, y1: rawBounds.y1, x2: rawBounds.x2, y2: rawBounds.y2,
-        count: scatterCount, seed: Math.floor(Math.random() * 0xFFFFFFFF),
-        elevationOffset: pasteElevationOffset, ignoreAir: pasteIgnoreAir,
-        terrainAbove: pasteTerrain ? pasteTerrainAbove : null,
-      });
-      await applyEditResult(result);
-      sfx.play("paste");
-    } catch (e) { reportError(e); }
+    const r = await runEdit("scatter_paste", {
+      x1: rawBounds.x1, y1: rawBounds.y1, x2: rawBounds.x2, y2: rawBounds.y2,
+      count: scatterCount, seed: Math.floor(Math.random() * 0xFFFFFFFF),
+      elevationOffset: pasteElevationOffset, ignoreAir: pasteIgnoreAir,
+      terrainAbove: pasteTerrain ? pasteTerrainAbove : null,
+    });
+    if (r) sfx.play("paste");
   }
 
   async function handleArrayPaste(pos: { x: number; y: number }) {
-    try {
-      const result = await invoke<ArrayBuffer>("array_paste", {
-        originX: pos.x, originY: pos.y,
-        cols: arrayCols, rows: arrayRows,
-        spacingX: arraySpacingX, spacingY: arraySpacingY,
-        elevationOffset: pasteElevationOffset, ignoreAir: pasteIgnoreAir,
-        terrainAbove: pasteTerrain ? pasteTerrainAbove : null,
-      });
-      await applyEditResult(result);
-      sfx.play("paste");
-      if (!persistPaste) setTool("pan");
-    } catch (e) { reportError(e); }
+    const r = await runEdit("array_paste", {
+      originX: pos.x, originY: pos.y,
+      cols: arrayCols, rows: arrayRows,
+      spacingX: arraySpacingX, spacingY: arraySpacingY,
+      elevationOffset: pasteElevationOffset, ignoreAir: pasteIgnoreAir,
+      terrainAbove: pasteTerrain ? pasteTerrainAbove : null,
+    });
+    if (!r) return;
+    sfx.play("paste");
+    if (!persistPaste) setTool("pan");
   }
 
   /** A Lens draw stroke (20.4): every cell in one `paint_blocks` call, so one undo step. */
   async function handleDrawElevation(blocks: { x: number; y: number; z: number }[]) {
     if (blocks.length === 0) return;
-    try {
-      const result = await invoke<ArrayBuffer>("paint_blocks", {
-        blocks, blockType: fillBlockType, paint: fillPaint, zOffset: 0,
-      });
-      await applyEditResult(result);
-    } catch (e) {
-      reportError(e);
-    }
+    await runEdit("paint_blocks", { blocks, blockType: fillBlockType, paint: fillPaint, zOffset: 0 });
   }
 
   // ---- 3D pane picking -----------------------------------------------------------------------
@@ -2624,10 +2628,6 @@ function App() {
     setZMin(Math.min(first.z, z));
     setZMax(Math.max(first.z, z));
     setPick3dFirst(null);
-    // Surface the Selection tab so the just-made 3D selection's stats/actions are immediately in reach.
-    // The Ribbon's own auto-tab effect only fires on a null→non-null rawBounds transition, so it misses
-    // the common case of refining an already-existing selection from the 3D pane — push it explicitly.
-    ribbonTabSetterRef.current?.("selection");
   }
 
   /** Flood Fill from the 3D pane: the picked voxel is a solid face; the air cell against the clicked
@@ -2636,14 +2636,11 @@ function App() {
    *  bound. One `flood_fill_3d` → `with_edit` call, so it's one undo. */
   async function handlePick3dFloodFill(x: number, y: number, z: number, nx: number, ny: number, nz: number) {
     const ax = x + nx, ay = y + ny, az = z + nz; // air cell against the clicked face = start cell
-    try {
-      const result = await invoke<ArrayBuffer>("flood_fill_3d", {
-        startX: ax, startY: ay, startZ: az,
-        blockType: fillBlockType, paint: fillPaint, limit: floodFillLimit,
-      });
-      await applyEditResult(result);
-      trackRecentBlock(fillBlockType, fillPaint);
-    } catch (e) { reportError(e); }
+    const r = await runEdit("flood_fill_3d", {
+      startX: ax, startY: ay, startZ: az,
+      blockType: fillBlockType, paint: fillPaint, limit: floodFillLimit,
+    });
+    if (r) trackRecentBlock(fillBlockType, fillPaint);
   }
 
   /** Break: clear the picked voxel. Goes through paint_blocks → with_edit, so undo/redo and the
@@ -2652,10 +2649,8 @@ function App() {
    *  coalesces them into a single undo entry (`with_edit_grouped`) — and the per-stamp toast here is
    *  suppressed in favour of one summary toast on release (see handleBuildGestureEnd). */
   async function handlePick3dBreak(x: number, y: number, z: number, group?: number) {
-    try {
-      const result = await invoke<ArrayBuffer>("paint_blocks", { blocks: [{ x, y, z }], blockType: 0, paint: 0, zOffset: 0, group });
-      await applyEditResult(result, "edit", { silent: group !== undefined });
-    } catch (e) { reportError(e); }
+    await runEdit("paint_blocks", { blocks: [{ x, y, z }], blockType: 0, paint: 0, zOffset: 0, group },
+      { silent: group !== undefined });
   }
 
   /** Place the armed block (shared with the 2D fill block/hotbar) in the empty voxel against the
@@ -2664,13 +2659,9 @@ function App() {
   async function handlePick3dPlace(x: number, y: number, z: number, yaw: number, group?: number) {
     if (fillBlockType === 0) return; // "Air" as the armed block would be a no-op place
     const blockType = autoOrient3d ? orientBlockToFacing(fillBlockType, yaw) : fillBlockType;
-    try {
-      const result = await invoke<ArrayBuffer>("paint_blocks", {
-        blocks: [{ x, y, z }], blockType, paint: fillPaint, zOffset: 0, group,
-      });
-      await applyEditResult(result, "edit", { silent: group !== undefined });
-      trackRecentBlock(fillBlockType, fillPaint);
-    } catch (e) { reportError(e); }
+    const r = await runEdit("paint_blocks", { blocks: [{ x, y, z }], blockType, paint: fillPaint, zOffset: 0, group },
+      { silent: group !== undefined });
+    if (r) trackRecentBlock(fillBlockType, fillPaint);
   }
 
   /** H1: one build gesture (a plain click or a multi-stamp sweep) just ended with ≥1 stamp — replaces
@@ -2684,23 +2675,17 @@ function App() {
    *  handlePick3dBreak/Place above, generalized to a cell list. */
   async function handlePick3dBreakBatch(cells: [number, number, number][]) {
     if (cells.length === 0) return;
-    try {
-      const result = await invoke<ArrayBuffer>("paint_blocks", {
-        blocks: cells.map(([x, y, z]) => ({ x, y, z })), blockType: 0, paint: 0, zOffset: 0,
-      });
-      await applyEditResult(result);
-    } catch (e) { reportError(e); }
+    await runEdit("paint_blocks", {
+      blocks: cells.map(([x, y, z]) => ({ x, y, z })), blockType: 0, paint: 0, zOffset: 0,
+    });
   }
   async function handlePick3dPlaceBatch(cells: [number, number, number][], yaw: number) {
     if (cells.length === 0 || fillBlockType === 0) return;
     const blockType = autoOrient3d ? orientBlockToFacing(fillBlockType, yaw) : fillBlockType;
-    try {
-      const result = await invoke<ArrayBuffer>("paint_blocks", {
-        blocks: cells.map(([x, y, z]) => ({ x, y, z })), blockType, paint: fillPaint, zOffset: 0,
-      });
-      await applyEditResult(result);
-      trackRecentBlock(fillBlockType, fillPaint);
-    } catch (e) { reportError(e); }
+    const r = await runEdit("paint_blocks", {
+      blocks: cells.map(([x, y, z]) => ({ x, y, z })), blockType, paint: fillPaint, zOffset: 0,
+    });
+    if (r) trackRecentBlock(fillBlockType, fillPaint);
   }
 
   /** B2 face-fill bucket: flood-fills the coplanar same-type run behind a clicked wall face, then
@@ -2714,13 +2699,10 @@ function App() {
     if (mode === "place" && fillBlockType === 0) return; // Air armed = no-op, matches other place handlers
     const blockType = mode === "break" ? 0 : (autoOrient3d && yaw != null ? orientBlockToFacing(fillBlockType, yaw) : fillBlockType);
     const paint = mode === "break" ? 0 : fillPaint;
-    try {
-      const result = await invoke<ArrayBuffer>("fill_connected_face", {
-        x, y, z, nx, ny, nz, matchPaint: wandMatchPaint, blockType, paint,
-      });
-      await applyEditResult(result);
-      if (mode === "place") trackRecentBlock(fillBlockType, fillPaint);
-    } catch (e) { reportError(e); }
+    const r = await runEdit("fill_connected_face", {
+      x, y, z, nx, ny, nz, matchPaint: wandMatchPaint, blockType, paint,
+    });
+    if (r && mode === "place") trackRecentBlock(fillBlockType, fillPaint);
   }
 
   /** Middle-click in the 3D pane's build mode: mirrors the 2D eyedropper. Picks the exact block
@@ -2735,37 +2717,19 @@ function App() {
   }
 
   const handleUndo = useCallback(async () => {
-    try {
-      const result = await invoke<ArrayBuffer>("undo_edit");
-      await applyEditResult(result, "undo");
-      sfx.play("undo");
-    } catch (e) {
-      if (e !== "Nothing to undo") reportError(e);
-    }
-  }, [applyEditResult, reportError]);
+    if (await runEdit("undo_edit", undefined, UNDO_OPTS)) sfx.play("undo");
+  }, [runEdit]);
 
   // Esc on a live sculpt stroke (2D or 3D): revert that stroke only. `onlyGroup` makes the backend
   // refuse when the stroke pushed no undo entry (every flush changed nothing), instead of popping
   // the unrelated edit underneath (21.9, audit S2).
   const handleCancelStroke = useCallback(async (groupId: number) => {
-    try {
-      const result = await invoke<ArrayBuffer>("undo_edit", { onlyGroup: groupId });
-      await applyEditResult(result, "undo");
-      sfx.play("undo");
-    } catch (e) {
-      if (e !== "Nothing to undo") reportError(e);
-    }
-  }, [applyEditResult, reportError]);
+    if (await runEdit("undo_edit", { onlyGroup: groupId }, UNDO_OPTS)) sfx.play("undo");
+  }, [runEdit]);
 
   const handleRedo = useCallback(async () => {
-    try {
-      const result = await invoke<ArrayBuffer>("redo_edit");
-      await applyEditResult(result, "redo");
-      sfx.play("undo");
-    } catch (e) {
-      if (e !== "Nothing to redo") reportError(e);
-    }
-  }, [applyEditResult, reportError]);
+    if (await runEdit("redo_edit", undefined, REDO_OPTS)) sfx.play("undo");
+  }, [runEdit]);
 
   // Returns whether the save actually landed — callers that update other state on the assumption
   // the file now exists at `path` (Save As's `setSourcePath`) must check this instead of assuming
@@ -3049,6 +3013,7 @@ function App() {
         }
         if (!(await ensureSavedOrDiscarded())) return;
       }
+      flushWindowLayout();
       await destroyWindowAndQuit(win, (armed) => invoke("set_quit_guard", { armed }));
     } finally {
       quitBusyRef.current = false;
@@ -3165,7 +3130,7 @@ function App() {
   // When one is up it owns the keyboard, so editor shortcuts must not fire underneath it.
   const confirmOpen = useConfirmOpen();
   const anyModalOpen =
-    showAbout || showSettings || showWorldInfo || showWorldBrowser || showEmodWorlds || showUploadModal ||
+    showAbout || (showSettings && !world) || showWorldInfo || showWorldBrowser || showEmodWorlds || showUploadModal ||
     showNewWorld || showExpandModal || !!recoveryInfo || prefabNameModal ||
     tourOpen || confirmOpen || showDiagnostics || showMaterializeModal || !!goToFrom || !!longOp;
   const anyModalOpenRef = useRef(false);
@@ -3223,11 +3188,13 @@ function App() {
       binding: menuBinding,
       run: (id) => runMenuCommandRef.current(id),
       openRecent: (path) => { void openRecentRef.current(path); },
+      clearRecent: clearRecentWorlds,
     });
     nativeMenuRef.current = menu;
     return () => { menu.dispose(); if (nativeMenuRef.current === menu) nativeMenuRef.current = null; };
-  }, [menuBinding]);
-  const menuBlock: MenuBlock = loading ? "loading" : anyModalOpen ? "modal" : showHelp ? "help" : "none";
+  }, [menuBinding, clearRecentWorlds]);
+  // A save blocks the menu like a load (45.3), matching the keydown gate's `fileOpBusy()` above.
+  const menuBlock: MenuBlock = loading || saving ? "loading" : anyModalOpen ? "modal" : showHelp ? "help" : "none";
   useEffect(() => { menuBlockRef.current = menuBlock; nativeMenuRef.current?.sync(); }, [menuBlock]);
   useEffect(() => { nativeMenuRef.current?.setRecent(recentWorlds); }, [recentWorlds]);
 
@@ -3326,8 +3293,9 @@ function App() {
       }
       // A modal dialog is open — let it own the keyboard (its own Escape/Enter handling applies).
       if (anyModalOpenRef.current) return;
-      // C-07: no editing shortcuts while a load is parsing (they'd edit the world being replaced).
-      if (loadingRef.current) return;
+      // C-07: no editing shortcuts while a load is parsing (they'd edit the world being replaced),
+      // nor while a save runs (45.3: a load or save is modal for keys too, as it is for the pointer).
+      if (fileOpBusyRef.current()) return;
       const typing = isTypingTarget(e.target);
       // Tab swaps map ⇄ 3D (Stage 14.4) — but Tab is also keyboard focus traversal (the Popover/
       // Segmented keyboard model depends on it), so it swaps ONLY when focus is on the page body,
@@ -3745,17 +3713,14 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
 
   async function deleteBlocks() {
     if (!rawBounds) return;
-    try {
-      const result = filterBlockType !== null
-        ? await invoke<ArrayBuffer>("replace_blocks", {
-            ...rawBounds, zMin, zMax,
-            newBlockType: 0, newPaint: 0,
-            filterBlockType, filterPaint, filterInvert,
-          })
-        : await invoke<ArrayBuffer>("delete_blocks", { ...rawBounds, zMin, zMax });
-      await applyEditResult(result);
-    } catch (e) {
-      reportError(e);
+    if (filterBlockType !== null) {
+      await runEdit("replace_blocks", {
+        ...rawBounds, zMin, zMax,
+        newBlockType: 0, newPaint: 0,
+        filterBlockType, filterPaint, filterInvert,
+      });
+    } else {
+      await runEdit("delete_blocks", { ...rawBounds, zMin, zMax });
     }
   }
 
@@ -3763,11 +3728,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
    *  back to the land the world's generator makes there, as one undoable edit. */
   async function resetLand() {
     if (!rawBounds) return;
-    try {
-      await applyEditResult(await invoke<ArrayBuffer>("reset_land", { ...rawBounds }));
-    } catch (e) {
-      reportError(e);
-    }
+    await runEdit("reset_land", { ...rawBounds });
   }
 
   // Stable ref so the keyboard handler (which reads rawBounds via rawBoundsRef, not state) can
@@ -3790,34 +3751,24 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
 
   async function fillSelection() {
     if (!rawBounds) return;
-    try {
-      const result = await invoke<ArrayBuffer>("replace_blocks", {
-        ...rawBounds, zMin, zMax,
-        newBlockType: fillBlockType,
-        newPaint: fillBlockType === 0 ? 0 : fillPaint,
-        filterBlockType,
-        filterPaint,
-        filterInvert,
-      });
-      await applyEditResult(result);
-    } catch (e) {
-      reportError(e);
-    }
+    await runEdit("replace_blocks", {
+      ...rawBounds, zMin, zMax,
+      newBlockType: fillBlockType,
+      newPaint: fillBlockType === 0 ? 0 : fillPaint,
+      filterBlockType,
+      filterPaint,
+      filterInvert,
+    });
   }
 
   async function applyGradientFill() {
     if (!rawBounds) return;
-    try {
-      const result = await invoke<ArrayBuffer>("gradient_fill", {
-        ...rawBounds, zMin, zMax,
-        bt1: fillBlockType, paint1: fillBlockType === 0 ? 0 : fillPaint,
-        bt2: gradientToBlock, paint2: gradientToBlock === 0 ? 0 : gradientToPaint,
-        axis: gradientAxis, includeAir: gradientIncludeAir,
-      });
-      await applyEditResult(result);
-    } catch (e) {
-      reportError(e);
-    }
+    await runEdit("gradient_fill", {
+      ...rawBounds, zMin, zMax,
+      bt1: fillBlockType, paint1: fillBlockType === 0 ? 0 : fillPaint,
+      bt2: gradientToBlock, paint2: gradientToBlock === 0 ? 0 : gradientToPaint,
+      axis: gradientAxis, includeAir: gradientIncludeAir,
+    });
   }
 
   function handleZMin(raw: string) {
@@ -3895,6 +3846,8 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
     setClipboard(null);
     setUndoDepth(0);
     setRedoDepth(0);
+    setUndoTop("");
+    setRedoTop("");
     setTool("pan");
     setSpawnPos(null);
     setPlayerPos(null);
@@ -3979,6 +3932,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
       tileBudgetBytes={MEMORY_PRESETS[memoryBudget].tileBudgetBytes}
       drawConfig={{ brushSize, brushShape, fillMode: drawFilled ? "fill" : "outline", sculptRadius, sculptSoftness, sculptProfile, sculptAccumulate, sprayDensity, strokeStabilizer }}
       onDrawStroke={handleDrawStroke}
+      onNotice={showToast}
       onSculptStroke={handleSculptStroke}
       onCancelStroke={handleCancelStroke}
       drawZOverride={viewMode === "zslice" ? zSliceZ : null}
@@ -4252,6 +4206,17 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
               texturePack={texturePackInfo}
             />
             </PanelBoundary>
+            {showSettings && (
+          <PanelBoundary slot={2} label="Preferences" onClose={() => setShowSettings(false)}><SettingsModal
+            windowed
+            onClose={() => { setShowSettings(false); setSettingsTab("general"); }}
+            onSave={applySettings}
+            onResetWindows={resetWindows}
+            lensFlags={{ pasteOn: winKey[6] === "1", selOn: winKey[7] === "1" }}
+            onLensFlags={setLensFlags}
+            initialTab={settingsTab}
+          /></PanelBoundary>
+        )}
             <PanelBoundary label="Lens" slot={1} onClose={onToggleLensWindow}>
             <LensWindow
               tool={tool}
@@ -4429,6 +4394,11 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           onOpenMaterializeModal={() => setShowMaterializeModal(true)}
           undoDepth={undoDepth}
           redoDepth={redoDepth}
+          cam3dAvailable={pane3dLive && hasCam3dPos}
+          centerMapOnCam3d={centreOnCam3d}
+          moveCam3dToMapCenter={moveCam3dToMapCenter}
+          undoTop={undoTop}
+          redoTop={redoTop}
           handleUndo={handleUndo}
           handleRedo={handleRedo}
           brushSize={brushSize}
@@ -4720,8 +4690,6 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
             setTool(t => (t === "paste" ? "pan" : t));
           }}
           onCollapse={(v) => { setRibbonCollapsed(v); try { localStorage.setItem("ribbon_collapsed", String(v)); } catch {} }}
-          compact={ribbonCompact}
-          onToggleCompact={(v) => { setRibbonCompact(v); saveSettings({ ribbonCompact: v }); }}
         />
         </ErrorBoundary>
 
@@ -4847,16 +4815,6 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
         {recoveryInfo && (
           <PanelBoundary kind="dialog" label="Recovery" onClose={() => dismissRecovery()}><RecoveryModal info={recoveryInfo} recovering={recovering} onRecover={recoverAutosave} onDiscard={discardRecovery} onDismiss={dismissRecovery} onOpenBase={openRecoveryBase} /></PanelBoundary>
         )}
-        {showSettings && (
-          <PanelBoundary kind="dialog" label="Settings" onClose={() => setShowSettings(false)}><SettingsModal
-            onClose={() => { setShowSettings(false); setSettingsTab("general"); }}
-            onSave={applySettings}
-            onResetWindows={resetWindows}
-            lensFlags={{ pasteOn: winKey[6] === "1", selOn: winKey[7] === "1" }}
-            onLensFlags={setLensFlags}
-            initialTab={settingsTab}
-          /></PanelBoundary>
-        )}
 
         {showWorldBrowser && (
           <PanelBoundary kind="dialog" label="World browser" onClose={() => setShowWorldBrowser(false)}><WorldBrowserModal
@@ -4883,6 +4841,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           /></PanelBoundary>
         )}
         <ConfirmHost />
+        <ScreenTipHost />
 
         {goToFrom && world && (
           <PanelBoundary kind="dialog" label="Go to X, Y" onClose={() => setGoToFrom(null)}><GoToModal
@@ -4923,10 +4882,9 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
             actions with no registry entry (Paste Here locks a position before arming paste, the
             3D-camera items) just omit the hint rather than inventing one. */}
         {ctxMenu && (() => {
-          // Labels and shortcut hints come from the registry (U-04); only the "…Here" actions
-          // override the label, since they act at the click point, not on the selection.
+          // Labels come from the registry (U-04); only the "…Here" actions override the label, since they
+          // act at the click point, not on the selection. No shortcut glyphs (53.5): the menu bar owns them.
           const lbl = (id: CommandId) => meta(id).label;
-          const chord = (id: CommandId) => { const c = meta(id).keys?.[0]; return c ? formatChord(c) : undefined; };
           const items: ContextMenuItem[] = [];
           items.push({
             id: "spawn", label: `${lbl("home.setpoint.home")} Here`, icon: "home",
@@ -4947,12 +4905,14 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           });
           if (rawBounds) items.push({
             id: "zoomSel", label: lbl("view.zoom.selection"), icon: "zoomSel",
-            shortcut: chord("view.zoom.selection"),
             onClick: () => mapCanvasRef.current?.zoomToBox(rawBounds.x1, rawBounds.y1, rawBounds.x2, rawBounds.y2),
           });
           if (rawBounds) items.push({
-            id: "copy", label: lbl("home.clipboard.copy"), icon: "copy", separatorBefore: true,
-            shortcut: chord("home.clipboard.copy"),
+            id: "cut", label: lbl("home.clipboard.cut"), icon: "cut", separatorBefore: true,
+            onClick: () => { void cutSelectionRef.current(); },
+          });
+          if (rawBounds) items.push({
+            id: "copy", label: lbl("home.clipboard.copy"), icon: "copy",
             onClick: () => copySelection(),
           });
           if (clipboard) items.push({
@@ -4965,17 +4925,14 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
           });
           if (rawBounds) items.push({
             id: "delete", label: lbl("home.selection.delete"), icon: "delete",
-            shortcut: chord("home.selection.delete"),
             onClick: () => deleteBlocks(),
           });
           if (world) items.push({
             id: "selectAll", label: lbl("selection.modify.selectAll"), icon: "selectAll",
-            shortcut: chord("selection.modify.selectAll"),
             onClick: () => world && setRawBounds({ x1: 0, y1: 0, x2: chunkToWorld(world.width_chunks) - 1, y2: chunkToWorld(world.height_chunks) - 1 }),
           });
           if (rawBounds) items.push({
             id: "clear", label: lbl("home.selection.clear"), icon: "clear",
-            shortcut: chord("home.selection.clear"),
             onClick: () => setRawBounds(null),
           });
           if (pane3dLive) {
@@ -4984,19 +4941,17 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
               onClick: () => flyView3dRef.current?.teleport(ctxMenu.wx, ctxMenu.wy),
             });
             if (hasCam3dPos) items.push({
-              id: "centerOn3d", label: "Centre Map on 3D Camera",
+              id: "centerOn3d", label: "Center Map on 3D Camera",
               onClick: () => { const cp = cam3dPosRef.current; if (cp) mapCanvasRef.current?.centerOn(cp.x, cp.y); },
             });
           }
           items.push({
             id: "toolSelect", label: lbl("home.navigation.select"), icon: "select", separatorBefore: true,
             active: tool === "select",
-            shortcut: chord("home.navigation.select"),
             onClick: () => setTool("select"),
           });
           items.push({
             id: "toolPen", label: lbl("draw.tools.pen"), icon: "pen", active: tool === "pen",
-            shortcut: chord("draw.tools.pen"),
             onClick: () => setTool("pen"),
           });
           items.push({
@@ -5166,12 +5121,12 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
 
           <SplashCommand icon="new" label="New World" onClick={() => setShowNewWorld(true)} disabled={loading} />
           <SplashCommand icon="open" label={loading ? "Loading…" : "Open World…"} onClick={openFile} disabled={loading} />
-          <SplashCommand icon="download" label="Browse Worlds…" onClick={() => setShowWorldBrowser(true)} disabled={loading} />
+          <SplashCommand icon="download" label="Download from Server…" onClick={() => setShowWorldBrowser(true)} disabled={loading} />
           <SplashCommand icon="world" label="Eden CE Worlds" onClick={() => setSplashPane("emod")} disabled={loading} />
 
           <div style={{ height: 1, background: BORDER.hairline, margin: `${SPACE.md}px ${SPACE.lg}px` }} />
 
-          <SplashCommand icon="settings" label="Settings…" onClick={() => setShowSettings(true)} />
+          <SplashCommand icon="settings" label="Preferences…" onClick={() => setShowSettings(true)} />
           <SplashCommand icon="about" label="About VuencEdit…" onClick={() => setShowAbout(true)} />
 
           {error && (
@@ -5282,7 +5237,7 @@ const handleSelectionChange = useCallback((bounds: SelectionBounds | null) => {
         <PanelBoundary kind="dialog" label="Recovery" onClose={() => dismissRecovery()}><RecoveryModal info={recoveryInfo} recovering={recovering} onRecover={recoverAutosave} onDiscard={discardRecovery} onDismiss={dismissRecovery} onOpenBase={openRecoveryBase} /></PanelBoundary>
       )}
       {showSettings && (
-        <PanelBoundary kind="dialog" label="Settings" onClose={() => setShowSettings(false)}><SettingsModal
+        <PanelBoundary kind="dialog" label="Preferences" onClose={() => setShowSettings(false)}><SettingsModal
           onClose={() => setShowSettings(false)}
           onSave={applySettings}
         /></PanelBoundary>

@@ -143,7 +143,7 @@ export default function TopBar({
         {show3d && <Tab id="3d" label="3D" accent={CTX_ACCENT["3d"]} contextual />}
         {p.rawBounds && <Tab key={`sel-${selFlash}`} id="selection" label="Selection" accent={CTX_ACCENT.selection} contextual flash={selFlash > 0} />}
         {p.clipboard && (
-          <Tab key={`clip-${clipFlash}`} id="paste" label="Clipboard" accent={CTX_ACCENT.clipboard} contextual flash={clipFlash > 0}
+          <Tab key={`clip-${clipFlash}`} id="paste" label="Paste" accent={CTX_ACCENT.clipboard} contextual flash={clipFlash > 0}
             onActivate={() => p.setTool("paste")} />
         )}
       </div>

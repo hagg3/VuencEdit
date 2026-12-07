@@ -102,7 +102,7 @@ pub(crate) fn with_column<R>(world: &LoadedWorld, cx: i32, cy: i32, f: impl FnOn
             s.buf[b * BAND..(b + 1) * BAND].fill(0);
         }
         s.mask = mask;
-        let top = if mask == 0 { 0 } else { 15 - mask.leading_zeros() as usize };
+        let top = crate::world_arena::top_band(mask);
         Some(f(&ColumnView { world, cx, cy, bytes: &s.buf[..end - addr], top_band: top.min(bands.saturating_sub(1)) }))
     })
 }

@@ -46,6 +46,7 @@ fn lamp_build_now(index: &LampIndex, world: &LoadedWorld) {
     index.build_now(world, &world_chunk_coords(world));
 }
 mod geometry;
+mod ids;
 mod journal;
 mod mem;
 #[cfg(test)]
@@ -73,6 +74,7 @@ use worldgen::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use memmap2::{Mmap, MmapMut, MmapOptions};
 use serde::Serialize;
+use crate::ids::{BlockId, PaintId, SculptMode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::borrow::Cow;
@@ -320,13 +322,6 @@ fn release_autosave_owner(base: &std::path::Path) {
     if read_owner_pid(&owner) == Some(std::process::id()) { let _ = fs::remove_file(owner); }
 }
 
-/// Copies `src` to `dst` for the load-time private-temp-copy staging and `.bak` creation (audit
-/// H4). On macOS, tries an APFS `clonefile(2)` first — a copy-on-write clone that's O(1) in time
-/// and consumes no extra disk space until the copy diverges — instead of `std::fs::copy`'s real
-/// byte-for-byte `fcopyfile`, which costs a full read+write of the world on every open and every
-/// save's `.bak`. Falls back to a real copy on any clone failure (different volume — `temp_dir()`
-/// isn't guaranteed to share a volume with the source — unsupported filesystem, or `dst` already
-/// existing), so behaviour is identical to a plain copy everywhere clonefile isn't available.
 /// How a staging copy was made: an APFS clone costs no disk and no time; a real copy costs the
 /// file's size (the native `.emod` open's notice turns on this, 37.N2c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1044,7 +1039,7 @@ pub(crate) struct UndoEntry {
     /// logical unit (a sculpt stroke = many timer-stamp edits). `None` = a standalone edit
     /// (every command except grouped sculpt stamps). Not a delta-merge — the chunk deltas stay
     /// separate; only undo/redo coalescing and the group count key off this. See
-    /// `count_undo_groups`, `with_edit_grouped`, `undo_edit_inner`/`redo_edit_inner`.
+    /// `count_undo_groups`, `with_edit_grouped`, `step_history`.
     pub(crate) group: Option<u64>,
     /// Total byte cost of `chunks` **and** `records`, computed once here so `push_undo`'s budget
     /// accounting is O(1) per push instead of re-summing every chunk in the stack on every push
@@ -1060,7 +1055,7 @@ pub(crate) struct UndoEntry {
 impl UndoEntry {
     /// The single place a set of snapshots becomes a *stored* undo entry — and therefore the one
     /// choke point where `Full` deltas are deflated (audit C1 step 2). Both callers
-    /// (`with_edit_inner`, and `undo_edit_inner`/`redo_edit_inner` with their inverses) run every
+    /// (`with_edit_inner`, and `step_history` with their inverses) run every
     /// consumer that needs the raw bytes — `LampIndex::apply_delta`, `DirtyState::mark_chunks` —
     /// *before* reaching here, so nothing downstream has to know about `FullZ`. Test-only since
     /// 27.8a-1: production goes through `with_records`.
@@ -1237,7 +1232,7 @@ struct PaintBlock {
 /// ⚠️ It is a cache of "world height + residual" and is stale the instant the world changes under
 /// it by anything that isn't this stroke. Invalidation (clear to `None`) is owned by four choke
 /// points and MUST stay exhaustive: `with_edit_inner` on any group mismatch (incl. `None` — every
-/// non-sculpt edit), `undo_edit_inner`/`redo_edit_inner`, `load_world`'s swap, and `close_world`.
+/// non-sculpt edit), `step_history`, `load_world`'s swap, and `close_world`.
 /// Keyed by a monotonic `group_id` that can never be reused, so an abandoned session (stroke
 /// released with no further calls) is safe to leave until the next non-matching edit reaps it.
 ///
@@ -1341,36 +1336,57 @@ fn dirty_spans<'a>(world: &'a LoadedWorld, dirty: &DirtyMap) -> Vec<(u64, i32, i
     out
 }
 
-/// Chunk-level (and header) dirty tracking for incremental autosave/save (audit C2). Four
-/// independent "since X" sets exist because the journal, the on-disk file, the autosave base image
-/// and the load each advance on their own cadence and get cleared at different times — a chunk can
-/// be flushed to the journal (clearing `since_journal`) while still owing a write to
-/// `disk_image.path` (`since_disk` untouched) and still counting toward journal-compaction
-/// accounting (`since_base`, reset when a save re-bases a *Source* autosave lineage, 18.9) and
-/// toward a *Clone* lineage's (`since_load`, monotone for the session — see `AutosaveBase`).
-/// `header_*` mirror the four sets for header bytes 0..192, which have no `(cx,cy)` of their own —
-/// `set_spawn_pos`/`rename_world` write header fields directly and bypass
-/// `with_edit`, so they mark this explicitly rather than going through `mark_chunks`.
-///
-/// Each set is band-granular (18.13): a chunk maps to the `BandMask` of bands that changed, and a
-/// merge ORs the masks, so a one-block edit owes the journal/WAL/file one 8 KB band, not the chunk.
+/// The four horizons a `DirtyState` tracks "changed since". They advance on their own cadence and
+/// are discharged at different times — a chunk can be flushed to the journal (clearing `Journal`)
+/// while still owing a write to `disk_image.path` (`Disk` untouched), still counting toward
+/// journal-compaction accounting (`Base`, reset when a save re-bases a *Source* autosave lineage,
+/// 18.9) and toward a *Clone* lineage's (`Load`, monotone for the session — see `AutosaveBase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Horizon { Journal, Disk, Base, Load }
+
+impl Horizon {
+    /// Every horizon: what an edit, a header write or a trailer change marks.
+    pub(crate) const ALL: [Horizon; 4] = [Horizon::Journal, Horizon::Disk, Horizon::Base, Horizon::Load];
+    /// What adopting sidecars on load marks (plan §6.2): owed to the journal, the file and the
+    /// autosave base, but **not** `Load` — the world isn't "unsaved" for that alone, and a *Clone*
+    /// lineage compares the trailer against the temp's own tail (`tail_rewritten`) instead.
+    pub(crate) const ADOPTED: [Horizon; 3] = [Horizon::Journal, Horizon::Disk, Horizon::Base];
+}
+
+/// What one `Horizon` is owed, i.e. what changed since it: chunk bands, header bytes 0..192, and the trailer.
+#[derive(Default)]
+pub(crate) struct Owed {
+    /// Band-granular (18.13): a chunk maps to the `BandMask` of bands that changed, and a merge
+    /// ORs the masks, so a one-block edit owes the journal/WAL/file one 8 KB band, not the chunk.
+    chunks: DirtyMap,
+    /// Header bytes 0..192 have no `(cx,cy)` of their own — `set_spawn_pos`/`rename_world` write
+    /// header fields directly and bypass `with_edit`, so they mark this via `mark_header`.
+    header: bool,
+    /// The trailer (signs + command blocks) changed (27.0b). Set, cleared and seq-gated exactly
+    /// like `header`; the trailer bytes themselves always come from `LoadedWorld::file_image`, so
+    /// this only says *whether* a writer owes the tail.
+    trailer: bool,
+}
+
+impl Owed {
+    /// Nothing is owed to this horizon.
+    pub(crate) fn is_clean(&self) -> bool { self.chunks.is_empty() && !self.header && !self.trailer }
+
+    /// A writer caught this horizon up (chunks, header and trailer together). Callers gate it on
+    /// `DirtyState::seq` — see that field.
+    pub(crate) fn discharge(&mut self) {
+        self.chunks.clear();
+        self.header = false;
+        self.trailer = false;
+    }
+}
+
+/// Chunk-level (and header/trailer) dirty tracking for incremental autosave/save (audit C2): one
+/// `Owed` per `Horizon`, indexed as `dirty[Horizon::Disk]`. `mark_*` loop over a horizon set
+/// (`Horizon::ALL`, or `Horizon::ADOPTED` for sidecar adoption), so no site names a subset by hand.
 #[derive(Default)]
 pub(crate) struct DirtyState {
-    since_journal: DirtyMap,
-    since_disk: DirtyMap,
-    since_base: DirtyMap,
-    since_load: DirtyMap,
-    header_journal: bool,
-    header_disk: bool,
-    header_base: bool,
-    header_load: bool,
-    /// The trailer (signs + command blocks) changed since each horizon (27.0b). Set, cleared and
-    /// seq-gated exactly like the `header_*` flags; the trailer bytes themselves always come from
-    /// `LoadedWorld::file_image`, so a flag only says *whether* a writer owes the tail.
-    trailer_journal: bool,
-    trailer_disk: bool,
-    trailer_base: bool,
-    trailer_load: bool,
+    horizons: [Owed; 4],
     /// Sidecars were adopted into the trailer on load (plan §6.2) and no save to the world's own
     /// path has written them in yet: that save renames them `*.adopted` (`WorldState::adopted`).
     trailer_adopt_pending: bool,
@@ -1403,8 +1419,8 @@ pub(crate) struct DirtyState {
 /// one invariant, one existing test — a new edit path that forgets this breaks both at once, which
 /// is the point.
 ///
-/// `world` is passed explicitly rather than reached through `ws.world` because `undo_edit_inner` /
-/// `redo_edit_inner` have `take()`n it out of the state by the time they call this.
+/// `world` is passed explicitly rather than reached through `ws.world` because `step_history`
+/// has `take()`n it out of the state by the time they call this.
 ///
 /// Header-only writers (`set_spawn_pos`, `set_player_pos`, `rename_world`) touch
 /// bytes 0..192 — no chunk's bytes, hence no hint — and correctly call `mark_header` instead.
@@ -1421,8 +1437,8 @@ impl DirtyState {
     pub(crate) fn mark_bands<I: IntoIterator<Item = (i32, i32, BandMask)>>(&mut self, chunks: I) {
         self.seq = self.seq.wrapping_add(1);
         for (cx, cy, m) in chunks {
-            for set in [&mut self.since_journal, &mut self.since_disk, &mut self.since_base, &mut self.since_load] {
-                let e = set.entry((cx, cy)).or_default();
+            for h in &mut self.horizons {
+                let e = h.chunks.entry((cx, cy)).or_default();
                 *e = *e | m;
             }
         }
@@ -1436,10 +1452,7 @@ impl DirtyState {
 
     pub(crate) fn mark_header(&mut self) {
         self.seq = self.seq.wrapping_add(1);
-        self.header_journal = true;
-        self.header_disk = true;
-        self.header_base = true;
-        self.header_load = true;
+        for h in &mut self.horizons { h.header = true; }
     }
 
     /// A record edit (or a replayed tail) changed the trailer: every horizon owes it, and
@@ -1448,40 +1461,37 @@ impl DirtyState {
     pub(crate) fn mark_trailer(&mut self) {
         self.seq = self.seq.wrapping_add(1);
         self.records_seq = self.records_seq.wrapping_add(1);
-        self.trailer_journal = true;
-        self.trailer_disk = true;
-        self.trailer_base = true;
-        self.trailer_load = true;
+        self.mark_trailer_in(Horizon::ALL);
     }
 
-    /// Sidecars were adopted on load (plan §6.2): owed to the file, the journal and the autosave
-    /// base, but **not** `trailer_load` — the world isn't "unsaved" for that alone.
+    /// Sidecars were adopted on load (plan §6.2): the trailer is owed to `Horizon::ADOPTED` — every
+    /// horizon but `Load`, since the world isn't "unsaved" for that alone.
     pub(crate) fn mark_adopted(&mut self) {
         self.seq = self.seq.wrapping_add(1);
-        self.trailer_journal = true;
-        self.trailer_disk = true;
-        self.trailer_base = true;
+        self.mark_trailer_in(Horizon::ADOPTED);
         self.trailer_adopt_pending = true;
+    }
+
+    fn mark_trailer_in<const N: usize>(&mut self, set: [Horizon; N]) {
+        for s in set { self[s].trailer = true; }
     }
 
     /// Called on world load/close — nothing prior to this instant is owed to anything, since
     /// there's either no world or a brand-new one with no journal/disk-image history yet.
     pub(crate) fn clear_all(&mut self) {
         self.seq = self.seq.wrapping_add(1);
-        self.since_journal.clear();
-        self.since_disk.clear();
-        self.since_base.clear();
-        self.since_load.clear();
-        self.header_journal = false;
-        self.header_disk = false;
-        self.header_base = false;
-        self.header_load = false;
-        self.trailer_journal = false;
-        self.trailer_disk = false;
-        self.trailer_base = false;
-        self.trailer_load = false;
+        for h in &mut self.horizons { h.discharge(); }
         self.trailer_adopt_pending = false;
     }
+}
+
+impl std::ops::Index<Horizon> for DirtyState {
+    type Output = Owed;
+    fn index(&self, s: Horizon) -> &Owed { &self.horizons[s as usize] }
+}
+
+impl std::ops::IndexMut<Horizon> for DirtyState {
+    fn index_mut(&mut self, s: Horizon) -> &mut Owed { &mut self.horizons[s as usize] }
 }
 
 /// What we believe is currently on disk at `path`, byte-identical to `world.bytes` — established at
@@ -1681,16 +1691,16 @@ impl TemplateSurfaceCache {
 pub(crate) enum AutosaveBase {
     /// `autosave.base.eden`, a clone of the staged temp — the fallback for everything without a
     /// known on-disk twin (zip loads, recovered sessions, compressed saves, an externally modified
-    /// source). Compacts from the monotone `since_load`: that is what makes a clone of a temp being
+    /// source). Compacts from the monotone `Horizon::Load`: that is what makes a clone of a temp being
     /// mutated under MAP_SHARED (or stale under MAP_PRIVATE) sound — see `autosave_world_inner`.
     Clone,
     /// The user's world file itself, still matching this identity. No copy at all; compacts from
-    /// `since_base`, which a save's re-base resets — that reset is what bounds compaction by the
+    /// `Horizon::Base`, which a save's re-base resets — that reset is what bounds compaction by the
     /// edits since the last save (Stage 8 P-1b).
     Source(FileIdentity),
     /// An `.emod` session's file at a given COMMIT (26.6): the journal replays onto the own-format
     /// export of that state, which reproduces the session's temp. No copy, like `Source` (compacts
-    /// from `since_base`); every in-place `.emod` save re-bases onto its own commit.
+    /// from `Horizon::Base`); every in-place `.emod` save re-bases onto its own commit.
     Emod(emod::EmodBase),
     /// 37.N4b: a native `.emod` session, whose session file is the autosave (format 3, save plan
     /// §4). **In memory only**: a format-3 meta carries it in `AutosaveInfo::session` with
@@ -1883,6 +1893,10 @@ pub(crate) struct WorldState {
     /// trailer on load (27.0b, plan §6.2), until a save to the world's own path writes them in and
     /// renames them `*.adopted`. `None` when nothing was adopted. Reset on world load/close.
     pub(crate) adopted: Option<AdoptedSidecars>,
+    /// A recovered world can't say whether its source had sidecars adopted (the adoption list isn't
+    /// persisted, A-5). Set by recovery, cleared by [`WorldState::install_world`]; the first save to
+    /// a `.eden` retires that file's sidecars for each kind the trailer holds (`take_adopted_for`).
+    pub(crate) recovered_adoption_unknown: bool,
     /// Set when the world was opened from an `.emod` (26.4) — see `emod::EmodSession`. Cleared on
     /// load/close/recovery and by any successful save to a `.eden`/zip; an in-place `.emod` save
     /// (26.5) re-bases it instead.
@@ -1951,6 +1965,7 @@ impl WorldState {
             lineage_gen: 0,
             world_epoch: 0,
             adopted: None,
+            recovered_adoption_unknown: false,
             emod: None,
             zip_identity: None,
         }
@@ -1980,6 +1995,7 @@ impl WorldState {
         self.dirty.clear_all();
         self.autosave = None; // the new world's autosave lineage starts fresh, not the old one's
         self.adopted = None;
+        self.recovered_adoption_unknown = false;
         let old_temp = std::mem::replace(&mut self.temp_path, p.temp);
         self.temp_shared = p.temp_shared;
         self.disk_image = p.disk_image;
@@ -2078,6 +2094,106 @@ pub(crate) fn read_ws(state: &AppState) -> RwLockReadGuard<'_, WorldState> {
 pub(crate) fn write_ws(state: &AppState) -> RwLockWriteGuard<'_, WorldState> {
     working_set::note_world_access();
     state.write().unwrap_or_else(|p| p.into_inner())
+}
+
+// ── Split edits: plan under the read guard, commit under the write guard (45.2) ──────────────
+//
+// A long discovery (a flood fill's BFS, a sculpt flush's compute) runs under the shared guard so
+// readers keep going, and only the commit takes the exclusive one. `RwLock` isn't upgradable, so
+// the guard is dropped in between, and two things can happen in that gap: another edit lands on
+// the same world (`dirty.seq` moves: the plan may be stale, so re-plan), or the world is swapped
+// or closed (`world_epoch` moves: the plan belongs to another world, so refuse). `dirty.seq` alone
+// can't tell them apart: `install_world` bumps it too, and an edit re-planned on the new world
+// would commit there (A-4, B-2).
+
+/// The error a split edit returns when its world was swapped or closed between its guards (45.2).
+/// The frontend swallows it (45.3): the edit belonged to a world that is gone.
+pub(crate) const WORLD_CHANGED: &str = "The world changed before the edit could apply";
+
+/// What a split edit saw under its first guard (45.2).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorldStamp { epoch: u64, seq: u64 }
+
+/// How the state moved since a [`WorldStamp`] was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Since {
+    /// Nothing wrote: the plan holds.
+    Same,
+    /// Same world, but something wrote (an edit, a header write): re-plan.
+    Edited,
+    /// Another world (or none) is installed: refuse with [`WORLD_CHANGED`].
+    Swapped,
+}
+
+impl WorldStamp {
+    pub(crate) fn of(ws: &WorldState) -> Self {
+        WorldStamp { epoch: ws.world_epoch, seq: ws.dirty.seq }
+    }
+
+    /// `Swapped` if `world_epoch` moved (or no world is loaded now); else `Edited` if `dirty.seq`
+    /// moved. A save moves neither identity nor (necessarily) `seq`, so an edit straddling a save
+    /// still commits (LV2: never key this on `lineage_gen`).
+    pub(crate) fn since(self, ws: &WorldState) -> Since {
+        if ws.world_epoch != self.epoch || ws.world.is_none() {
+            Since::Swapped
+        } else if ws.dirty.seq != self.seq {
+            Since::Edited
+        } else {
+            Since::Same
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot test hook run by [`between_guards`]: the split-site tests use it to swap, close or
+    /// edit the world in the gap. Thread-local, so parallel tests never see each other's hook.
+    pub(crate) static BETWEEN_GUARDS: std::cell::RefCell<Option<Box<dyn FnOnce(&AppState)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called by every split edit with **no guard held**, right before it takes its commit guard.
+/// A no-op outside tests.
+#[inline]
+fn between_guards(_state: &AppState) {
+    #[cfg(test)]
+    {
+        let hook = BETWEEN_GUARDS.with(|h| h.borrow_mut().take());
+        if let Some(f) = hook { f(_state); }
+    }
+}
+
+/// Plan under the read guard, commit under the write guard (45.2). `plan` sees the state as well
+/// as the world, so anything else it reads (`view_cap_z`) comes from the same guard.
+///
+/// Same stamp → the first plan is returned as is. `Edited` → re-plan **once**, under the write
+/// guard: nothing else can write while it's held, so one re-plan can't go stale and nothing loops.
+/// `Swapped` → `Err(WORLD_CHANGED)`. No world under the first guard → "No world loaded".
+pub(crate) fn plan_then_commit<'a, P>(
+    state: &'a AppState,
+    tag: &'static str,
+    plan: impl Fn(&WorldState, &LoadedWorld) -> Result<P, String>,
+) -> Result<(RwLockWriteGuard<'a, WorldState>, P), String> {
+    let (stamp, first) = {
+        let ws = read_ws(state);
+        let world = ws.world.as_ref().ok_or("No world loaded")?;
+        (WorldStamp::of(&ws), plan(&ws, world)?)
+    };
+    between_guards(state);
+    let ws = write_ws(state);
+    match stamp.since(&ws) {
+        Since::Same => Ok((ws, first)),
+        Since::Swapped => {
+            timing_log!("{tag} world swapped during planning — refused");
+            Err(WORLD_CHANGED.into())
+        }
+        Since::Edited => {
+            timing_log!("{tag} world edited during planning (seq {} -> {}) — re-planning under the write guard", stamp.seq, ws.dirty.seq);
+            drop(first);
+            let again = plan(&ws, ws.world.as_ref().ok_or("No world loaded")?)?;
+            Ok((ws, again))
+        }
+    }
 }
 
 // ── Clipboard transform lock (23.8, audit E9) ────────────────────────────────
@@ -2380,33 +2496,38 @@ impl Drop for LongOpHandle {
     }
 }
 
-/// Cooperative cancel flag for `expand_world`, checked between chunk writes.
-/// A separate managed state (not a WorldState field) so checking it never contends with the
-/// main editing mutex — the whole point of releasing that lock for the long write loop.
-#[derive(Default)]
-pub(crate) struct ExpandCancel(std::sync::atomic::AtomicBool);
+/// A cooperative cancel flag (B-14): a shared `AtomicBool`, cloneable into worker threads. Each is
+/// its own managed state (never a `WorldState` field) so polling it never touches the world lock.
+/// `ExpandCancel` and `NetCancel` wrap one; Expand and Materialize share `ExpandCancel` because both
+/// dialogs lock the UI, so the two writes can't overlap. Each command clears it on entry.
+#[derive(Default, Clone)]
+pub(crate) struct CancelFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-fn expand_cancelled(flag: &tauri::State<'_, ExpandCancel>) -> bool {
-    flag.0.load(std::sync::atomic::Ordering::Relaxed)
+impl CancelFlag {
+    pub(crate) fn cancelled(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Relaxed) }
+    pub(crate) fn reset(&self) { self.0.store(false, std::sync::atomic::Ordering::Relaxed) }
+    pub(crate) fn request(&self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed) }
+}
+
+/// Cancel flag shared by `expand_world` and `materialize_chunks`, checked between chunk writes.
+/// (Both loops hold the world's *read* guard for the whole write since audit C3, so editing is
+/// queued behind them; polling this flag is what lets the user stop one.)
+#[derive(Default)]
+pub(crate) struct ExpandCancel(CancelFlag);
+
+impl std::ops::Deref for ExpandCancel {
+    type Target = CancelFlag;
+    fn deref(&self) -> &CancelFlag { &self.0 }
 }
 
 #[tauri::command]
 fn cancel_expand(flag: tauri::State<'_, ExpandCancel>) {
-    flag.0.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Cooperative cancel flag for `materialize_chunks`, mirrors `ExpandCancel` — its own managed
-/// state rather than a `WorldState` field so checking it never contends with the main editing mutex.
-#[derive(Default)]
-pub(crate) struct MaterializeCancel(std::sync::atomic::AtomicBool);
-
-fn materialize_cancelled(flag: &tauri::State<'_, MaterializeCancel>) -> bool {
-    flag.0.load(std::sync::atomic::Ordering::Relaxed)
+    flag.request();
 }
 
 #[tauri::command]
-fn cancel_materialize(flag: tauri::State<'_, MaterializeCancel>) {
-    flag.0.store(true, std::sync::atomic::Ordering::Relaxed);
+fn cancel_materialize(flag: tauri::State<'_, ExpandCancel>) {
+    flag.request();
 }
 
 /// Ceiling on how many chunks one `materialize_chunks` call may add, so a stray drag to the
@@ -2432,7 +2553,7 @@ fn decode_dir_entry(e: &[u8]) -> (i32, i32, u64) {
 }
 
 /// Encode one 16-byte chunk-pointer-table entry — the exact inverse of `decode_dir_entry`, and the
-/// single source of truth for that layout on the world-*write* path (`write_world_file`,
+/// single source of truth for that layout on the world-*write* path (`worldgen::writer::stream_world`,
 /// `worldgen::rebuild`). Keeping both writers on this one function is what stops them
 /// drifting back to the narrower `i16`+pad / `u32`+pad encoding they used before Stage 4.
 pub(crate) fn encode_dir_entry(cx: i32, cy: i32, off: u64) -> [u8; 16] {
@@ -2607,11 +2728,7 @@ fn parse_world_bytes(bytes: WorldBytes) -> Result<LoadedWorld, String> {
     let kept_entries = last_valid_entry.map(|i| i + 1).unwrap_or(0);
     let trailer_start = (ptr_offset + kept_entries * 16).min(bytes.len());
     let trailer_bytes = &bytes[trailer_start..];
-    let trailer = if trailer_bytes.len() > trailer::MAX_BYTES {
-        Trailer::over_cap(trailer_bytes.len())
-    } else {
-        Trailer::load(trailer_bytes)
-    };
+    let trailer = Trailer::load(trailer_bytes); // over the cap: opaque, and not copied
     entries.truncate(kept_entries);
     let pre_interior_filter = entries.len();
     entries.retain(|&(cx, cy, _)| is_chunk_coord(cx) && is_chunk_coord(cy));
@@ -3570,12 +3687,58 @@ struct SelectionInfo {
     masked: bool,
 }
 
-fn validate_selection(x1: i32, y1: i32, x2: i32, y2: i32, z_min: i32, z_max: i32, max_z: i32) -> Result<(), String> {
+/// What a rect command must stay inside: the loaded world's XY extent and top z. Built from the
+/// world (`WorldLimits::of`), or the permissive no-world default, where the command's own "No world
+/// loaded" error fires anyway.
+#[derive(Clone, Copy, Debug)]
+struct WorldLimits { width: i32, height: i32, max_z: i32 }
+
+impl WorldLimits {
+    fn of(world: Option<&LoadedWorld>) -> Self {
+        match world {
+            Some(w) => { let m = w.meta(); WorldLimits { width: m.width(), height: m.height(), max_z: world_max_z(w) } }
+            None => WorldLimits { width: i32::MAX, height: i32::MAX, max_z: 63 },
+        }
+    }
+}
+
+/// A world-block XY rect that crossed the IPC boundary (audit B-3). `new` orders the corners, clips to
+/// the world and hands back i64 extents, so `x2 - x1 + 1` can never wrap whatever the webview sent.
+/// Edit commands that must not silently shrink a selection go through `validate_selection`, which
+/// refuses a rect past the world instead; read/scatter commands that can sensibly clip use this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IpcRect { x1: i32, y1: i32, x2: i32, y2: i32 }
+
+impl IpcRect {
+    /// `Err` when the clipped rect is empty (wholly outside the world).
+    fn new(x1: i32, y1: i32, x2: i32, y2: i32, lim: WorldLimits) -> Result<IpcRect, String> {
+        let (lo_x, hi_x) = (x1.min(x2), x1.max(x2));
+        let (lo_y, hi_y) = (y1.min(y2), y1.max(y2));
+        if hi_x < 0 || hi_y < 0 || lo_x >= lim.width || lo_y >= lim.height {
+            return Err("Selection is outside the world".into());
+        }
+        Ok(IpcRect {
+            x1: lo_x.max(0), y1: lo_y.max(0),
+            x2: hi_x.min(lim.width - 1), y2: hi_y.min(lim.height - 1),
+        })
+    }
+    fn width(&self) -> i64 { self.x2 as i64 - self.x1 as i64 + 1 }
+    fn height(&self) -> i64 { self.y2 as i64 - self.y1 as i64 + 1 }
+}
+
+/// The edit commands' selection gate. Beyond ordering/sign checks it **refuses** a rect that reaches
+/// past the world (B-3: `x2 = i32::MAX` used to wrap the extent negative and spin ~2³¹ columns under
+/// the write guard), so every extent after this call fits an i32.
+fn validate_selection(x1: i32, y1: i32, x2: i32, y2: i32, z_min: i32, z_max: i32, lim: WorldLimits) -> Result<(), String> {
+    let max_z = lim.max_z;
     if x1 < 0 || y1 < 0 {
         return Err("Invalid XY bounds: x1/y1 must be >= 0".into());
     }
     if x2 < x1 || y2 < y1 {
         return Err("Invalid XY bounds: x2/y2 must be >= x1/y1".into());
+    }
+    if x2 >= lim.width || y2 >= lim.height {
+        return Err(format!("Selection reaches past the world ({}×{} blocks)", lim.width, lim.height));
     }
     if z_min < 0 || z_max > max_z || z_max < z_min {
         return Err(format!("Invalid Z range {z_min}–{z_max}: must satisfy 0 ≤ zMin ≤ zMax ≤ {max_z}"));
@@ -3628,6 +3791,63 @@ fn validate_volume(width: i32, height: i32, depth: i32) -> Result<i64, String> {
     Ok(vol)
 }
 
+/// Which voxel cap an edit's selection answers to (`Selection::open`).
+#[derive(Clone, Copy)]
+enum VolumeCap {
+    /// `validate_volume`: the hard 256 M cap — an edit that buffers nothing (delete/replace/gradient/flow).
+    Edit,
+    /// `validate_clipboard_volume`: the per-preset clipboard cap — an edit that holds a source buffer (extrude/move).
+    Clipboard,
+}
+
+/// A selection that passed the edit gate (48.1): the six corners, the world's top z and the shaped mask
+/// that matches the rect (`active_mask`). Every selection edit opens one — **the single prologue** —
+/// so a new edit command can't forget the bounds, the volume cap or the mask.
+struct Selection {
+    x1: i32, y1: i32, x2: i32, y2: i32,
+    z_min: i32, z_max: i32,
+    max_z: i32,
+    mask: Option<SelectionMask>,
+}
+
+impl Selection {
+    /// `[x1, y1, x2, y2, z_min, z_max]` as the command received them. `Err` when no world is loaded,
+    /// the box reaches past the world (`validate_selection`) or its volume is over `cap`.
+    fn open(ws: &WorldState, corners: [i32; 6], cap: VolumeCap) -> Result<Selection, String> {
+        let [x1, y1, x2, y2, z_min, z_max] = corners;
+        let world = ws.world.as_ref().ok_or("No world loaded")?;
+        let lim = WorldLimits::of(Some(world));
+        validate_selection(x1, y1, x2, y2, z_min, z_max, lim)?;
+        let (w, h, d) = (x2 - x1 + 1, y2 - y1 + 1, z_max - z_min + 1);
+        match cap {
+            VolumeCap::Edit => validate_volume(w, h, d)?,
+            VolumeCap::Clipboard => validate_clipboard_volume(w, h, d)?,
+        };
+        // Non-rectangular selection: a wand/lasso mask whose bbox equals this rect shapes the edit;
+        // no match → rect-only (see `active_mask`).
+        let mask = active_mask(ws, x1, y1, x2, y2);
+        Ok(Selection { x1, y1, x2, y2, z_min, z_max, max_z: lim.max_z, mask })
+    }
+    fn width(&self) -> i32 { self.x2 - self.x1 + 1 }
+    fn height(&self) -> i32 { self.y2 - self.y1 + 1 }
+    fn depth(&self) -> i32 { self.z_max - self.z_min + 1 }
+    fn rect(&self) -> (i32, i32, i32, i32) { (self.x1, self.y1, self.x2, self.y2) }
+    /// The undo label: `"Delete 40×40×12"`.
+    fn label(&self, verb: &str) -> String {
+        format!("{verb} {}×{}×{}", self.width(), self.height(), self.depth())
+    }
+}
+
+/// The selection edits that only rewrite the box (delete / replace / gradient): open the selection,
+/// label it `"{verb} W×H×D"` and run `edit` through `with_edit`, whose patch is the selection itself.
+fn selection_edit<F>(ws: &mut WorldState, corners: [i32; 6], verb: &str, edit: F) -> Result<EditResult, String>
+where
+    F: FnOnce(&mut EditView, &Selection) -> Result<(), String>,
+{
+    let sel = Selection::open(ws, corners, VolumeCap::Edit)?;
+    with_edit(ws, &sel.label(verb), sel.rect(), |world| edit(world, &sel))
+}
+
 /// Validates and returns selection metadata. Every Phase 2b editing command
 /// takes these same six parameters.
 #[tauri::command(async)]
@@ -3638,18 +3858,19 @@ fn describe_selection(
 ) -> Result<SelectionInfo, String> {
     // Validate against the loaded world's real z ceiling (63 for 64z, 255 for 256z) rather than a
     // hardcoded 255 — otherwise a z range a 64z world can't hold would validate here.
-    let (max_z, cell_count) = {
+    let (lim, cell_count) = {
         let ws = read_ws(&state);
-        let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(255);
+        let mut lim = WorldLimits::of(ws.world.as_ref());
+        if ws.world.is_none() { lim.max_z = 255; }
         // Not `active_mask(…).map(|m| m.count())` — that clones the whole bitset (up to 8 MB, audit
         // E-1) just to call `.count()` and drop it. `active_mask`'s owned-value contract stays for
         // its twelve other callers, which need it across a guard drop; this one doesn't.
         let cell_count = ws.selection_mask.as_ref()
             .filter(|m| m.matches_rect(x1, y1, x2, y2))
             .map(|m| m.count() as i32);
-        (max_z, cell_count)
+        (lim, cell_count)
     };
-    validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
+    validate_selection(x1, y1, x2, y2, z_min, z_max, lim)?;
     Ok(SelectionInfo {
         x1, y1, x2, y2, z_min, z_max,
         width:  x2 - x1 + 1,
@@ -3951,7 +4172,7 @@ fn expand_world(
     state: tauri::State<'_, AppState>,
     cancel: tauri::State<'_, ExpandCancel>,
 ) -> Result<worldgen::rebuild::RebuildResult, String> {
-    cancel.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    cancel.reset();
     // The **read** guard is held for the whole write (audit C3). This used to copy every user
     // chunk into a `Vec<(i32,i32,Vec<u8>)>` first — a second full copy of the world in RAM, for a
     // write whose own UI warns the output can be ~1 GB — purely so the guard could be dropped
@@ -3972,7 +4193,7 @@ fn expand_world(
     let plan = worldgen::rebuild::plan_with_pick(&ws, seed);
     worldgen::rebuild::expand_with(
         &worldgen::write::WriteCtx::of(&ws), &output_path, world, template, shape, plan,
-        || expand_cancelled(&cancel),
+        || cancel.cancelled(),
         |done, total, phase| emit_write_progress(&app_handle, "expand_progress", done, total, phase),
     )
 }
@@ -4033,9 +4254,9 @@ fn materialize_chunks(
     flat_layers: Option<bool>,
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-    cancel: tauri::State<'_, MaterializeCancel>,
+    cancel: tauri::State<'_, ExpandCancel>,
 ) -> Result<worldgen::rebuild::RebuildResult, String> {
-    cancel.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    cancel.reset();
     if coords.is_empty() {
         return Err("No chunks selected".into());
     }
@@ -4108,7 +4329,7 @@ fn materialize_chunks(
     let template = ws.template_bytes.as_ref().map(|t| (t.as_ref().as_ref(), &ws.template_dir));
     worldgen::rebuild::materialize_with(
         &worldgen::write::WriteCtx::of(&ws), &output_path, world, &to_add, &params, plan, template,
-        || materialize_cancelled(&cancel),
+        || cancel.cancelled(),
         |done, total, phase| emit_write_progress(&app_handle, "materialize_progress", done, total, phase),
     )
 }
@@ -4132,7 +4353,9 @@ fn fetch_tile(
     // views never need one, so a session that stays zoomed in never allocates it.
     if lod >= 2 && style.cap.is_none() { world.ensure_overview(ws.overview_budget); }
     let patch = render_pixels_patch_styled(world, x1, y1, x2, y2, style, lod);
-    log_band_scan_savings(world, x1, y1, x2, y2, lod, style.cap.is_none());
+    // The renderers clip internally; the log walks chunks itself, so hand it the clipped rect too.
+    let (cx1, cy1, cx2, cy2) = voxel_core::render::clamp_rect(world.meta(), x1, y1, x2, y2);
+    log_band_scan_savings(world, cx1 as i32, cy1 as i32, cx2 as i32, cy2 as i32, lod, style.cap.is_none());
     drop(ws);
     emod_native::arena_trim(&state); // safe point 2 (37.N5b): never waits
     Ok(patch)
@@ -4183,6 +4406,9 @@ fn log_band_scan_savings(world: &LoadedWorld, x1: i32, y1: i32, x2: i32, y2: i32
     }
 }
 
+/// Cell cap for `chunk_occupancy`: 16 Mi chunks, far beyond any world's chunk grid.
+const MAX_OCCUPANCY_CELLS: i64 = 16 * 1024 * 1024;
+
 /// Report which chunks in the queried chunk-coordinate rectangle [x1,y1]–[x2,y2] actually exist
 /// in `chunk_map`. Unlike `fetch_tile`, this is deliberately **not clamped** to the current world
 /// bbox — it's the occupancy probe behind the materialize-select tool, which must be able to query
@@ -4198,8 +4424,13 @@ fn chunk_occupancy(
     let world = ws.world.as_ref().ok_or("No world loaded")?;
     let (x1, x2) = (x1.min(x2), x1.max(x2));
     let (y1, y2) = (y1.min(y2), y1.max(y2));
-    let w = (x2 - x1 + 1) as usize;
-    let h = (y2 - y1 + 1) as usize;
+    // i64 extents + a cap (B-3): `x2 - x1 + 1` wraps in i32, and the sign-extended `usize` is an
+    // alloc abort. Unclamped on purpose (see above), so cap the count instead.
+    let (w64, h64) = (x2 as i64 - x1 as i64 + 1, y2 as i64 - y1 as i64 + 1);
+    if w64 * h64 > MAX_OCCUPANCY_CELLS {
+        return Err(format!("Occupancy query is {} chunks (limit {MAX_OCCUPANCY_CELLS}).", w64 * h64));
+    }
+    let (w, h) = (w64 as usize, h64 as usize);
     let mut out = vec![0u8; w * h];
     for cy in y1..=y2 {
         for cx in x1..=x2 {
@@ -4537,7 +4768,16 @@ fn make_backup_if_absent(src: &std::path::Path, backup_compressed: bool) -> Resu
     if backup_compressed {
         zip_file_contents(src, &zip_bak)
     } else {
-        stage_copy(src, &plain_bak).map_err(|e| format!("Failed to create backup: {e}"))
+        // Copy to `<bak>.tmp` and publish: `existing_backup` is just `.exists()`, so a copy that died
+        // half-way under the final name would suppress every later backup (A-3).
+        let mut tmp = plain_bak.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        if let Err(e) = stage_copy(src, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to create backup: {e}"));
+        }
+        publish(&tmp, &plain_bak, "create backup")
     }
 }
 
@@ -4725,21 +4965,9 @@ fn publish(tmp: &std::path::Path, dest: impl AsRef<std::path::Path>, what: &str)
         let _ = fs::remove_file(tmp);
         format!("Failed to {what}: {e}")
     })?;
-    if let Some(parent) = dest.parent() { fsync_dir(parent); }
+    if let Some(parent) = dest.parent() { eden_format::emod::fsync_dir(parent); }
     Ok(())
 }
-
-/// Fsync a *directory*, so a file just created inside it is durably named and not merely durably
-/// written. Without this a crash could lose the WAL's directory entry while the destination writes
-/// it exists to make recoverable survive — precisely the window step 2 above is guarding.
-/// Best-effort: Windows can't open a directory as a file, and there the WAL degrades to "present
-/// unless the crash lands in a very narrow window", which is still strictly better than no log.
-#[cfg(unix)]
-fn fsync_dir(dir: &std::path::Path) {
-    if let Ok(f) = fs::File::open(dir) { let _ = f.sync_all(); }
-}
-#[cfg(not(unix))]
-fn fsync_dir(_dir: &std::path::Path) {}
 
 /// The incremental save's tail (27.0b), before its spans: make the file end at `at + bytes.len()`
 /// (`set_len` first, so the file is only ever its old length or its final one), then write the
@@ -4893,7 +5121,7 @@ fn try_incremental_save_seq(state: &AppState, path: &str, backup_compressed: boo
         // the file still holds the older tail, so it only has to hold the whole head.
         // E: `.eden`-only in-place writer; no contiguous image means the caller's full-write path.
         let Some(image) = world.file_image() else { return Ok(None) };
-        let trailer_dirty = ws.dirty.trailer_disk;
+        let trailer_dirty = ws.dirty[Horizon::Disk].trailer;
         if di.len < world.trailer_start || (!trailer_dirty && di.len != image.len()) { return Ok(None); }
         let Ok(md) = fs::metadata(dest) else { return Ok(None) };
         if md.len() != di.len || md.modified().ok() != Some(di.mtime) { return Ok(None); }
@@ -4906,8 +5134,8 @@ fn try_incremental_save_seq(state: &AppState, path: &str, backup_compressed: boo
         // takes the full write.
         if trailer_dirty && image.tail.len() > journal::MAX_TAIL_LEN { return Ok(None); }
 
-        let dirty = &ws.dirty.since_disk;
-        let header_dirty = ws.dirty.header_disk;
+        let dirty = &ws.dirty[Horizon::Disk].chunks;
+        let header_dirty = ws.dirty[Horizon::Disk].header;
         // Nothing tracked as dirty. The file *should* already be byte-identical, but taking the full
         // write here is the cheap insurance against the one bug class this whole feature can't
         // self-detect: a missed `mark_chunks` hook site would otherwise turn ⌘S into a silent no-op.
@@ -4986,7 +5214,7 @@ fn try_incremental_save_seq(state: &AppState, path: &str, backup_compressed: boo
             let _ = retire_wal(dest);
             return Ok(None);
         }
-        if let Some(parent) = dest.parent() { fsync_dir(parent); }
+        if let Some(parent) = dest.parent() { eden_format::emod::fsync_dir(parent); }
 
         // ── Step 3: apply in place. From here the destination is mid-mutation, which is exactly what
         // the committed log above covers — so a failure keeps the log (the next `load_world` rolls it
@@ -5037,9 +5265,7 @@ fn record_full_write(
     let adopted = {
         let mut ws = write_ws(state);
         if ws.dirty.seq != seq_at_capture { return Ok(()); }
-        ws.dirty.since_disk.clear();
-        ws.dirty.header_disk = false;
-        ws.dirty.trailer_disk = false;
+        ws.dirty[Horizon::Disk].discharge();
         ws.disk_image = Some(DiskImage::from_metadata(dest, &md, compressed));
         take_adopted_for(&mut ws, dest)
     };
@@ -5058,6 +5284,18 @@ fn record_full_write(
 ///   them into *itself* — ends the adoption without renaming. The game's `w.eden` still relies on them.
 /// - Anything else (a Save As elsewhere) leaves the adoption pending: the source still lacks them.
 pub(crate) fn take_adopted_for(ws: &mut WorldState, dest: &std::path::Path) -> Vec<std::path::PathBuf> {
+    // A-5: recovery lost the adoption list. A save to a `.eden` retires its own sidecars for each
+    // kind the trailer holds (they're redundant: a reload ignores them while the kind has records),
+    // so deleting every record later can't bring them back. A kind with none is left alone.
+    if ws.recovered_adoption_unknown && !ws.dirty.trailer_adopt_pending && ws.adopted.is_none() {
+        let own = signs::sidecar_paths(dest);
+        if sidecars_belong_to(dest, &own) {
+            ws.recovered_adoption_unknown = false;
+            let Some(w) = ws.world.as_ref() else { return Vec::new() };
+            let held = [w.trailer.signs().len(), w.trailer.cmds().len()];
+            return own.into_iter().zip(held).filter(|(f, n)| *n > 0 && f.exists()).map(|(f, _)| f).collect();
+        }
+    }
     if !ws.dirty.trailer_adopt_pending { return Vec::new(); }
     let Some(a) = ws.adopted.as_ref() else { return Vec::new() };
     let retire = sidecars_belong_to(dest, &a.files);
@@ -5379,6 +5617,10 @@ struct EditResult {
     invalidate: bool,
     undo_depth: usize,
     redo_depth: usize,
+    /// 53.5: the `operation` of the entry Undo would reverse / Redo would replay ("" when the stack is
+    /// empty), so the menus can say "Undo Paste". Read-only: filled from the stacks, never stored.
+    undo_top: String,
+    redo_top: String,
     /// Human-readable label for the operation just performed (e.g. "Delete 40×40×12"),
     /// shown as a toast by the frontend. Empty string for undo/redo of no-op edits.
     operation: String,
@@ -5401,6 +5643,8 @@ struct EditResultHeader {
     invalidate: bool,
     undo_depth: usize,
     redo_depth: usize,
+    undo_top: String,
+    redo_top: String,
     operation: String,
     /// `true` = this edit's undo delta exceeded the whole undo budget and was dropped, taking the
     /// rest of the history with it (audit C1 step 3). The frontend warns; nothing is undoable.
@@ -5423,6 +5667,11 @@ struct EditResultHeader {
     world_epoch: u64,
 }
 
+/// The label of the entry at the top of an undo/redo stack ("" when empty) — 53.5's "Undo Paste".
+fn top_operation(stack: &VecDeque<UndoEntry>) -> String {
+    stack.back().map(|e| e.operation.clone()).unwrap_or_default()
+}
+
 impl tauri::ipc::IpcResponse for EditResult {
     fn body(self) -> tauri::Result<tauri::ipc::InvokeResponseBody> {
         let header = EditResultHeader {
@@ -5430,6 +5679,8 @@ impl tauri::ipc::IpcResponse for EditResult {
             invalidate: self.invalidate,
             undo_depth: self.undo_depth,
             redo_depth: self.redo_depth,
+            undo_top: self.undo_top,
+            redo_top: self.redo_top,
             operation: self.operation,
             undo_dropped: self.undo_dropped,
             warnings: self.warnings,
@@ -5918,6 +6169,8 @@ fn finish_edit(
         invalidate,
         undo_depth: ws.undo_groups,
         redo_depth: ws.redo_groups,
+        undo_top: top_operation(&ws.undo_stack),
+        redo_top: top_operation(&ws.redo_stack),
         operation: operation.into(),
         undo_dropped,
         warnings,
@@ -5956,20 +6209,11 @@ fn delete_blocks(
     z_min: i32, z_max: i32,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
-    let mut ws = write_ws(&state);
-    let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(63);
-    validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
-    // Volume guard (audit C1): the same cap the clipboard uses. It no longer sizes the undo
-    // pre-image (18.12 — `EditView` captures changed bands only, and trips on its own limit); it
-    // bounds this edit's CPU time and patch — see `validate_volume`.
-    validate_volume(x2 - x1 + 1, y2 - y1 + 1, z_max - z_min + 1)?;
-    let rect = (x1, y1, x2, y2);
-    // Non-rectangular selection: honour a wand/lasso mask whose bbox matches this rect, so Delete
-    // only clears the shaped cells. No match → rect-only, exactly as before (see `active_mask`).
-    let mask = active_mask(&ws, x1, y1, x2, y2);
-    let label = format!("Delete {}×{}×{}", x2 - x1 + 1, y2 - y1 + 1, z_max - z_min + 1);
-    with_edit(&mut ws, &label, rect, |world| {
-        delete_blocks_inner(world, x1, y1, x2, y2, z_min, z_max, mask.as_ref());
+    // Volume guard (audit C1, in `Selection::open`): it no longer sizes the undo pre-image (18.12 —
+    // `EditView` captures changed bands only, and trips on its own limit); it bounds this edit's CPU
+    // time and patch.
+    selection_edit(&mut write_ws(&state), [x1, y1, x2, y2, z_min, z_max], "Delete", |world, s| {
+        delete_blocks_inner(world, s.x1, s.y1, s.x2, s.y2, s.z_min, s.z_max, s.mask.as_ref());
         Ok(())
     })
 }
@@ -5978,32 +6222,19 @@ fn delete_blocks(
 fn replace_blocks(
     x1: i32, y1: i32, x2: i32, y2: i32,
     z_min: i32, z_max: i32,
-    new_block_type: u8,
-    new_paint: u8,
-    filter_block_type: Option<u8>,
-    filter_paint: Option<u8>,
+    new_block_type: BlockId,
+    new_paint: PaintId,
+    filter_block_type: Option<BlockId>,
+    filter_paint: Option<PaintId>,
     filter_invert: bool,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
-    if new_paint > 54 {
-        return Err(format!("Invalid paint byte {new_paint}: must be 0–54"));
-    }
-    if let Some(fp) = filter_paint {
-        if fp > 54 {
-            return Err(format!("Invalid filter paint {fp}: must be 0–54"));
-        }
-    }
-    let mut ws = write_ws(&state);
-    let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(63);
-    validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
-    // Volume guard (audit C1) — see `delete_blocks`.
-    validate_volume(x2 - x1 + 1, y2 - y1 + 1, z_max - z_min + 1)?;
-    let rect = (x1, y1, x2, y2);
+    // Range-checked at deserialisation (`ids.rs`); plain bytes from here down.
+    let (new_block_type, new_paint) = (new_block_type.get(), new_paint.get());
+    let (filter_block_type, filter_paint) = (filter_block_type.map(BlockId::get), filter_paint.map(PaintId::get));
     // Fill / filtered-delete also honour the shaped selection (see `active_mask`).
-    let mask = active_mask(&ws, x1, y1, x2, y2);
-    let label = format!("Replace {}×{}×{}", x2 - x1 + 1, y2 - y1 + 1, z_max - z_min + 1);
-    with_edit(&mut ws, &label, rect, |world| {
-        replace_blocks_inner(world, x1, y1, x2, y2, z_min, z_max, new_block_type, new_paint, filter_block_type, filter_paint, filter_invert, mask.as_ref());
+    selection_edit(&mut write_ws(&state), [x1, y1, x2, y2, z_min, z_max], "Replace", |world, s| {
+        replace_blocks_inner(world, s.x1, s.y1, s.x2, s.y2, s.z_min, s.z_max, new_block_type, new_paint, filter_block_type, filter_paint, filter_invert, s.mask.as_ref());
         Ok(())
     })
 }
@@ -6030,28 +6261,18 @@ const BAYER8: [[u8; 8]; 8] = [
 fn gradient_fill(
     x1: i32, y1: i32, x2: i32, y2: i32,
     z_min: i32, z_max: i32,
-    bt1: u8, paint1: u8,
-    bt2: u8, paint2: u8,
+    bt1: BlockId, paint1: PaintId,
+    bt2: BlockId, paint2: PaintId,
     axis: String,
     include_air: bool,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
-    if paint1 > 54 || paint2 > 54 {
-        return Err(format!("Invalid paint byte: must be 0–54 (got {paint1}, {paint2})"));
-    }
-    let mut ws = write_ws(&state);
-    let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(63);
-    validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
-    // Volume guard (audit C1) — see `delete_blocks`.
-    validate_volume(x2 - x1 + 1, y2 - y1 + 1, z_max - z_min + 1)?;
-    let rect = (x1, y1, x2, y2);
+    let (bt1, paint1, bt2, paint2) = (bt1.get(), paint1.get(), bt2.get(), paint2.get());
     // Non-rectangular selection: gate on the shaped footprint. The gradient fraction is still
     // measured over the full bbox (below) — the mask only clips which columns receive it, so the
     // colour ramp stays consistent with the visible selection box. No match → rect-only.
-    let mask = active_mask(&ws, x1, y1, x2, y2);
-    let label = format!("Gradient {}×{}×{}", x2 - x1 + 1, y2 - y1 + 1, z_max - z_min + 1);
-    with_edit(&mut ws, &label, rect, |world| {
-        gradient_fill_inner(world, x1, y1, x2, y2, z_min, z_max, bt1, paint1, bt2, paint2, &axis, include_air, mask.as_ref());
+    selection_edit(&mut write_ws(&state), [x1, y1, x2, y2, z_min, z_max], "Gradient", |world, s| {
+        gradient_fill_inner(world, s.x1, s.y1, s.x2, s.y2, s.z_min, s.z_max, bt1, paint1, bt2, paint2, &axis, include_air, s.mask.as_ref());
         Ok(())
     })
 }
@@ -6098,13 +6319,37 @@ fn gradient_fill_inner(
 #[tauri::command(async)]
 fn paint_blocks(
     blocks: Vec<PaintBlock>,
+    block_type: BlockId,
+    paint: PaintId,
+    z_offset: Option<i32>,
+    mask_type: Option<BlockId>,
+    mask_paint: Option<PaintId>,
+    group: Option<u64>,
+    state: tauri::State<'_, AppState>,
+) -> Result<EditResult, String> {
+    paint_blocks_ws(
+        &mut write_ws(&state), blocks, block_type.get(), paint.get(), z_offset,
+        mask_type.map(BlockId::get), mask_paint.map(PaintId::get), group,
+    )
+}
+
+/// Most cells one `paint_blocks` call takes. The 2D shape tools stop at 250 000 cells (symmetry
+/// copies included, `MAX_SHAPE_CELLS` in `drawTools.ts`), so this only bites a caller that skipped
+/// that check; it bounds the decoded `Vec<PaintBlock>` and the undo pre-image.
+const MAX_PAINT_BLOCKS: usize = 1_000_000;
+
+/// `paint_blocks` on a write guard the caller already holds (45.2: `fill_connected_face` commits
+/// through it on the guard `plan_then_commit` returned).
+#[allow(clippy::too_many_arguments)]
+fn paint_blocks_ws(
+    ws: &mut WorldState,
+    blocks: Vec<PaintBlock>,
     block_type: u8,
     paint: u8,
     z_offset: Option<i32>,
     mask_type: Option<u8>,
     mask_paint: Option<u8>,
     group: Option<u64>,
-    state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
     let z_offset = z_offset.unwrap_or(0);
     if paint > 54 {
@@ -6113,7 +6358,9 @@ fn paint_blocks(
     if blocks.is_empty() {
         return Err("No blocks to paint".into());
     }
-    let mut ws = write_ws(&state);
+    if blocks.len() > MAX_PAINT_BLOCKS {
+        return Err(format!("Too many blocks to paint at once: {} (limit {MAX_PAINT_BLOCKS})", blocks.len()));
+    }
 
     // Bounding rect for the patch render.
     let (mut x_min, mut y_min, mut x_max, mut y_max) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -6131,7 +6378,7 @@ fn paint_blocks(
     // so drawing underground behaves exactly like drawing on the true surface.
     let cap = ws.view_cap_z;
     let label = format!("Paint {} block{}", blocks.len(), if blocks.len() == 1 { "" } else { "s" });
-    with_edit_grouped(&mut ws, &label, rect, group, |world| {
+    with_edit_grouped(ws, &label, rect, group, |world| {
         let max_z = world_max_z(world);
         for b in &blocks {
             let z = match b.z {
@@ -6165,6 +6412,35 @@ fn paint_blocks(
         }
         Ok(())
     })
+}
+
+/// Shared breadth-first walk (B-13) over an `FxHashSet` (the chunk-key hasher, not SipHash — these
+/// run on fills of 200 k cells). `accept` is asked once per popped cell and returns the output to
+/// record (or `None` to drop the cell and not expand it); `neighbours` pushes an accepted cell's
+/// candidates. A cell is queued once (marked seen on enqueue). Stops as soon as `max` cells are
+/// recorded, and then also returns the still-queued candidates, the cell that would have been next
+/// first, so a caller can tell whether the cap cut the walk short; empty when the walk ran dry.
+fn bfs_cells<C: Copy + Eq + std::hash::Hash, T>(
+    start: C,
+    max: usize,
+    mut accept: impl FnMut(C) -> Option<T>,
+    mut neighbours: impl FnMut(C, &mut dyn FnMut(C)),
+) -> (Vec<T>, VecDeque<C>) {
+    let mut seen: FxHashSet<C> = FxHashSet::default();
+    let mut queue: VecDeque<C> = VecDeque::new();
+    let mut out: Vec<T> = Vec::new();
+    seen.insert(start);
+    queue.push_back(start);
+    while let Some(c) = queue.pop_front() {
+        if out.len() >= max {
+            queue.push_front(c);
+            return (out, queue);
+        }
+        let Some(t) = accept(c) else { continue };
+        out.push(t);
+        neighbours(c, &mut |n| { if seen.insert(n) { queue.push_back(n); } });
+    }
+    (out, VecDeque::new())
 }
 
 /// Pure BFS helper behind the B2 face-fill bucket (kept separate from the command so it's unit-
@@ -6202,60 +6478,60 @@ fn find_connected_face_cells(
         [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)]
     };
 
-    let mut visited: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
-    let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
-    let mut matched: Vec<(i32, i32, i32)> = Vec::new();
-    let mut count = 0u32;
-    queue.push_back((x, y, z));
-    visited.insert((x, y, z));
-
-    while let Some((cx, cy, cz)) = queue.pop_front() {
-        if count >= max_cells { break; }
-        if !in_bounds(cx, cy, cz) { continue; }
-        if read_block_abs(world, cx, cy, cz) != seed_bt { continue; }
-        if match_paint && read_paint_abs(world, cx, cy, cz) != seed_paint { continue; }
-        let (fx, fy, fz) = (cx + nx, cy + ny, cz + nz);
-        let face_exposed = !in_bounds(fx, fy, fz) || read_block_abs(world, fx, fy, fz) == 0;
-        if !face_exposed { continue; }
-        matched.push((cx, cy, cz));
-        count += 1;
-        for (dx, dy, dz) in steps {
-            let n = (cx + dx, cy + dy, cz + dz);
-            if visited.insert(n) { queue.push_back(n); }
-        }
-    }
-    matched
+    bfs_cells(
+        (x, y, z),
+        max_cells as usize,
+        |(cx, cy, cz)| {
+            if !in_bounds(cx, cy, cz) { return None; }
+            if read_block_abs(world, cx, cy, cz) != seed_bt { return None; }
+            if match_paint && read_paint_abs(world, cx, cy, cz) != seed_paint { return None; }
+            let (fx, fy, fz) = (cx + nx, cy + ny, cz + nz);
+            let face_exposed = !in_bounds(fx, fy, fz) || read_block_abs(world, fx, fy, fz) == 0;
+            face_exposed.then_some((cx, cy, cz))
+        },
+        |(cx, cy, cz), push| for (dx, dy, dz) in steps { push((cx + dx, cy + dy, cz + dz)); },
+    ).0
 }
 
-/// B2 (3D fly-view face-fill bucket) command: runs `find_connected_face_cells` under the world
-/// lock, then re-skins the run to `(block_type, paint)` (or clears it to air when `block_type` is 0)
-/// through `paint_blocks`, so undo/redo and the chunk-mesh edit sync come for free.
+/// B2 (3D fly-view face-fill bucket) command: runs `find_connected_face_cells` under the read
+/// guard, then re-skins the run to `(block_type, paint)` (or clears it to air when `block_type` is 0)
+/// through `paint_blocks_ws` on the write guard, so undo/redo and the chunk-mesh edit sync come for
+/// free. The two guards are joined by `plan_then_commit` (45.2), like the other split edits.
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 fn fill_connected_face(
+    x: i32, y: i32, z: i32,
+    nx: i32, ny: i32, nz: i32,
+    match_paint: bool,
+    block_type: BlockId,
+    paint: PaintId,
+    state: tauri::State<'_, AppState>,
+) -> Result<EditResult, String> {
+    fill_connected_face_inner(&state, x, y, z, nx, ny, nz, match_paint, block_type.get(), paint.get())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_connected_face_inner(
+    state: &AppState,
     x: i32, y: i32, z: i32,
     nx: i32, ny: i32, nz: i32,
     match_paint: bool,
     block_type: u8,
     paint: u8,
-    state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
     if paint > 54 {
         return Err(format!("Invalid paint byte {paint}: must be 0–54"));
     }
     const MAX_CELLS: u32 = 4_000;
 
-    let matched: Vec<(i32, i32, i32)> = {
-        let ws = read_ws(&state);
-        let world = ws.world.as_ref().ok_or("No world loaded")?;
+    let (mut ws, matched) = plan_then_commit(state, "[FACE]", |_, world| {
         if read_block_abs(world, x, y, z) == 0 { return Err("No block at that face".into()); }
-        find_connected_face_cells(world, x, y, z, nx, ny, nz, match_paint, MAX_CELLS)
-    };
-
-    if matched.is_empty() {
-        return Err("Nothing to fill".into());
-    }
+        let matched = find_connected_face_cells(world, x, y, z, nx, ny, nz, match_paint, MAX_CELLS);
+        if matched.is_empty() { return Err("Nothing to fill".into()); }
+        Ok(matched)
+    })?;
     let blocks: Vec<PaintBlock> = matched.into_iter().map(|(x, y, z)| PaintBlock { x, y, z: Some(z) }).collect();
-    paint_blocks(blocks, block_type, paint, None, None, None, None, state)
+    paint_blocks_ws(&mut ws, blocks, block_type, paint, None, None, None, None)
 }
 
 /// Move the player spawn/home position to the given editor-coordinate pixel (px, py).
@@ -6424,6 +6700,9 @@ fn save_world_copy(
     if read_ws(&state).emod.as_ref().is_some_and(|s| emod::same_file(&s.path, &dest)) {
         return Err("Choose a different file: that's the world you're editing.".into());
     }
+    // `export_copy` reopens the session file by path: an autosave tick's compaction must not swap
+    // and delete it between `prepare_copy` and then (A-6). A tick that lands meanwhile skips.
+    let _durable = durability_lock();
     let src = emod_native::prepare_copy(&state)?;
     let op = ops.begin(&app, "save", "Writing copy".into(), src.total_len, true);
     let t0 = std::time::Instant::now();
@@ -6517,7 +6796,7 @@ fn save_world(
         return Ok(None);
     }
     if emod::is_emod_path(&dest) {
-        let op = ops.begin(&app, "save", "Saving".into(), read_ws(&state).dirty.since_disk.len() as u64, false);
+        let op = ops.begin(&app, "save", "Saving".into(), read_ws(&state).dirty[Horizon::Disk].chunks.len() as u64, false);
         // 37.N4b: a native session's autosave meta moves to the saved state inside the save (not
         // while a crash autosave awaits a decision: that meta must survive, 21.5).
         let autosave = autosave_paths(&app).ok().filter(|_| !recovery_held());
@@ -6610,10 +6889,10 @@ fn save_world(
 /// closed or replaced (18.15): no chunk changed since the last load or save, and that load/save was
 /// an uncompressed file we know. The caller re-checks it against the file once the guard is gone.
 fn overview_persist_candidate(ws: &WorldState) -> Option<FileIdentity> {
-    if !ws.dirty.since_disk.is_empty() { return None; }
+    if !ws.dirty[Horizon::Disk].chunks.is_empty() { return None; }
     ws.disk_image.as_ref().filter(|d| !d.compressed).map(DiskImage::identity)
-        // 31.7: an unedited zip world (`since_load` is monotone: any chunk edit, even undone, disqualifies).
-        .or_else(|| ws.zip_identity.clone().filter(|_| ws.disk_image.is_none() && ws.dirty.since_load.is_empty()))
+        // 31.7: an unedited zip world (`Horizon::Load` is monotone: any chunk edit, even undone, disqualifies).
+        .or_else(|| ws.zip_identity.clone().filter(|_| ws.disk_image.is_none() && ws.dirty[Horizon::Load].chunks.is_empty()))
         // An unedited `.emod` session (26.4): its raster is keyed on the `.emod` itself.
         .or_else(|| ws.emod.as_ref().map(|e| e.file_identity.clone()))
 }
@@ -6640,7 +6919,7 @@ fn persist_overview_after_emod_save(state: &AppState, seq: u64) {
     let Some(dir) = overview::store_dir() else { return };
     let job = {
         let ws = read_ws(state);
-        if ws.dirty.seq != seq || !ws.dirty.since_disk.is_empty() { return; }
+        if ws.dirty.seq != seq || !ws.dirty[Horizon::Disk].chunks.is_empty() { return; }
         let (Some(w), Some(e)) = (ws.world.as_ref(), ws.emod.as_ref()) else { return };
         overview::PersistJob::capture(w, &e.file_identity, true)
     };
@@ -6649,7 +6928,7 @@ fn persist_overview_after_emod_save(state: &AppState, seq: u64) {
 
 fn overview_job_after_save(state: &AppState, dest: &std::path::Path, seq: u64) -> Option<overview::PersistJob> {
     let ws = read_ws(state);
-    if ws.dirty.seq != seq || !ws.dirty.since_disk.is_empty() { return None; }
+    if ws.dirty.seq != seq || !ws.dirty[Horizon::Disk].chunks.is_empty() { return None; }
     let di = ws.disk_image.as_ref().filter(|d| !d.compressed && d.path == dest)?;
     overview::PersistJob::capture(ws.world.as_ref()?, &di.identity(), true)
 }
@@ -6660,10 +6939,14 @@ fn overview_job_after_save(state: &AppState, dest: &std::path::Path, seq: u64) -
 /// World-independent state (texture pack, Eden.eden template) is intentionally left loaded.
 #[tauri::command(async)]
 fn close_world(state: tauri::State<'_, AppState>) {
+    close_world_inner(&state)
+}
+
+fn close_world_inner(state: &AppState) {
     let _durable = durability_lock(); // same reason as `load_world` (21.3 / audit L5)
     let (old_world, old_temp, old_persist) = {
         let _clip = clipboard_exclusive(); // 23.8: not mid-transform
-        let s = write_ws(&state).install_world(None, Provenance::default());
+        let s = write_ws(state).install_world(None, Provenance::default());
         (s.old_world, s.old_temp, s.old_persist)
     };
     persist_overview_on_close(old_world.as_ref(), old_persist);
@@ -6843,7 +7126,7 @@ fn autosave_paths(app: &tauri::AppHandle) -> Result<AutosavePaths, String> {
 
 /// Below this many bytes' worth of journal already on disk, an autosave tick just appends. Above
 /// it (or when the tick's own pending chunks alone would already cross a quarter of the world's
-/// size), the journal is rewritten from scratch from `since_base` instead — bounds both the
+/// size), the journal is rewritten from scratch from `Horizon::Base` instead — bounds both the
 /// journal's own on-disk growth and the cost of any single append.
 const AUTOSAVE_COMPACT_MIN_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -6988,19 +7271,23 @@ fn discharge_autosave_journal(state: &AppState, gen_at_start: u64, lineage: Auto
     if ws.lineage_gen != gen_at_start { return; }
     ws.autosave = Some(AutosaveLineage { journal_written: true, ..lineage });
     if ws.dirty.seq != seq_at_capture { return; }
-    ws.dirty.since_journal.clear();
-    ws.dirty.header_journal = false;
-    ws.dirty.trailer_journal = false;
+    ws.dirty[Horizon::Journal].discharge();
 }
 
-/// Write `autosave.meta.json` via a temp + rename, so a crash mid-write can never leave a torn meta
+/// Write `autosave.meta.json` via a synced temp + rename, so a crash or power loss can't leave a torn meta
 /// (which `get_autosave_info` would fail to parse, hiding a perfectly good journal).
 fn write_autosave_meta(path: &std::path::Path, info: &AutosaveInfo) -> Result<(), String> {
     let json = serde_json::to_string(info).map_err(|e| format!("Failed to serialize autosave meta: {e}"))?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    fs::write(&tmp, json).map_err(|e| format!("Failed to write autosave meta: {e}"))?;
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all() // data durable before the rename is: no empty meta after a power loss
+    };
+    write().map_err(|e| { let _ = fs::remove_file(&tmp); format!("Failed to write autosave meta: {e}") })?;
     publish(&tmp, path, "write autosave meta")
 }
 
@@ -7026,17 +7313,17 @@ fn autosave_world_inner(
     //
     // Source: the recorded base must still be the file on disk (one `metadata()`), else fall back
     // to a Clone. A `None` lineage becomes Source when the world has an uncompressed `DiskImage`
-    // that still matches its file: `since_base` is only ever cleared together with that image being
+    // that still matches its file: `Horizon::Base` is only ever cleared together with that image being
     // (re-)established (load, or a seq-clean save's re-base), so it covers every chunk where the
     // world differs from that file.
     //
     // Clone: the world is mapped MAP_SHARED over the staged temp, so an edit landing while
     // `stage_copy` runs can be cloned into the base half-old and half-new (page granularity); under
     // MAP_PRIVATE the temp is simply stale. Cloning *first* is what makes both harmless: a Clone
-    // compacts from `dirty.since_load`/`header_load`, which are monotone for the session
+    // compacts from `dirty[Horizon::Load]` (chunks and header), which are monotone for the session
     // (`mark_*` only insert; the only reset is `clear_all` on load/close). So every byte where the
     // base differs from the as-loaded image was written by an edit that called `mark_*` before
-    // releasing its write guard — hence it is already in `since_load` when step 1's read guard
+    // releasing its write guard — hence it is already in `Horizon::Load` when step 1's read guard
     // captures spans, ends up in `spans`, and is fully overwritten on replay. Reversing this order
     // would let an edit slip between capture and clone, landing in the base while being absent from
     // that tick's journal: a silently torn chunk that still loads. No guard is held across the I/O.
@@ -7048,7 +7335,7 @@ fn autosave_world_inner(
             ws.autosave.clone(),
             ws.disk_image.as_ref().filter(|d| !d.compressed).map(DiskImage::identity),
             // 26.6: an `.emod` session's base is its file at the last COMMIT (load or our save) —
-            // `since_base` is cleared only together with that state being established, exactly as
+            // `Horizon::Base` is cleared only together with that state being established, exactly as
             // for a `DiskImage`.
             ws.emod.as_ref().and_then(emod::EmodSession::autosave_base),
             ws.temp_path.clone(),
@@ -7100,7 +7387,7 @@ fn autosave_world_inner(
     //
     // Spans are **borrowed straight out of the mapping**, never copied. The copying form this
     // replaced allocated an uncompressed `Vec<u8>` per dirty chunk — and on a compact tick of a
-    // Clone lineage the coord set is `since_load`, monotone for the session, so after a ⌘A + Fill
+    // Clone lineage the coord set is `Horizon::Load`, monotone for the session, so after a ⌘A + Fill
     // that is every chunk in the world (~11.8 GB on a 90k-chunk one). A failed `Vec` allocation
     // calls `handle_alloc_error`, which *aborts*: on Windows, where a multi-GB transient must come
     // out of commit charge rather than being absorbed by compressed memory, that is the editor
@@ -7133,7 +7420,7 @@ fn autosave_world_inner(
         };
         let seq_at_capture = ws.dirty.seq;
 
-        let dirty_now = dirty_bytes(world, &ws.dirty.since_journal);
+        let dirty_now = dirty_bytes(world, &ws.dirty[Horizon::Journal].chunks);
         let compact_threshold = (world.bytes.len() as u64 / 10).max(AUTOSAVE_COMPACT_MIN_JOURNAL_BYTES);
         let compact = !lineage.journal_written
             || dirty_now > world.bytes.len() as u64 / 4
@@ -7144,14 +7431,11 @@ fn autosave_world_inner(
         //
         // The trailer (27.0b) follows the same horizons, except that a Clone compares against the
         // temp's own tail, which is stale exactly when the model is touched (`tail_rewritten`) —
-        // `trailer_load` would miss sidecars adopted on load, which deliberately don't set it.
-        let (set, header_dirty, trailer_dirty) = if !compact {
-            (&ws.dirty.since_journal, ws.dirty.header_journal, ws.dirty.trailer_journal)
-        } else if is_clone {
-            (&ws.dirty.since_load, ws.dirty.header_load, world.tail_rewritten())
-        } else {
-            (&ws.dirty.since_base, ws.dirty.header_base, ws.dirty.trailer_base)
-        };
+        // `Load`'s trailer flag would miss sidecars adopted on load, which deliberately don't set
+        // it (`Horizon::ADOPTED`).
+        let horizon = &ws.dirty[if !compact { Horizon::Journal } else if is_clone { Horizon::Load } else { Horizon::Base }];
+        let trailer_dirty = if compact && is_clone { world.tail_rewritten() } else { horizon.trailer };
+        let (set, header_dirty) = (&horizon.chunks, horizon.header);
         let file_tail = world.file_tail();
         // Never a tail the replay would refuse (only an opaque trailer can be that big, and an
         // opaque one is never owed).
@@ -7274,7 +7558,7 @@ fn publish_session_meta(paths: &AutosavePaths, info: &AutosaveInfo, live: &std::
 /// (no spill, and the session file still ends at the last meta's commit), when nothing is owed to
 /// the user's file and no meta exists yet, and when the session file isn't in the autosave dir
 /// (an app-data dir that couldn't be resolved at open: the session works but isn't recoverable).
-/// The lineage is recorded and `since_journal` cleared under 18.9's `lineage_gen` / `seq` gates,
+/// The lineage is recorded and `Horizon::Journal` cleared under 18.9's `lineage_gen` / `seq` gates,
 /// exactly as the journaled tick does (`discharge_autosave_journal`).
 fn autosave_native_tick(state: &AppState, paths: &AutosavePaths, source_path: Option<String>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
@@ -7304,7 +7588,7 @@ fn autosave_native_tick(state: &AppState, paths: &AutosavePaths, source_path: Op
         if lineage.journal_written && spilled.is_none() && last.len == len && last.commit() == commit {
             return Ok(()); // nothing new since the last meta
         }
-        let owed = !ws.dirty.since_disk.is_empty() || ws.dirty.header_disk || ws.dirty.trailer_disk;
+        let owed = !ws.dirty[Horizon::Disk].is_clean();
         if !lineage.journal_written && !owed {
             return Ok(()); // the world is its file: nothing to recover yet
         }
@@ -7451,11 +7735,11 @@ fn autosave_world(
 ///    lineage on the same session file whose user state is that commit (no meta until the next
 ///    tick, save plan §4.4); a compressed one leaves no lineage, so the next tick clones.
 ///    `lineage_gen` bumps either way, so a tick in flight can't resurrect the old lineage.
-/// 3. `since_base` is cleared **only if `seq` is unchanged since the save captured the world**. If
+/// 3. `Horizon::Base` is cleared **only if `seq` is unchanged since the save captured the world**. If
 ///    it moved it stays over-approximate, which is safe: every chunk where the world now differs
 ///    from the saved file was edited after the capture, and every such edit marked it. The lineage
 ///    is set regardless — the file is a valid snapshot of the world at capture either way.
-///    `since_load` is never touched (a later Clone fallback still needs it).
+///    `Horizon::Load` is never touched (a later Clone fallback still needs it).
 fn rebase_after_save_inner(
     state: &AppState,
     paths: &AutosavePaths,
@@ -7486,9 +7770,7 @@ fn rebase_after_save_inner(
     ws.autosave = base.map(|base| AutosaveLineage { base_id: random_base_id(), base, journal_written: false });
     ws.lineage_gen += 1;
     if ws.dirty.seq == seq_at_capture {
-        ws.dirty.since_base.clear();
-        ws.dirty.header_base = false;
-        ws.dirty.trailer_base = false;
+        ws.dirty[Horizon::Base].discharge();
     }
 }
 
@@ -7639,6 +7921,7 @@ fn install_recovered(
     let _clip = clipboard_exclusive(); // 23.8: not mid-transform
     let mut ws = write_ws(state);
     let swapped = ws.install_world(Some(loaded), Provenance { temp, temp_shared, ..Provenance::default() });
+    ws.recovered_adoption_unknown = true; // A-5
     finish(&mut ws);
     swapped
 }
@@ -7661,7 +7944,7 @@ fn drop_swapped(s: Swapped) {
 ///    - **empty** → nothing to recover (we crashed after our own ⌘S, before its re-base): the
 ///      autosave is deleted and nothing is loaded ([`Recovered::Nothing`]);
 ///    - user file still at the meta's commit (`Ok`) → **in place**: the native session comes back
-///      on that `.emod`, owing exactly the diff (`since_disk`, plus header / trailer), with the
+///      on that `.emod`, owing exactly the diff (`Horizon::Disk`, plus header / trailer), with the
 ///      lineage kept on the same session file;
 ///    - anything else (`Copy`: Eden CE appended; `Changed`: it compacted or rewrote the file) →
 ///      **an unsaved copy** ([`recover_session_as_copy`], 37.N4e): a pathless native world on the
@@ -7932,9 +8215,9 @@ fn load_autosave_journal(state: &AppState, paths: &AutosavePaths, info: Autosave
 
     // ── Locked swap: `install_recovered`, then what this recovery keeps (under the same guard).
     let swapped = install_recovered(state, loaded, Some(temp_path), temp_shared, |ws| {
-        // Marking the replayed chunks dirty makes every set exact for a kept lineage — `since_disk`
-        // (⌘S after recovery patches/appends to the file), `since_base` (the next tick's fresh
-        // journal reproduces this one) and `since_load` (a later Clone fallback). The same `base_id`
+        // Marking the replayed chunks dirty makes every set exact for a kept lineage — `Horizon::Disk`
+        // (⌘S after recovery patches/appends to the file), `Horizon::Base` (the next tick's fresh
+        // journal reproduces this one) and `Horizon::Load` (a later Clone fallback). The same `base_id`
         // is kept because the base is the same file, so a crash between that fresh journal's rename
         // and its meta write still recovers. `journal_written: false` makes that next tick write
         // fresh rather than append after a possibly torn tail.
@@ -7968,7 +8251,7 @@ fn load_autosave_journal(state: &AppState, paths: &AutosavePaths, info: Autosave
             (None, _) => {}
         }
         // A replayed trailer (27.0b) is owed to every horizon, like the replayed chunks — and the
-        // recovered session starts with `trailer_load` set (plan §3.3).
+        // recovered session starts with `Horizon::Load`'s trailer flag set (plan §3.3).
         if tail_replayed { ws.dirty.mark_trailer(); }
     });
     meta.world_epoch = swapped.epoch;
@@ -8032,7 +8315,10 @@ fn autosave_info_at(paths: &AutosavePaths) -> Result<Option<AutosaveInfo>, Strin
 #[tauri::command(async)]
 fn get_autosave_info(app: tauri::AppHandle) -> Result<Option<AutosaveInfo>, String> {
     let paths = autosave_paths(&app)?;
-    let info = autosave_info_at(&paths)?;
+    let info = autosave_info_at(&paths).inspect_err(|e| {
+        // Unreadable meta: the files stay, and the cause is at least in the log (A-7).
+        timing_log!("[AUTOSAVE] meta unreadable, recovery not offered: {e}");
+    })?;
     if info.is_some() {
         set_recovery_hold(true); // 21.5: hands off the sidecars until the user decides
     }
@@ -8141,34 +8427,66 @@ fn undo_edit_only(ws: &mut WorldState, only_group: Option<u64>) -> Result<EditRe
             return Err("Nothing to undo".into());
         }
     }
-    undo_edit_inner(ws)
+    step_history(ws, Dir::Undo)
 }
 
 #[tauri::command(async)]
 fn redo_edit(state: tauri::State<'_, AppState>) -> Result<EditResult, String> {
     let mut ws = write_ws(&state);
-    redo_edit_inner(&mut ws)
+    step_history(&mut ws, Dir::Redo)
 }
 
-/// Undo one logical unit: pop+restore the top `UndoEntry`; if it carries a group id, keep
-/// popping+restoring while the new stack top shares that id (a whole sculpt stroke). Each popped
-/// entry's inverse is pushed onto `redo_stack` immediately in the same iteration (carrying the
-/// same group tag) — because the stack holds a group's stamps in chronological order (stampN on
-/// top) and we pop back-to-front, the resulting redo order replays forward correctly with no
-/// explicit reordering. See `test_grouped_undo_round_trip`.
-fn undo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
-    // Undo bypasses `with_edit_inner`, so it must clear the live-sculpt workspace itself — undoing
+/// Which way `step_history` walks: `Undo` pops `undo_stack` and pushes inverses onto `redo_stack`;
+/// `Redo` is the mirror.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Dir { Undo, Redo }
+
+impl Dir {
+    fn empty_msg(self) -> &'static str {
+        match self { Dir::Undo => "Nothing to undo", Dir::Redo => "Nothing to redo" }
+    }
+    fn panic_label(self) -> &'static str {
+        match self { Dir::Undo => "Undo", Dir::Redo => "Redo" }
+    }
+}
+
+/// Undo or redo one logical unit: pop+restore the top `UndoEntry` of the source stack; if it
+/// carries a group id, keep popping+restoring while the new source top shares that id (a whole
+/// sculpt stroke). Each popped entry's inverse is pushed onto the other stack immediately in the
+/// same iteration (carrying the same group tag) — because a stack holds a group's stamps in
+/// chronological order (stampN on top) and we pop back-to-front, the opposite stack's order
+/// replays correctly with no explicit reordering. See `test_grouped_undo_round_trip`.
+///
+/// The two directions differ only in which stack is popped/pushed and in `replay_records`'
+/// `forward` flag (undo replays inverses in reverse; redo replays forward). No air rule on either
+/// (plan §8): the log already holds every record the edit dropped.
+pub(crate) fn step_history(ws: &mut WorldState, dir: Dir) -> Result<EditResult, String> {
+    // This bypasses `with_edit_inner`, so it must clear the live-sculpt workspace itself — undoing
     // the very stroke that owns the session is the dangerous case (its `fheight` would now describe
     // heights the world no longer has). See `SculptSession`.
     ws.sculpt_session = None;
-    ws.paste_placements.clear(); // 21.6: an undone paste must not leave a placement behind
-    // Take the world first: if none is loaded, error out before popping the undo stack, so a
+    ws.paste_placements.clear(); // 21.6: a stepped paste must not leave a placement behind
+    // Take the world first: if none is loaded, error out before popping the source stack, so a
     // stray call with no world can't silently discard an entry (harmless today since the stacks
     // are cleared with the world, but fragile ordering otherwise).
     let mut world = ws.world.take().ok_or("No world loaded")?;
-    let entry = match pop_undo(&mut ws.undo_stack, &mut ws.undo_bytes, &mut ws.undo_groups) {
+    let forward = dir == Dir::Redo;
+    let budget = ws.undo_budget;
+    let (style, lod) = (ws.map_style(), ws.view_lod); // read before `src`/`dst` borrow the stacks
+    // Source and destination stacks as (entries, byte total, group count) triples.
+    let (src, dst) = match dir {
+        Dir::Undo => (
+            (&mut ws.undo_stack, &mut ws.undo_bytes, &mut ws.undo_groups),
+            (&mut ws.redo_stack, &mut ws.redo_bytes, &mut ws.redo_groups),
+        ),
+        Dir::Redo => (
+            (&mut ws.redo_stack, &mut ws.redo_bytes, &mut ws.redo_groups),
+            (&mut ws.undo_stack, &mut ws.undo_bytes, &mut ws.undo_groups),
+        ),
+    };
+    let entry = match pop_undo(src.0, src.1, src.2) {
         Some(e) => e,
-        None => { ws.world = Some(world); return Err("Nothing to undo".into()); }
+        None => { ws.world = Some(world); return Err(dir.empty_msg().into()); }
     };
     let group = entry.group;
     let label = entry.operation.clone();
@@ -8184,22 +8502,21 @@ fn undo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
         let mut current = Some(entry);
         while let Some(entry) = current.take() {
             for s in &entry.chunks { affected.push((s.cx, s.cy)); }
-            let redo_snaps = restore_and_invert(&mut world, &entry);
-            // 27.8a-1: the entry's record ops, inverted in reverse. No air rule here (plan §8):
-            // the log already holds every record the edit dropped.
-            records_changed |= replay_records(&mut world.trailer, &entry.records, false);
+            let inverse = restore_and_invert(&mut world, &entry);
+            // 27.8a-1: the entry's record ops (inverted in reverse for undo, in order for redo).
+            records_changed |= replay_records(&mut world.trailer, &entry.records, forward);
             // The inverse names exactly the bytes just rewritten (band-granular dirty marks, 18.13).
-            written.extend(redo_snaps.iter().map(|s| (s.cx, s.cy, s.delta.band_mask())));
-            changed_cells += count_changed_cells(&world, &redo_snaps);
+            written.extend(inverse.iter().map(|s| (s.cx, s.cy, s.delta.band_mask())));
+            changed_cells += count_changed_cells(&world, &inverse);
             // Same delta-driven lamp maintenance as `with_edit_inner`: the inverse snapshots hold the
             // pre-restore bytes and `world` now holds the restored ones (audit H3).
-            apply_lamp_delta(&ws.lamp_index, &world, &redo_snaps);
-            // The redo entry carries the same ops, still forward.
-            push_undo(&mut ws.redo_stack, &mut ws.redo_bytes, &mut ws.redo_groups, UndoEntry::with_records(entry.operation, redo_snaps, entry.group, entry.records), ws.undo_budget);
+            apply_lamp_delta(&ws.lamp_index, &world, &inverse);
+            // The opposite stack's entry carries the same ops, still forward.
+            push_undo(dst.0, dst.1, dst.2, UndoEntry::with_records(entry.operation, inverse, entry.group, entry.records), budget);
             // Continue only for a group whose next entry down matches the same id.
             if let Some(g) = group {
-                if ws.undo_stack.back().map(|e| e.group) == Some(Some(g)) {
-                    current = pop_undo(&mut ws.undo_stack, &mut ws.undo_bytes, &mut ws.undo_groups);
+                if src.0.back().map(|e| e.group) == Some(Some(g)) {
+                    current = pop_undo(src.0, src.1, src.2);
                 }
             }
         }
@@ -8207,11 +8524,11 @@ fn undo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
         // `affected` stays the repaint/hint set; the dirty marks come from what was actually written.
         mark_dirty_chunks(&mut ws.dirty, Some(&world), &written);
         if records_changed { ws.dirty.mark_trailer(); }
-        patch_from_chunk_coords(&world, &affected, ws.map_style(), ws.view_lod)
+        patch_from_chunk_coords(&world, &affected, style, lod)
     }));
     let (patch, invalidate) = match run {
         Ok(r) => r,
-        Err(p) => return Err(keep_world_after_panic(ws, world, &affected, "Undo", &*p)),
+        Err(p) => return Err(keep_world_after_panic(ws, world, &affected, dir.panic_label(), &*p)),
     };
     ws.world = Some(world);
     arena_safe_point(ws);
@@ -8221,67 +8538,8 @@ fn undo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
         invalidate,
         undo_depth: ws.undo_groups,
         redo_depth: ws.redo_groups,
-        operation: label,
-        undo_dropped: false,
-        warnings: Vec::new(),
-        records: RecordChange { seq: ws.dirty.records_seq, ..Default::default() },
-        changed_cells,
-        world_epoch: ws.world_epoch,
-    })
-}
-
-/// Redo one logical unit — exact mirror of `undo_edit_inner`, popping from `redo_stack` and
-/// pushing inverses onto `undo_stack`.
-fn redo_edit_inner(ws: &mut WorldState) -> Result<EditResult, String> {
-    ws.sculpt_session = None; // bypasses with_edit_inner — clear the live-sculpt workspace (see SculptSession)
-    ws.paste_placements.clear(); // 21.6: same rule as undo — placements die on every undo/redo
-    let mut world = ws.world.take().ok_or("No world loaded")?;
-    let entry = match pop_undo(&mut ws.redo_stack, &mut ws.redo_bytes, &mut ws.redo_groups) {
-        Some(e) => e,
-        None => { ws.world = Some(world); return Err("Nothing to redo".into()); }
-    };
-    let group = entry.group;
-    let label = entry.operation.clone();
-    let mut affected: Vec<(i32, i32)> = Vec::new();
-    let mut written: Vec<(i32, i32, BandMask)> = Vec::new();
-    let mut records_changed = false;
-    let mut changed_cells = 0u64;
-
-    // 29.9b: same panic guard as undo (see there).
-    let run = panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut current = Some(entry);
-        while let Some(entry) = current.take() {
-            for s in &entry.chunks { affected.push((s.cx, s.cy)); }
-            let undo_snaps = restore_and_invert(&mut world, &entry);
-            records_changed |= replay_records(&mut world.trailer, &entry.records, true); // 27.8a-1, forward
-            written.extend(undo_snaps.iter().map(|s| (s.cx, s.cy, s.delta.band_mask())));
-            changed_cells += count_changed_cells(&world, &undo_snaps);
-            apply_lamp_delta(&ws.lamp_index, &world, &undo_snaps); // delta-driven lamp maintenance (audit H3)
-            push_undo(&mut ws.undo_stack, &mut ws.undo_bytes, &mut ws.undo_groups, UndoEntry::with_records(entry.operation, undo_snaps, entry.group, entry.records), ws.undo_budget);
-            if let Some(g) = group {
-                if ws.redo_stack.back().map(|e| e.group) == Some(Some(g)) {
-                    current = pop_undo(&mut ws.redo_stack, &mut ws.redo_bytes, &mut ws.redo_groups);
-                }
-            }
-        }
-
-        // `affected` stays the repaint/hint set; the dirty marks come from what was actually written.
-        mark_dirty_chunks(&mut ws.dirty, Some(&world), &written);
-        if records_changed { ws.dirty.mark_trailer(); }
-        patch_from_chunk_coords(&world, &affected, ws.map_style(), ws.view_lod)
-    }));
-    let (patch, invalidate) = match run {
-        Ok(r) => r,
-        Err(p) => return Err(keep_world_after_panic(ws, world, &affected, "Redo", &*p)),
-    };
-    ws.world = Some(world);
-    arena_safe_point(ws);
-
-    Ok(EditResult {
-        patch,
-        invalidate,
-        undo_depth: ws.undo_groups,
-        redo_depth: ws.redo_groups,
+        undo_top: top_operation(&ws.undo_stack),
+        redo_top: top_operation(&ws.redo_stack),
         operation: label,
         undo_dropped: false,
         warnings: Vec::new(),
@@ -8317,8 +8575,8 @@ fn copy_selection_inner(
     let height = y2 - y1 + 1;
     let depth  = z_max - z_min + 1;
     let check = |ws: &WorldState| -> Result<usize, String> {
-        let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(63);
-        validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
+        let lim = WorldLimits::of(ws.world.as_ref());
+        validate_selection(x1, y1, x2, y2, z_min, z_max, lim)?;
         ws.world.as_ref().ok_or("No world loaded")?;
         Ok(validate_clipboard_volume(width, height, depth)? as usize)
     };
@@ -8645,50 +8903,100 @@ fn paste_at_inner(
     elevation_offset: i32,
     ignore_air: bool,
 ) -> Result<EditResult, String> {
-    // Take the clipboard out instead of cloning its two (up to 256 MB each) arrays purely to
-    // satisfy the borrow checker (audit H4) — the edit closure only ever needs `&Clipboard`, and
-    // it's restored right after, so `ws.clipboard` is never observably absent to any other code
-    // (nothing else runs between `take` and the restore below).
-    let cb = ws.clipboard.take().ok_or("Clipboard is empty")?;
-    let (width, height, depth, z_anchor) = (cb.width, cb.height, cb.depth, cb.z_anchor);
-    let (block_types, paints, mask) = (&cb.block_types, &cb.paints, &cb.mask);
-
-    let x2_paste = paste_x + width  - 1;
-    let y2_paste = paste_y + height - 1;
-
-    let patch_rect = (paste_x, paste_y, x2_paste, y2_paste);
-
-    let label = format!("Paste {width}×{height}×{depth}");
-    let mut clipped = 0u32;
-    let mut result = with_edit(ws, &label, patch_rect, |world| {
-        let max_z = world_max_z(world);
-        clipped = paste_clipboard_at(world, paste_x, paste_y, block_types, paints,
-            width, height, depth, z_anchor, elevation_offset, ignore_air, max_z, mask.as_deref());
-        Ok(())
+    let mode = PasteMode { elevation_offset, ignore_air, terrain_above: None };
+    let result = with_clipboard_edit(ws, mode, |cb| PastePlan {
+        label: format!("Paste {}×{}×{}", cb.width, cb.height, cb.depth),
+        rect: (paste_x, paste_y, paste_x + cb.width - 1, paste_y + cb.height - 1),
+        placements: vec![(paste_x, paste_y)],
     });
-    if let Ok(r) = result.as_mut() { push_clip_warning(&mut r.warnings, clipped); }
     // 21.6 §3.2: remember what this paste put where — only when the pasted area equals the prefab
     // cell for cell (round-trip origin, unmasked, ignore-air off, the whole footprint inside the
     // world, committed Ok). Anything else — masked / ignore-air / clipped / terrain / scatter /
-    // array pastes — never records.
-    if result.is_ok() && !ignore_air && cb.mask.is_none() {
-        if let (Some(o), Some(world)) = (cb.origin, ws.world.as_ref()) {
-            let pz = z_anchor + elevation_offset;
-            let fits = o.rtid != 0
-                && paste_x >= 0 && paste_y >= 0
-                && (paste_x as i64 + width as i64) <= world.w_chunks as i64 * 16
-                && (paste_y as i64 + height as i64) <= world.h_chunks as i64 * 16
-                && pz >= 0 && pz + depth - 1 <= world_max_z(world);
-            if fits {
-                ws.paste_placements.push(Placement {
-                    x: paste_x, y: paste_y, z: pz, w: width, h: height, d: depth,
-                    ax: o.ax, ay: o.ay, az: o.az, rtid: o.rtid,
-                });
-                let extra = ws.paste_placements.len().saturating_sub(MAX_PLACEMENTS);
-                if extra > 0 { ws.paste_placements.drain(..extra); }
+    // array pastes — never records. (`with_clipboard_edit` has put the clipboard back by now.)
+    if result.is_ok() && !ignore_air {
+        if let (Some(cb), Some(world)) = (ws.clipboard.as_ref(), ws.world.as_ref()) {
+            if let (Some(o), None) = (cb.origin, cb.mask.as_ref()) {
+                let (width, height, depth) = (cb.width, cb.height, cb.depth);
+                let pz = cb.z_anchor + elevation_offset;
+                let fits = o.rtid != 0
+                    && paste_x >= 0 && paste_y >= 0
+                    && (paste_x as i64 + width as i64) <= world.w_chunks as i64 * 16
+                    && (paste_y as i64 + height as i64) <= world.h_chunks as i64 * 16
+                    && pz >= 0 && pz + depth - 1 <= world_max_z(world);
+                if fits {
+                    ws.paste_placements.push(Placement {
+                        x: paste_x, y: paste_y, z: pz, w: width, h: height, d: depth,
+                        ax: o.ax, ay: o.ay, az: o.az, rtid: o.rtid,
+                    });
+                    let extra = ws.paste_placements.len().saturating_sub(MAX_PLACEMENTS);
+                    if extra > 0 { ws.paste_placements.drain(..extra); }
+                }
             }
         }
     }
+    result
+}
+
+/// How every paste stamps the clipboard: shifted by `elevation_offset`, optionally skipping air, and
+/// either flat at `z_anchor` (`terrain_above: None`) or following the surface (`Some(above)` — one
+/// block above it when `above`).
+#[derive(Clone, Copy)]
+struct PasteMode {
+    elevation_offset: i32,
+    ignore_air: bool,
+    terrain_above: Option<bool>,
+}
+
+/// What a paste does: the undo label, the rect its patch must cover (the *true* extent of every
+/// placement, or chunks past it are never snapshotted and never repainted) and the top-left corners
+/// to stamp the clipboard at, in order.
+struct PastePlan {
+    label: String,
+    rect: (i32, i32, i32, i32),
+    placements: Vec<(i32, i32)>,
+}
+
+/// One placement of the clipboard at `(px, py)` — flat or terrain-following per `mode`. Scatter, array,
+/// terrain paste and plain paste all stamp through here, so they agree cell for cell. Returns the
+/// clipped-cell count.
+fn stamp_one(
+    world: &mut (impl VoxelViewMut + VoxelView),
+    cb: &Clipboard, mode: PasteMode, cap: Option<i32>, max_z: i32, (px, py): (i32, i32),
+) -> u32 {
+    let mask = cb.mask.as_deref();
+    match mode.terrain_above {
+        Some(above) => paste_terrain_at(world, px, py, &cb.block_types, &cb.paints,
+            cb.width, cb.height, cb.depth, mode.elevation_offset, mode.ignore_air, max_z, mask, cap, above),
+        None => paste_clipboard_at(world, px, py, &cb.block_types, &cb.paints,
+            cb.width, cb.height, cb.depth, cb.z_anchor, mode.elevation_offset, mode.ignore_air, max_z, mask),
+    }
+}
+
+/// The paste family's shared body (48.1): take the clipboard out, let `plan` say what to stamp where,
+/// run the stamps in one `with_edit`, turn the clipped count into a warning, put the clipboard back.
+///
+/// The clipboard is *taken* rather than cloned (audit H4: its two arrays can be 256 MB each) — the edit
+/// closure only ever needs `&Clipboard`, and it's restored before this returns, so `ws.clipboard` is never
+/// observably absent to other code (nothing runs in between). Callers hold `clipboard_shared()` first
+/// (lock order: durability → `CLIPBOARD_LOCK` → world).
+fn with_clipboard_edit(
+    ws: &mut WorldState,
+    mode: PasteMode,
+    plan: impl FnOnce(&Clipboard) -> PastePlan,
+) -> Result<EditResult, String> {
+    let cb = ws.clipboard.take().ok_or("Clipboard is empty")?;
+    let PastePlan { label, rect, placements } = plan(&cb);
+    // Cutaway: terrain pastes follow the sub-cap surface (cave floor), not the true surface.
+    let cap = ws.view_cap_z;
+    let mut clipped = 0u32;
+    let mut result = with_edit(ws, &label, rect, |world| {
+        let max_z = world_max_z(world);
+        for &at in &placements {
+            clipped += stamp_one(world, &cb, mode, cap, max_z, at);
+        }
+        Ok(())
+    });
+    if let Ok(r) = result.as_mut() { push_clip_warning(&mut r.warnings, clipped); }
     ws.clipboard = Some(cb);
     result
 }
@@ -8717,28 +9025,12 @@ fn paste_terrain_inner(
     ignore_air: bool,
     above_surface: bool,
 ) -> Result<EditResult, String> {
-    // See paste_at's comment (audit H4) — take instead of clone, restore after the edit.
-    let cb = ws.clipboard.take().ok_or("Clipboard is empty")?;
-    let (width, height, depth) = (cb.width, cb.height, cb.depth);
-    let (block_types, paints, mask) = (&cb.block_types, &cb.paints, &cb.mask);
-
-    let x2_paste = paste_x + width  - 1;
-    let y2_paste = paste_y + height - 1;
-
-    let patch_rect = (paste_x, paste_y, x2_paste, y2_paste);
-    let cap = ws.view_cap_z; // cutaway: follow the sub-cap surface (cave floor), not the true surface
-
-    let label = format!("Paste (terrain) {width}×{height}×{depth}");
-    let mut clipped = 0u32;
-    let mut result = with_edit(ws, &label, patch_rect, |world| {
-        let max_z = world_max_z(world);
-        clipped = paste_terrain_at(world, paste_x, paste_y, block_types, paints,
-            width, height, depth, elevation_offset, ignore_air, max_z, mask.as_deref(), cap, above_surface);
-        Ok(())
-    });
-    if let Ok(r) = result.as_mut() { push_clip_warning(&mut r.warnings, clipped); }
-    ws.clipboard = Some(cb);
-    result
+    let mode = PasteMode { elevation_offset, ignore_air, terrain_above: Some(above_surface) };
+    with_clipboard_edit(ws, mode, |cb| PastePlan {
+        label: format!("Paste (terrain) {}×{}×{}", cb.width, cb.height, cb.depth),
+        rect: (paste_x, paste_y, paste_x + cb.width - 1, paste_y + cb.height - 1),
+        placements: vec![(paste_x, paste_y)],
+    })
 }
 
 /// One terrain-following stamp of the clipboard at `(paste_x, paste_y)`: per column, `dz = 0` lands
@@ -8861,59 +9153,15 @@ fn extrude_selection(
     if count <= 0 { return Err("count must be at least 1".into()); }
     if count > 20 { return Err("count must be at most 20".into()); }
     let mut ws = write_ws(&state);
-
     // Non-rectangular selection: gate on the *source* footprint (mask only exists over the source
     // bbox). z± stacks the shape in place; x±/y± repeats the translated shape — each copy leaves
     // its unmasked cells untouched. Never evaluated at destination coords. No match → rect-only.
-    let mask = active_mask(&ws, x1, y1, x2, y2);
+    // The source buffers below are n bytes each, so the same cap as copy/cut (21.11).
+    let sel = Selection::open(&ws, [x1, y1, x2, y2, z_min, z_max], VolumeCap::Clipboard)?;
+    let (width, height, depth) = (sel.width(), sel.height(), sel.depth());
 
-    // Pre-buffer source blocks under borrow, then release before taking world.
-    let (max_z, src_types, src_paints, width, height, depth) = {
-        let world_ref = ws.world.as_ref().ok_or("No world loaded")?;
-        let max_z = world_max_z(world_ref);
-        validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
-
-        let width  = x2 - x1 + 1;
-        let height = y2 - y1 + 1;
-        let depth  = z_max - z_min + 1;
-        // Same cap as copy/cut: the two source buffers below are n bytes each (21.11).
-        let n = validate_clipboard_volume(width, height, depth)? as usize;
-        let mut src_types  = vec![0u8; n];
-        let mut src_paints = vec![0u8; n];
-        let mut chunk_key: Option<(i32, i32)> = None;
-        let mut chunk: Option<&[u8]> = None;
-
-        for dz in 0..depth {
-            let z    = z_min + dz;
-            let band = (z as usize) / 16;
-            let lz   = (z as usize) % 16;
-            for dy in 0..height {
-                let py     = y1 + dy;
-                let src_cy = py / 16 + world_ref.min_y;
-                let src_ly = (py % 16) as usize;
-                for dx in 0..width {
-                    let px     = x1 + dx;
-                    let src_cx = px / 16 + world_ref.min_x;
-                    let src_lx = (px % 16) as usize;
-                    let idx    = (dz * height * width + dy * width + dx) as usize;
-                    // One chunk slice per run of cells in the same chunk (37.N1b), indexed inside it.
-                    if chunk_key != Some((src_cx, src_cy)) {
-                        chunk_key = Some((src_cx, src_cy));
-                        chunk = world_ref.chunk_bytes(src_cx, src_cy);
-                    }
-                    if let Some(chunk) = chunk {
-                        let bi = band * 8192 + src_lx * 256 + src_ly * 16 + lz;
-                        let pi = bi + 4096;
-                        if pi < chunk.len() {
-                            src_types[idx]  = chunk[bi];
-                            src_paints[idx] = chunk[pi];
-                        }
-                    }
-                }
-            }
-        }
-        (max_z, src_types, src_paints, width, height, depth)
-    };
+    // Pre-buffer the source blocks under a read borrow, then release it before `with_edit` takes the world.
+    let (src_types, src_paints) = read_selection_buffers(ws.world.as_ref().ok_or("No world loaded")?, &sel);
 
     // Full XY footprint covering source + all copies (the render patch).
     let (ax1, ay1, ax2, ay2) = match axis.as_str() {
@@ -8927,9 +9175,51 @@ fn extrude_selection(
 
     let label = format!("Extrude {axis} ×{count}");
     with_edit(&mut ws, &label, rect, |world| {
-        extrude_write(world, x1, y1, &src_types, &src_paints, width, height, depth, z_min, max_z, &axis, count, ignore_air, mask.as_ref());
+        extrude_write(world, x1, y1, &src_types, &src_paints, width, height, depth, z_min, sel.max_z, &axis, count, ignore_air, sel.mask.as_ref());
         Ok(())
     })
+}
+
+/// The selection's blocks and paints in `stamp_columns`' layout (`dz * height * width + dy * width + dx`),
+/// read straight from the chunk bytes; cells over a missing chunk stay air. `sel` has passed the volume
+/// cap, so the two buffers are at most that many bytes each.
+fn read_selection_buffers(world: &LoadedWorld, sel: &Selection) -> (Vec<u8>, Vec<u8>) {
+    let (width, height, depth) = (sel.width(), sel.height(), sel.depth());
+    let n = (width as i64 * height as i64 * depth as i64) as usize;
+    let mut src_types  = vec![0u8; n];
+    let mut src_paints = vec![0u8; n];
+    let mut chunk_key: Option<(i32, i32)> = None;
+    let mut chunk: Option<&[u8]> = None;
+    for dz in 0..depth {
+        let z    = sel.z_min + dz;
+        let band = (z as usize) / 16;
+        let lz   = (z as usize) % 16;
+        for dy in 0..height {
+            let py     = sel.y1 + dy;
+            let src_cy = py / 16 + world.min_y;
+            let src_ly = (py % 16) as usize;
+            for dx in 0..width {
+                let px     = sel.x1 + dx;
+                let src_cx = px / 16 + world.min_x;
+                let src_lx = (px % 16) as usize;
+                let idx    = (dz * height * width + dy * width + dx) as usize;
+                // One chunk slice per run of cells in the same chunk (37.N1b), indexed inside it.
+                if chunk_key != Some((src_cx, src_cy)) {
+                    chunk_key = Some((src_cx, src_cy));
+                    chunk = world.chunk_bytes(src_cx, src_cy);
+                }
+                if let Some(chunk) = chunk {
+                    let bi = band * 8192 + src_lx * 256 + src_ly * 16 + lz;
+                    let pi = bi + 4096;
+                    if pi < chunk.len() {
+                        src_types[idx]  = chunk[bi];
+                        src_paints[idx] = chunk[pi];
+                    }
+                }
+            }
+        }
+    }
+    (src_types, src_paints)
 }
 
 /// Writes the N extrude copies of a pre-buffered source volume. The mask (if any) gates on the
@@ -8960,6 +9250,50 @@ fn extrude_write(
     }
 }
 
+/// The edit body of `move_selection`: capture the source volume, clear the (masked) source, then
+/// `stamp_columns` the buffer at `(x1+dx, y1+dy, z_min+dz)`. Returns the clipped-cell count. Split
+/// out so the tests run the real code, not a copy of it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn move_columns(
+    world: &mut EditView,
+    x1: i32, y1: i32, width: i32, height: i32, z_min: i32, depth: i32,
+    (dx, dy, dz): (i32, i32, i32), max_z: i32, mask: Option<&SelectionMask>,
+) -> u32 {
+    // Buffer in `stamp_columns`' layout: index `(ly * width + lx) + lz * plane` (z outermost).
+    // Each source column is read with one `read_column_bulk` (a chunk lookup and per-band
+    // `copy_from_slice`s) and scattered into it; the destination is then one `stamp_columns`.
+    let n = (width * height * depth) as usize;
+    let plane = (width * height) as usize;
+    let d = depth as usize;
+    let mut buf_bt = vec![0u8; n];
+    let mut buf_paint = vec![0u8; n];
+    let mut col_bt = vec![0u8; d];
+    let mut col_paint = vec![0u8; d];
+    for ly in 0..height {
+        for lx in 0..width {
+            read_column_bulk(world, x1 + lx, y1 + ly, z_min, depth, &mut col_bt, &mut col_paint);
+            let first = (ly * width + lx) as usize;
+            for lz in 0..d {
+                buf_bt[first + lz * plane] = col_bt[lz];
+                buf_paint[first + lz * plane] = col_paint[lz];
+            }
+        }
+    }
+    // Clear the (masked) source first, then write the (masked) dest — so an overlapping move
+    // never clears a cell it just wrote. Both passes gate on the same source-column predicate.
+    let zeros = vec![0u8; d];
+    for lx in 0..width {
+        for ly in 0..height {
+            if let Some(m) = mask { if !m.contains(x1 + lx, y1 + ly) { continue; } }
+            write_column_bulk(world, x1 + lx, y1 + ly, z_min, depth, &zeros, &zeros);
+        }
+    }
+    stamp_columns(world, x1 + dx, y1 + dy, &buf_bt, &buf_paint, width, height, depth,
+        false, max_z,
+        |lx, ly| mask.is_none_or(|m| m.contains(x1 + lx, y1 + ly)),
+        |_, _, _| Some(z_min + dz))
+}
+
 /// Moves the selection's contents by (dx, dy, dz) in one gesture: reads the source volume,
 /// clears it to air, then writes the buffer at the shifted position — one undo entry, unlike
 /// a manual cut+paste. Cells vacated by the move that fall inside the destination are simply
@@ -8973,72 +9307,42 @@ fn move_selection(
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
     let mut ws = write_ws(&state);
-    let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(63);
-    validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
-    if dx == 0 && dy == 0 && dz == 0 {
-        return Err("No movement".into());
-    }
+    move_selection_inner(&mut ws, x1, y1, x2, y2, z_min, z_max, dx, dy, dz)
+}
 
-    let width  = x2 - x1 + 1;
-    let height = y2 - y1 + 1;
-    let depth  = z_max - z_min + 1;
-    validate_volume(width, height, depth)?;
-    let (x1d, y1d, x2d, y2d) = (x1 + dx, y1 + dy, x2 + dx, y2 + dy);
-    let patch_rect = (x1.min(x1d), y1.min(y1d), x2.max(x2d), y2.max(y2d));
-    let label = format!("Move {width}×{height}×{depth}");
-
+/// `move_selection` minus the tauri `State` (callable from tests, per the `_inner` convention).
+///
+/// The destination goes through `stamp_columns`, like paste: a column that lands off the east/south
+/// edge, on a missing chunk or outside `0..=max_z` is counted and reported via `push_clip_warning`
+/// instead of being written into the wrong chunk. The buffer is the preset clipboard cap's size
+/// (`validate_clipboard_volume`), not the hard `MAX_CLIPBOARD_VOLUME`.
+#[allow(clippy::too_many_arguments)]
+fn move_selection_inner(
+    ws: &mut WorldState,
+    x1: i32, y1: i32, x2: i32, y2: i32,
+    z_min: i32, z_max: i32,
+    dx: i32, dy: i32, dz: i32,
+) -> Result<EditResult, String> {
     // A shaped selection moves only its footprint (dragging the box was the wand bug's twin). The
     // mask is per-column, so the same local `(lx,ly)` gate applies to both the source clear and the
     // destination write; `mask.contains` reads absolute *source* coords `(x1+lx, y1+ly)`.
-    let mask = active_mask(&ws, x1, y1, x2, y2);
-    let masked = mask.is_some();
+    let sel = Selection::open(ws, [x1, y1, x2, y2, z_min, z_max], VolumeCap::Clipboard)?;
+    if dx == 0 && dy == 0 && dz == 0 {
+        return Err("No movement".into());
+    }
+    let (width, height, depth, max_z) = (sel.width(), sel.height(), sel.depth(), sel.max_z);
+    let (x1d, y1d, x2d, y2d) = (x1 + dx, y1 + dy, x2 + dx, y2 + dy);
+    let patch_rect = (x1.min(x1d), y1.min(y1d), x2.max(x2d), y2.max(y2d));
+    let label = sel.label("Move");
+    let masked = sel.mask.is_some();
 
-    let result = with_edit(&mut ws, &label, patch_rect, |world| {
-        // Column-major buffer (lx,ly,lz) with lz innermost — audit M8: this is what lets each
-        // column's read/write go through one chunk lookup and per-band `copy_from_slice`s
-        // (`read_column_bulk`/`write_column_bulk`) instead of `width*height*depth` individual
-        // `read_block_abs`/`set_block_abs` calls, each of which redid the chunk lookup and
-        // band/offset arithmetic from scratch. 16 consecutive z levels are contiguous bytes in the
-        // world's own addressing, so this layout lets the bulk helpers copy them as slices.
-        let n = (width * height * depth) as usize;
-        let dstride = depth as usize;
-        let mut buf_bt = vec![0u8; n];
-        let mut buf_paint = vec![0u8; n];
-        for lx in 0..width {
-            for ly in 0..height {
-                let base = ((lx * height + ly) * depth) as usize;
-                read_column_bulk(world, x1 + lx, y1 + ly, z_min, depth,
-                    &mut buf_bt[base..base + dstride], &mut buf_paint[base..base + dstride]);
-            }
-        }
-        // Clear the (masked) source first, then write the (masked) dest — so an overlapping move
-        // never clears a cell it just wrote. Both passes gate on the same source-column predicate.
-        let zeros = vec![0u8; dstride];
-        for lx in 0..width {
-            for ly in 0..height {
-                if let Some(m) = &mask { if !m.contains(x1 + lx, y1 + ly) { continue; } }
-                write_column_bulk(world, x1 + lx, y1 + ly, z_min, depth, &zeros, &zeros);
-            }
-        }
-        // Destination z run clipped to [0, max_z] up front (same effect as the old per-layer
-        // `if tz < 0 || tz > max_z { continue }` skip, but as one contiguous sub-range per column
-        // instead of a per-lz branch).
-        let (tz0, tz1) = (z_min + dz, z_max + dz);
-        let (clip_lo, clip_hi) = (tz0.max(0), tz1.min(max_z));
-        if clip_lo <= clip_hi {
-            let skip_head = (clip_lo - tz0) as usize;
-            let run_len = (clip_hi - clip_lo + 1) as usize;
-            for lx in 0..width {
-                for ly in 0..height {
-                    if let Some(m) = &mask { if !m.contains(x1 + lx, y1 + ly) { continue; } }
-                    let base = ((lx * height + ly) * depth) as usize + skip_head;
-                    write_column_bulk(world, x1d + lx, y1d + ly, clip_lo, run_len as i32,
-                        &buf_bt[base..base + run_len], &buf_paint[base..base + run_len]);
-                }
-            }
-        }
+    let mut clipped = 0u32;
+    let mut result = with_edit(ws, &label, patch_rect, |world| {
+        clipped = move_columns(world, x1, y1, width, height, z_min, depth, (dx, dy, dz), max_z, sel.mask.as_ref());
         Ok(())
-    })?;
+    });
+    if let Ok(r) = result.as_mut() { push_clip_warning(&mut r.warnings, clipped); }
+    let result = result?;
 
     // Shape-preserving move: the selection box shifts by (dx,dy) on the frontend, so shift the stored
     // mask's bbox to match (bits and z are unchanged — the mask is a 2D footprint). The frontend
@@ -9090,9 +9394,6 @@ fn is_plantable(bt: u8) -> bool {
 // 0 = unpainted = dark green [10,63,13]; 22=[0,255,64]; 31=[0,191,48]; 40=[0,128,32]; 49=[0,64,16]
 pub(crate) const NORMAL_LEAF_PAINTS: [u8; 4] = [0, 22, 31, 40];
 const PINE_LEAF_PAINTS:   [u8; 3] = [31, 40, 49];
-// Snow biome: frosted foliage (white + light gray) and cold flowers (white + blue).
-pub(crate) const SNOW_LEAF_PAINTS:   [u8; 2] = [9, 18];     // white, 80% light gray
-pub(crate) const SNOW_FLOWER_PAINTS: [u8; 3] = [9, 6, 15];  // white, light blue, blue
 
 /// Deciduous mushroom-shaped tree (ported from NormalTree in reference, bug fixed: trunk placed
 /// after leaves so the log shows through the canopy, not overwritten by leaf blocks).
@@ -9234,6 +9535,9 @@ fn pick_leaf_paint(user: &[u8], default: &[u8], rng: &mut Rng64) -> u8 {
     pool[rng.range(0, pool.len() as i32 - 1) as usize]
 }
 
+/// Column cap for `generate_trees` (audit B-3): 64 Mi columns, an 8192² world's whole footprint.
+const MAX_TREE_COLUMNS: i64 = 64 * 1024 * 1024;
+
 /// Scatter trees across the XY footprint of the current selection.
 /// Each column in (x1..=x2, y1..=y2) is independently rolled against `density` (0–1).
 /// Trees are planted on the topmost solid block; columns over water, lava, cloud, or
@@ -9245,11 +9549,12 @@ fn generate_trees(
     x1: i32, y1: i32, x2: i32, y2: i32,
     tree_types: Vec<String>,
     density: f32,
-    leaf_paints: Vec<u8>,
+    leaf_paints: Vec<PaintId>,
     seed: Option<u64>,
     smart_placement: bool,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
+    let leaf_paints: Vec<u8> = leaf_paints.into_iter().map(PaintId::get).collect();
     if tree_types.is_empty() {
         return Err("No tree types selected".into());
     }
@@ -9270,9 +9575,12 @@ fn generate_trees(
     });
 
     let mut ws = write_ws(&state);
-    // Only validate XY; z is ignored (trees find the surface themselves).
-    if x2 < x1 || y2 < y1 {
-        return Err("Invalid selection bounds".into());
+    // Only XY matters; z is ignored (trees find the surface themselves). Order + clip to the world
+    // (B-3), then cap the column count so the loop under the write guard stays bounded.
+    let r = IpcRect::new(x1, y1, x2, y2, WorldLimits::of(ws.world.as_ref()))?;
+    let (x1, y1, x2, y2) = (r.x1, r.y1, r.x2, r.y2);
+    if r.width() * r.height() > MAX_TREE_COLUMNS {
+        return Err(format!("Selection is {} columns (limit {MAX_TREE_COLUMNS}). Select a smaller region.", r.width() * r.height()));
     }
     // Non-rectangular selection: only plant inside the shaped footprint. Canopy spill outside the
     // mask is accepted, same as the existing ±3 rect spill. No match → rect-only.
@@ -9641,7 +9949,7 @@ fn render_selection_lens_inner(
     context: i32, max_px: Option<u32>, top: bool,
 ) -> Result<SelectionLensPatch, String> {
     let world = ws.world.as_ref().ok_or("No world loaded")?;
-    validate_selection(x1, y1, x2, y2, z_min, z_max, world_max_z(world))?;
+    validate_selection(x1, y1, x2, y2, z_min, z_max, WorldLimits::of(Some(world)))?;
     let mask = active_mask(ws, x1, y1, x2, y2);
     let sel = render::SelRef { x1, y1, x2, y2, z_min, z_max, mask: mask.as_ref() };
     let context = context.clamp(0, 16);
@@ -9743,10 +10051,10 @@ pub(crate) fn simulate_fluid_field(
     base: u8,
     max_steps: usize,
 ) -> Vec<(i32, i32, i32, u8, u8)> {
-    let mut field: HashMap<(i32, i32, i32), (u8, u8)> = HashMap::new();
+    let mut field: FxHashMap<(i32, i32, i32), (u8, u8)> = FxHashMap::default();
     let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
 
-    let get = |field: &HashMap<(i32, i32, i32), (u8, u8)>, x: i32, y: i32, z: i32| -> (u8, u8) {
+    let get = |field: &FxHashMap<(i32, i32, i32), (u8, u8)>, x: i32, y: i32, z: i32| -> (u8, u8) {
         field.get(&(x, y, z)).copied().unwrap_or_else(|| get_block_at(world, x, y, z))
     };
 
@@ -9818,9 +10126,7 @@ fn simulate_flow(
         return Err("base must be 20 (water) or 23 (lava)".into());
     }
     let mut ws = write_ws(&state);
-    let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(63);
-    validate_selection(x1, y1, x2, y2, z_min, z_max, max_z)?;
-    let mask = active_mask(&ws, x1, y1, x2, y2);
+    let sel = Selection::open(&ws, [x1, y1, x2, y2, z_min, z_max], VolumeCap::Edit)?;
     // Seed only from inside the selection, but let the flow spread up to 3 cells past its edges — a
     // level-4 source's full ¾/½/¼ falloff radius — so a snug selection drawn tight around the source
     // doesn't clip the outer ripple rings (the reported "last 1–2 flow states missing"). Mirrors the
@@ -9832,13 +10138,12 @@ fn simulate_flow(
     let (fx2, fy2) = (x2 + FLOW_SPILL, y2 + FLOW_SPILL);
     // The flood grid covers the padded rect over the full z range — cap it like any other volume op.
     validate_volume(fx2 - fx1 + 1, fy2 - fy1 + 1, z_max - z_min + 1)?;
-    let rect = (fx1, fy1, fx2, fy2);
     let label = format!(
         "Simulate {} flow ({}×{})",
-        if base == 20 { "water" } else { "lava" }, x2 - x1 + 1, y2 - y1 + 1,
+        if base == 20 { "water" } else { "lava" }, sel.width(), sel.height(),
     );
-    with_edit(&mut ws, &label, rect, |world| {
-        simulate_flow_inner(world, x1, y1, x2, y2, fx1, fy1, fx2, fy2, z_min, z_max, include_existing_sources, base, mask.as_ref());
+    with_edit(&mut ws, &label, (fx1, fy1, fx2, fy2), |world| {
+        simulate_flow_inner(world, x1, y1, x2, y2, fx1, fy1, fx2, fy2, z_min, z_max, include_existing_sources, base, sel.mask.as_ref());
         Ok(())
     })
 }
@@ -9887,15 +10192,13 @@ fn pool_fill(
     x1: i32, y1: i32, x2: i32, y2: i32,
     click_x: i32, click_y: i32, click_z: i32,
     target_z: i32,
-    base: u8,
-    paint: u8,
+    base: BlockId,
+    paint: PaintId,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
+    let (base, paint) = (base.get(), paint.get());
     if base != 20 && base != 23 {
         return Err("base must be 20 (water) or 23 (lava)".into());
-    }
-    if paint > 54 {
-        return Err(format!("Invalid paint byte {paint}: must be 0–54"));
     }
     let mut ws = write_ws(&state);
     let max_z = ws.world.as_ref().map(world_max_z).unwrap_or(63);
@@ -9938,7 +10241,7 @@ fn pool_fill_inner(
         return Err("Pool Fill must start on an empty (air) cell".into());
     }
 
-    let mut visited: HashSet<(i32, i32, i32)> = HashSet::new();
+    let mut visited: FxHashSet<(i32, i32, i32)> = FxHashSet::default();
     let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
     visited.insert((click_x, click_y, click_z));
     queue.push_back((click_x, click_y, click_z));
@@ -10003,7 +10306,7 @@ fn flood_fill_bfs(
         return Err("Flood Fill must start on an empty (air) cell".into());
     }
 
-    let mut visited: HashSet<(i32, i32, i32)> = HashSet::new();
+    let mut visited: FxHashSet<(i32, i32, i32)> = FxHashSet::default();
     let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
     visited.insert((start_x, start_y, start_z));
     queue.push_back((start_x, start_y, start_z));
@@ -10038,10 +10341,20 @@ struct FloodPlan {
 #[tauri::command(async)]
 fn flood_fill_3d(
     start_x: i32, start_y: i32, start_z: i32,
+    block_type: BlockId,
+    paint: PaintId,
+    limit: u32,
+    state: tauri::State<'_, AppState>,
+) -> Result<EditResult, String> {
+    flood_fill_3d_inner(&state, start_x, start_y, start_z, block_type.get(), paint.get(), limit)
+}
+
+fn flood_fill_3d_inner(
+    state: &AppState,
+    start_x: i32, start_y: i32, start_z: i32,
     block_type: u8,
     paint: u8,
     limit: u32,
-    state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
     if block_type == 0 {
         return Err("Flood Fill can't place air. Arm a block first.".into());
@@ -10054,11 +10367,10 @@ fn flood_fill_3d(
     }
     let limit = (limit as usize).clamp(1, FLOOD_FILL_MAX_CELLS);
 
-    // Phase A (row 18.7): the BFS discovery runs under the *read* guard so tiles/3D
-    // fetches aren't stalled behind a 200 k-cell flood. `dirty.seq` is captured with it; the write
-    // guard below re-checks it and redoes the (cheap-by-comparison, rare) discovery if a writer
-    // landed in the gap — `RwLock` isn't upgradable, so the guard has to be dropped in between.
-    let plan = |world: &LoadedWorld| -> Result<FloodPlan, String> {
+    // Row 18.7: the BFS discovery runs under the *read* guard so tiles/3D fetches aren't stalled
+    // behind a 200 k-cell flood; `plan_then_commit` (45.2) re-plans under the write guard if an
+    // edit landed in the gap, and refuses if the world was swapped.
+    let (mut ws, FloodPlan { cells, rect, .. }) = plan_then_commit(state, "[FLOOD]", |_, world| {
         let cells = flood_fill_bfs(world, start_x, start_y, start_z, limit)?;
         let (mut x_min, mut y_min, mut x_max, mut y_max) = (start_x, start_y, start_x, start_y);
         for &(x, y, _) in &cells {
@@ -10066,20 +10378,7 @@ fn flood_fill_3d(
             x_max = x_max.max(x); y_max = y_max.max(y);
         }
         Ok(FloodPlan { cells, rect: (x_min, y_min, x_max, y_max), truncated: false })
-    };
-    let (seq_seen, first) = {
-        let ws = read_ws(&state);
-        let world = ws.world.as_ref().ok_or("No world loaded")?;
-        (ws.dirty.seq, plan(world)?)
-    };
-    let mut ws = write_ws(&state);
-    let FloodPlan { cells, rect, .. } = if ws.dirty.seq == seq_seen {
-        first
-    } else {
-        timing_log!("[FLOOD] world changed during BFS (seq {} -> {}) — redoing under the write guard", seq_seen, ws.dirty.seq);
-        drop(first);
-        plan(ws.world.as_ref().ok_or("No world loaded")?)?
-    };
+    })?;
     let n = cells.len();
     // `flood_fill_bfs` stops as soon as it reaches `limit`, so hitting it exactly (rather than the
     // BFS frontier simply running out first) means the fill was capped, not finished — surface that
@@ -10114,19 +10413,17 @@ fn quantize_wavy_level(h01: f64) -> u8 {
 #[allow(clippy::too_many_arguments)]
 fn generate_wavy_surface(
     x1: i32, y1: i32, x2: i32, y2: i32,
-    base: u8,
-    paint: u8,
+    base: BlockId,
+    paint: PaintId,
     wavelength: f32,
     amplitude: f32,
     seed: Option<u64>,
     mode: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
+    let (base, paint) = (base.get(), paint.get());
     if base != 20 && base != 23 {
         return Err("base must be 20 (water) or 23 (lava)".into());
-    }
-    if paint > 54 {
-        return Err(format!("Invalid paint byte {paint}: must be 0–54"));
     }
     if !matches!(mode.as_str(), "existing" | "fill") {
         return Err(format!("Unknown mode '{mode}': must be 'existing' or 'fill'"));
@@ -10282,7 +10579,7 @@ fn check_prefab_savable(cb: &Clipboard) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove `<dest>.savetmp` and `<dest>.bak.zip.tmp` left by a save/backup that crashed mid-write
+/// Remove `<dest>.savetmp`, `<dest>.bak.tmp` and `<dest>.bak.zip.tmp` left by a save/backup that crashed mid-write
 /// (and, for an `*.emod`, the container writers' `.compact`/`.creating`/`.converting`/`.spill`).
 /// Run at open time (after `recover_wal`), when nothing of ours is mid-save on this path.
 ///
@@ -10295,7 +10592,7 @@ fn sweep_orphan_save_temps(dest: &std::path::Path) {
 
 fn sweep_orphan_save_temps_aged(dest: &std::path::Path, min_age: std::time::Duration) {
     let emod_exts = if emod::is_emod_path(dest) { &emod::ORPHAN_SUFFIXES[..] } else { &[] };
-    for ext in [".savetmp", ".bak.zip.tmp"].iter().chain(emod_exts) {
+    for ext in [".savetmp", ".bak.tmp", ".bak.zip.tmp"].iter().chain(emod_exts) {
         let mut p = dest.as_os_str().to_owned();
         p.push(ext);
         let p = std::path::PathBuf::from(p);
@@ -10392,10 +10689,16 @@ fn deserialize_prefab(data: &[u8]) -> Result<Clipboard, String> {
 fn save_prefab(path: String, state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
     let _clip = clipboard_shared();
     let ws = read_ws(&state);
+    save_prefab_ws(&ws, std::path::Path::new(&path))
+}
+
+/// `save_prefab` over a borrowed state, so a test drives the real path (audit C-13: a block byte
+/// ≥ 128 from a damaged world or a crafted `.epfab` used to panic the tally *after* the file was written).
+fn save_prefab_ws(ws: &WorldState, path: &std::path::Path) -> Result<Vec<String>, String> {
     let cb = ws.clipboard.as_ref().ok_or("Clipboard is empty")?;
     check_prefab_savable(cb)?;
     let bytes = serialize_prefab(cb);
-    atomic_write(std::path::Path::new(&path), &bytes)?;
+    atomic_write(path, &bytes)?;
     let mut counts = [0u32; 128];
     for &b in &cb.block_types {
         if let Some(c) = counts.get_mut(b as usize) { *c += 1; }
@@ -10920,26 +11223,33 @@ fn rock_stamp_pad(p: &RockParams, radius: i32) -> i32 {
 /// the `with_edit` snapshot rect entirely — so the outer ring of every rock stamp was applied but
 /// never captured for undo. Both the snapshot rect and the sculpt scratch now come from here.
 fn sculpt_write_rect(
-    mode: &str,
+    mode: SculptMode,
     dial: Option<(i32, i32, i32)>,
     rock: &Option<RockParams>,
     x_min: i32, y_min: i32, x_max: i32, y_max: i32,
 ) -> (i32, i32, i32, i32) {
-    if !matches!(mode, "rock" | "carve") { return (x_min, y_min, x_max, y_max); }
-    // Mirrors the centre/radius resolution in `sculpt_stamp_body`'s "rock" | "carve" arm.
-    let (rcx, rcy, rr) = match dial {
-        Some((dcx, dcy, dr)) => (dcx, dcy, dr.max(1)),
-        None => (
-            (x_min + x_max) / 2,
-            (y_min + y_max) / 2,
-            ((x_max - x_min).max(y_max - y_min) / 2).max(1),
-        ),
-    };
+    if !mode.is_field() { return (x_min, y_min, x_max, y_max); }
+    let (rcx, rcy, rr) = field_dial(dial, (x_min, y_min, x_max, y_max));
     let pad = rock_stamp_pad(&rock.clone().unwrap_or_default(), rr);
     (
         x_min.min(rcx - rr - pad), y_min.min(rcy - rr - pad),
         x_max.max(rcx + rr + pad), y_max.max(rcy + rr + pad),
     )
+}
+
+/// The centre and radius a Rock/Carve stamp is centred on: its dial, or — for a stamp without one — the
+/// footprint bbox's centre and half-extent. ⚠️ **The single definition**: `sculpt_write_rect` sizes the
+/// undo snapshot/scratch with it and the field arm of `sculpt_stamp_body` stamps with it, and a mismatch
+/// silently drops writes outside the captured rect (it used to be written twice, with a "Mirrors…" comment).
+fn field_dial(dial: Option<(i32, i32, i32)>, (x_min, y_min, x_max, y_max): (i32, i32, i32, i32)) -> (i32, i32, i32) {
+    match dial {
+        Some((cx, cy, r)) => (cx, cy, r.max(1)),
+        None => (
+            (x_min + x_max) / 2,
+            (y_min + y_max) / 2,
+            ((x_max - x_min).max(y_max - y_min) / 2).max(1),
+        ),
+    }
 }
 
 /// Carve's view of the terrain for one stamp: the stroke's pre-stroke surface heights over the
@@ -11296,7 +11606,7 @@ fn field_stamp(
         // Step 7 (Rock) — pure union: air cells inside the combined field become the fill block.
         let bt = fill_bt.unwrap_or(2); // stone
         let pnt = fill_paint.unwrap_or(0);
-        let mut new_cells: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut new_cells: FxHashSet<(i32, i32, i32)> = FxHashSet::default();
         for iz in 0..d {
             let wz = z0 + iz as i32;
             for iy in 0..h {
@@ -11319,7 +11629,7 @@ fn field_stamp(
         // turns "no floating blobs" from a hope into a guarantee.
         if !new_cells.is_empty() {
             const ADJ6: [(i32, i32, i32); 6] = [(-1,0,0),(1,0,0),(0,-1,0),(0,1,0),(0,0,-1),(0,0,1)];
-            let mut keep: HashSet<(i32, i32, i32)> = HashSet::new();
+            let mut keep: FxHashSet<(i32, i32, i32)> = FxHashSet::default();
             let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
             for &(x, y, z) in &new_cells {
                 let touches_old = ADJ6.iter().any(|(dx, dy, dz)| {
@@ -11477,7 +11787,7 @@ fn round_dither(raw: f64, softness: f64, x: i32, y: i32) -> i32 {
 /// (`sculpt_terrain_inner` / `sculpt_terrain_batch_inner`, still what the tests drive) and the
 /// read/write-split path the command itself takes (`sculpt_split`, audit H1).
 struct SculptArgs {
-    mode: String,
+    mode: SculptMode,
     strength: i32,
     strength_eff: f64,
     seed: u64,
@@ -11527,7 +11837,7 @@ fn sculpt_flush_rect(args: &SculptArgs, stamps: &[SculptStamp]) -> Option<(i32, 
     let (mut x1, mut y1, mut x2, mut y2) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for st in stamps {
         let (bx1, by1, bx2, by2) = st.bbox()?;
-        let (wx1, wy1, wx2, wy2) = sculpt_write_rect(&args.mode, st.dial, &args.rock, bx1, by1, bx2, by2);
+        let (wx1, wy1, wx2, wy2) = sculpt_write_rect(args.mode, st.dial, &args.rock, bx1, by1, bx2, by2);
         x1 = x1.min(wx1); y1 = y1.min(wy1);
         x2 = x2.max(wx2); y2 = y2.max(wy2);
     }
@@ -11544,29 +11854,17 @@ fn run_sculpt_flush(
     stamps: &[SculptStamp],
 ) -> Result<(), String> {
     for st in stamps {
-        let Some((x1, y1, x2, y2)) = st.bbox() else { continue };
-        sculpt_stamp_body(
-            view, session, &st.points, st.dial, a.cap, a.softness, &a.profile, a.clip_rect, a.mask.as_ref(),
-            a.mode.as_str(), a.strength, a.strength_eff, a.seed, a.block_type, a.paint, a.freq,
-            a.noise_mode.as_deref(), a.grab_delta, a.anchor_x, a.anchor_y, a.slope_dx, a.slope_dy,
-            a.smear_dx, a.smear_dy, &a.rock, x1, y1, x2, y2,
-        )?;
+        let Some(bbox) = st.bbox() else { continue };
+        sculpt_stamp_body(view, session, a, st, bbox)?;
     }
     Ok(())
-}
-
-/// `"Raise"`, `"Rock"`, … — the mode name with its first character upper-cased, for undo labels.
-fn sculpt_mode_label(mode: &str) -> String {
-    mode.chars().next()
-        .map(|c| c.to_uppercase().to_string() + &mode[1..])
-        .unwrap_or_else(|| mode.to_string())
 }
 
 /// Rock writes a deterministic volumetric field rather than blending toward a float target, so it
 /// never accumulates into `fheight` and must not leave a session behind. Carve is the exception:
 /// it persists the session (for `carve_ref`, its pre-stroke heightmap) across a stroke's stamps.
-fn sculpt_persists_session(mode: &str, group: Option<u64>) -> bool {
-    group.is_some() && mode != "rock"
+fn sculpt_persists_session(mode: SculptMode, group: Option<u64>) -> bool {
+    group.is_some() && mode != SculptMode::Rock
 }
 
 /// Pull the float workspace belonging to this stroke out of `ws`, or start a fresh one. Taken out
@@ -11578,15 +11876,117 @@ fn take_sculpt_session(ws: &mut WorldState, group: Option<u64>) -> SculptSession
     }
 }
 
-#[tauri::command(async)]
-#[allow(clippy::too_many_arguments)]
-fn sculpt_terrain(
+/// A sculpt flush as the webview sent it, before anything is resolved (48.2). `sculpt_terrain` builds one
+/// from its wire arguments and the `#[cfg(test)]` entry points build the same, so the strength clamp,
+/// the fractional strength, softness, the profile default, the dial and its footprint, the batched
+/// centres and the label exist **once**, in [`SculptRequest::resolve`].
+struct SculptRequest {
     points: Option<Vec<SculptPoint>>,
-    mode: String,
+    mode: SculptMode,
     strength: i32,
     seed: u64,
     block_type: Option<u8>,
     paint: Option<u8>,
+    freq: Option<f64>,
+    noise_mode: Option<String>,
+    softness: Option<f64>,
+    profile: Option<String>,
+    grab_delta: Option<i32>,
+    anchor_x: Option<i32>,
+    anchor_y: Option<i32>,
+    stamp_cx: Option<i32>,
+    stamp_cy: Option<i32>,
+    stamp_radius: Option<i32>,
+    use_cap: Option<bool>,
+    slope_dx: Option<f64>,
+    slope_dy: Option<f64>,
+    smear_dx: Option<i32>,
+    smear_dy: Option<i32>,
+    /// Live-stroke batching (row 6): every stamp centre queued since the last flush, one stamp each.
+    stamp_centers: Option<Vec<[i32; 2]>>,
+    /// Row 6: server-side selection clip — cells outside get weight 0.
+    clip_rect: Option<[i32; 4]>,
+    /// Fractional per-stamp strength override for delta modes (the UI still ships the integer 1–8).
+    strength_f: Option<f64>,
+    rock: Option<RockParams>,
+}
+
+impl SculptRequest {
+    /// The cutaway ceiling this flush sculpts under: normally the exposed sub-cap surface
+    /// (`view_cap_z`); `use_cap: false` (3D pane, which is not clipped by cutaway) targets the true surface.
+    fn cap_from(&self, view_cap_z: Option<i32>) -> Option<i32> {
+        if self.use_cap.unwrap_or(true) { view_cap_z } else { None }
+    }
+
+    /// Resolve the request into its mode parameters, its stamps and the undo label. `cap` is
+    /// [`cap_from`](Self::cap_from) and `mask` the stored selection mask for `clip_rect`
+    /// ([`sculpt_mask`]) — the only world state resolution needs, so callers read it under their own
+    /// guard and this builds the (possibly large) footprints without one.
+    fn resolve(
+        self,
+        cap: Option<i32>,
+        mask: Option<std::sync::Arc<SelectionMask>>,
+    ) -> Result<(SculptArgs, Vec<SculptStamp>, String), String> {
+        let strength = self.strength.clamp(1, 8);
+        let args = SculptArgs {
+            strength,
+            // Fractional strength for additive modes when supplied, else the integer slider value.
+            strength_eff: self.strength_f.map(|f| f.clamp(0.0, 64.0)).unwrap_or(strength as f64),
+            softness: self.softness.unwrap_or(0.0).clamp(0.0, 1.0),
+            profile: self.profile.unwrap_or_else(|| "smooth".into()),
+            mode: self.mode, seed: self.seed, block_type: self.block_type, paint: self.paint, freq: self.freq,
+            noise_mode: self.noise_mode, grab_delta: self.grab_delta, anchor_x: self.anchor_x, anchor_y: self.anchor_y,
+            slope_dx: self.slope_dx, slope_dy: self.slope_dy, smear_dx: self.smear_dx, smear_dy: self.smear_dy,
+            clip_rect: self.clip_rect, mask, rock: self.rock, cap,
+        };
+        let name = args.mode.label();
+
+        // Live-stroke batching: each centre becomes its own stamp; they run sequentially inside one
+        // flush, so each sees the previous one's result and the float session accumulates across them.
+        if let Some(centers) = self.stamp_centers.filter(|c| !c.is_empty()) {
+            if centers.len() > SCULPT_MAX_STAMPS {
+                return Err(format!("Too many stamps in one flush ({}, limit {SCULPT_MAX_STAMPS})", centers.len()));
+            }
+            let r = self.stamp_radius.unwrap_or(0);
+            let label = format!("{name} ({} stamps)", centers.len());
+            let stamps = centers.into_iter()
+                .map(|c| {
+                    let (cx, cy, r) = sculpt_dial(c[0], c[1], r);
+                    SculptStamp { points: dial_disc_points(cx, cy, r), dial: Some((cx, cy, r)) }
+                })
+                .collect();
+            return Ok((args, stamps, label));
+        }
+
+        // A "dial" stamp is one with a single well-defined centre + radius: it drives the per-stamp
+        // radial falloff and the backend disc footprint. Explicit non-empty points win; otherwise a
+        // filled disc from the dial. Neither → "No points".
+        let dial = match (self.stamp_cx, self.stamp_cy, self.stamp_radius) {
+            (Some(cx), Some(cy), Some(r)) => Some(sculpt_dial(cx, cy, r)),
+            _ => None,
+        };
+        let points = match self.points {
+            Some(p) if !p.is_empty() => p,
+            _ => match dial {
+                Some((cx, cy, r)) => dial_disc_points(cx, cy, r),
+                None => return Err("No points".into()),
+            },
+        };
+        if points.is_empty() { return Err("No points".into()); }
+        let label = format!("{name} ({} pts)", points.len());
+        Ok((args, vec![SculptStamp { points, dial }], label))
+    }
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+fn sculpt_terrain(
+    points: Option<Vec<SculptPoint>>,
+    mode: SculptMode,
+    strength: i32,
+    seed: u64,
+    block_type: Option<BlockId>,
+    paint: Option<PaintId>,
     freq: Option<f64>,
     noise_mode: Option<String>,
     softness: Option<f64>,
@@ -11609,58 +12009,21 @@ fn sculpt_terrain(
     rock: Option<RockParams>,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
-    // Phase 0 — exclusive, but only for as long as it takes to read the flush's inputs out of the
-    // state. `view_cap_z` is the only world state the resolution below consults.
-    let (cap, mask) = {
+    let req = SculptRequest {
+        points, mode, strength, seed, block_type: block_type.map(BlockId::get), paint: paint.map(PaintId::get),
+        freq, noise_mode, softness, profile, grab_delta, anchor_x, anchor_y, stamp_cx, stamp_cy, stamp_radius,
+        use_cap, slope_dx, slope_dy, smear_dx, smear_dy, stamp_centers, clip_rect, strength_f, rock,
+    };
+    // Phase 0 — shared, but only for as long as it takes to read the flush's inputs out of the
+    // state. `view_cap_z` and the stored mask are the only world state the resolution below consults.
+    let (cap, mask, seen) = {
         let ws = read_ws(&state);
         if ws.world.is_none() { return Err("No world loaded".into()); }
-        (if use_cap.unwrap_or(true) { ws.view_cap_z } else { None }, sculpt_mask(&ws, clip_rect))
+        (req.cap_from(ws.view_cap_z), sculpt_mask(&ws, req.clip_rect), WorldStamp::of(&ws))
     };
-
-    let args = SculptArgs {
-        strength: strength.clamp(1, 8),
-        // Fractional strength for additive modes when supplied, else the integer slider value.
-        strength_eff: strength_f.map(|f| f.clamp(0.0, 64.0)).unwrap_or(strength.clamp(1, 8) as f64),
-        softness: softness.unwrap_or(0.0).clamp(0.0, 1.0),
-        profile: profile.unwrap_or_else(|| "smooth".into()),
-        mode, seed, block_type, paint, freq, noise_mode, grab_delta, anchor_x, anchor_y,
-        slope_dx, slope_dy, smear_dx, smear_dy, clip_rect, mask, rock, cap,
-    };
-
-    // Live-stroke batching (row 6): a live 2D stroke ships every stamp centre queued since the last
-    // flush in one call. Each centre becomes its own stamp; they run sequentially inside one flush,
-    // so each sees the previous one's result and the float session accumulates across them.
-    let (stamps, label) = match stamp_centers.filter(|c| !c.is_empty()) {
-        Some(centers) => {
-            let r = stamp_radius.unwrap_or(0).max(0);
-            let label = format!("{} ({} stamps)", sculpt_mode_label(&args.mode), centers.len());
-            let stamps = centers.into_iter()
-                .map(|c| SculptStamp { points: dial_disc_points(c[0], c[1], r), dial: Some((c[0], c[1], r)) })
-                .collect();
-            (stamps, label)
-        }
-        None => {
-            // A "dial" stamp is one with a single well-defined centre + radius. Explicit non-empty
-            // points win; otherwise generate a filled disc from the dial. Neither → "No points".
-            let dial: Option<(i32, i32, i32)> = match (stamp_cx, stamp_cy, stamp_radius) {
-                (Some(cx), Some(cy), Some(r)) => Some((cx, cy, r)),
-                _ => None,
-            };
-            let points: Vec<SculptPoint> = match points {
-                Some(p) if !p.is_empty() => p,
-                _ => match dial {
-                    Some((cx, cy, r)) => dial_disc_points(cx, cy, r),
-                    None => return Err("No points".into()),
-                },
-            };
-            if points.is_empty() { return Err("No points".into()); }
-            let label = format!("{} ({} pts)", sculpt_mode_label(&args.mode), points.len());
-            (vec![SculptStamp { points, dial }], label)
-        }
-    };
-
+    let (args, stamps, label) = req.resolve(cap, mask)?;
     let rect = sculpt_flush_rect(&args, &stamps).ok_or("No points")?;
-    sculpt_split(&state, &label, rect, group_id, &args, &stamps)
+    sculpt_split(&state, seen, &label, rect, group_id, &args, &stamps)
 }
 
 /// Run one sculpt flush with its **compute phase under the shared read guard** and only its commit
@@ -11681,39 +12044,46 @@ fn sculpt_terrain(
 /// `ws.sculpt_session` is taken here and only reinstated for a stroke that should keep it (see
 /// `SculptSession`), and the post-edit bookkeeping goes through the shared `finish_edit`.
 ///
-/// **Staleness.** Between dropping the read guard and taking the write guard another writer could
-/// land, which would make the scratch's pre-image stale and its wholesale write clobber that edit.
-/// `dirty.seq` — bumped by every `mark_chunks`/`mark_header`/`clear_all`, i.e. by every path that
-/// mutates world bytes — is captured under the read guard and re-checked under the write guard; if
-/// it moved, the scratch is thrown away and the stamp is simply re-run under the write guard, with
-/// a fresh float workspace (a foreign edit is exactly the condition `with_edit_inner` clears the
-/// session for). In practice this never fires: the frontend keeps one sculpt flush in flight at a
-/// time and nothing else writes while a brush is held.
+/// **Staleness (45.2).** Between dropping the read guard and taking the write guard another writer
+/// could land, which would make the scratch's pre-image stale and its wholesale write clobber that
+/// edit, or the world could be swapped or closed. A [`WorldStamp`] is taken under the first guard
+/// and checked under the commit guard, before the world is taken: `Swapped` refuses with
+/// `WORLD_CHANGED` and drops the session (it belongs to the old world, A-4); `Edited` throws the
+/// scratch away and re-runs the stamp under the write guard, with a fresh float workspace (a
+/// foreign edit is exactly the condition `with_edit_inner` clears the session for). In practice
+/// neither fires: the frontend keeps one sculpt flush in flight at a time and nothing else writes
+/// while a brush is held. It doesn't fit `plan_then_commit`'s shape because phase 0 takes the
+/// session mutably under a write guard.
+///
+/// `seen` is the caller's stamp from the guard it read the flush's inputs under (`view_cap_z`, the
+/// mask), so a swap before phase 0 is refused too rather than sculpting the new world with the old
+/// one's inputs.
 fn sculpt_split(
-    state: &tauri::State<'_, AppState>,
+    state: &AppState,
+    seen: WorldStamp,
     operation: &str,
     rect: (i32, i32, i32, i32),
     group: Option<u64>,
     args: &SculptArgs,
     stamps: &[SculptStamp],
 ) -> Result<EditResult, String> {
-    // `seq_seen` is captured **here**, not in the compute phase, so the staleness check below
-    // covers both windows the guard is released in: taking the session → building the scratch, and
+    // The stamp is taken **here**, not in the compute phase, so the staleness check below covers
+    // both windows the guard is released in: taking the session → building the scratch, and
     // building the scratch → committing it. The scratch itself would still be valid if a foreign
     // edit landed in the first window (it is built from whatever the world holds at that moment),
     // but the float workspace taken here would not be — `with_edit_inner` clears it on exactly that
-    // event. `dirty.seq` is monotonic, so one comparison against the earliest point covers both.
-    let (mut session, seq_seen) = {
+    // event. The edit counter is monotonic, so one comparison against the earliest point covers both.
+    let (mut session, stamp) = {
         let mut ws = write_ws(state);
-        if ws.world.is_none() { return Err("No world loaded".into()); }
-        let seq = ws.dirty.seq;
-        (take_sculpt_session(&mut ws, group), seq)
+        if seen.since(&ws) == Since::Swapped { return Err(WORLD_CHANGED.into()); }
+        (take_sculpt_session(&mut ws, group), WorldStamp::of(&ws))
     };
 
     // ── Compute: shared guard. Nothing here touches the mmap's bytes mutably.
     let chunks = {
         let ws = read_ws(state);
-        let world = ws.world.as_ref().ok_or("No world loaded")?;
+        if stamp.since(&ws) == Since::Swapped { return Err(WORLD_CHANGED.into()); }
+        let world = ws.world.as_ref().ok_or(WORLD_CHANGED)?;
         let coords = affected_chunk_coords(world, rect.0, rect.1, rect.2, rect.3);
         let mut scratch = ChunkScratch::new(world, &coords);
         // A failed stamp abandons the float workspace, exactly as the in-guard path does by never
@@ -11725,18 +12095,27 @@ fn sculpt_split(
     };
 
     // ── Commit: exclusive guard, for the memcpy + bookkeeping only.
+    between_guards(state);
     let mut ws = write_ws(state);
-    let mut world = ws.world.take().ok_or("No world loaded")?;
-    let seq_now = ws.dirty.seq;
+    // Checked before the world is taken: a swapped world is never touched (A-4).
+    let restamp = match stamp.since(&ws) {
+        Since::Swapped => {
+            timing_log!("[SCULPT] world swapped during compute — refused");
+            return Err(WORLD_CHANGED.into());
+        }
+        Since::Edited => true,
+        Since::Same => false,
+    };
+    let mut world = ws.world.take().ok_or(WORLD_CHANGED)?;
     let (style, view_lod) = (ws.map_style(), ws.view_lod);
     // 29.9b: the world is taken from here to the patch render, so a panic in the commit (or the
     // restamp) goes through `keep_world_after_panic`. The scratch only ever owns chunks under
     // `rect`, so `affected_chunk_coords(rect)` covers every chunk the commit could have written.
     let run = panic::catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
-        let pre_snap = if seq_now == seq_seen {
+        let pre_snap = if !restamp {
             chunks.commit(&mut world)
         } else {
-            timing_log!("[SCULPT] world changed during compute (seq {} -> {}) — restamping under the write guard", seq_seen, seq_now);
+            timing_log!("[SCULPT] world edited during compute — restamping under the write guard");
             drop(chunks);
             // A fresh session on purpose: for Carve this re-captures `carve_ref` from the current
             // (already-cut-by-someone-else) world, so this one flush can dig a step deeper than the
@@ -11766,10 +12145,23 @@ fn sculpt_split(
         }
     };
     ws.world = Some(world);
-    if sculpt_persists_session(&args.mode, group) {
+    if sculpt_persists_session(args.mode, group) {
         ws.sculpt_session = Some(session);
     }
     finish_edit(&mut ws, operation, group, patch, invalidate, pre_snap, Vec::new())
+}
+
+/// Largest sculpt dial radius, centre-count per flush and centre coordinate (audit B-3). An unclamped
+/// radius made `dial_disc_points` O(r²) with a wrapping `dx*dx` and `Rock`'s `w·h·d` f32 buffers an
+/// OOM abort; 256 is far beyond the UI's brush. Clamp the dial **once, at the source**: the footprint,
+/// the write rect and the Rock/Carve arm all read the same tuple, and a mismatch drops writes.
+const SCULPT_MAX_RADIUS: i32 = 256;
+const SCULPT_MAX_STAMPS: usize = 4096;
+const SCULPT_COORD_LIM: i32 = 1 << 20;
+
+fn sculpt_dial(cx: i32, cy: i32, r: i32) -> (i32, i32, i32) {
+    (cx.clamp(-SCULPT_COORD_LIM, SCULPT_COORD_LIM), cy.clamp(-SCULPT_COORD_LIM, SCULPT_COORD_LIM),
+     r.clamp(0, SCULPT_MAX_RADIUS))
 }
 
 /// Filled disc footprint around a dial stamp centre — same `(dx² + dy²) <= (r + 0.5)²` convention
@@ -11794,43 +12186,27 @@ fn dial_disc_points(cx: i32, cy: i32, r: i32) -> Vec<SculptPoint> {
 /// for N stamps instead of N of each (audit M1). Mutates `world`/`session` in place; height_map and
 /// weight are recomputed per call (cheap: footprint-sized, no chunk snapshot involved) so each stamp
 /// in a batch reads the *previous* stamp's committed heights, exactly like N sequential single-stamp
-/// calls would.
-#[allow(clippy::too_many_arguments)]
+/// calls would. `a` is the flush's mode parameters, `st` this stamp's footprint and dial, and `bbox`
+/// the footprint's bounding box (`SculptStamp::bbox`, which the caller already holds).
 fn sculpt_stamp_body(
     world: &mut impl VoxelViewMut,
     session: &mut SculptSession,
-    points: &[SculptPoint],
-    dial: Option<(i32, i32, i32)>,
-    cap: Option<i32>,
-    softness: f64,
-    profile: &str,
-    clip_rect: Option<[i32; 4]>,
-    mask: Option<&std::sync::Arc<SelectionMask>>,
-    mode: &str,
-    strength: i32,
-    strength_eff: f64,
-    seed: u64,
-    block_type: Option<u8>,
-    paint: Option<u8>,
-    freq: Option<f64>,
-    noise_mode: Option<&str>,
-    grab_delta: Option<i32>,
-    anchor_x: Option<i32>,
-    anchor_y: Option<i32>,
-    slope_dx: Option<f64>,
-    slope_dy: Option<f64>,
-    smear_dx: Option<i32>,
-    smear_dy: Option<i32>,
-    rock: &Option<RockParams>,
-    x_min: i32,
-    y_min: i32,
-    x_max: i32,
-    y_max: i32,
+    a: &SculptArgs,
+    st: &SculptStamp,
+    (x_min, y_min, x_max, y_max): (i32, i32, i32, i32),
 ) -> Result<(), String> {
+    // The arms below read the flush's parameters by their bare names.
+    let (points, dial) = (&st.points[..], st.dial);
+    let (mode, cap, softness, clip_rect) = (a.mode, a.cap, a.softness, a.clip_rect);
+    let (strength, strength_eff, seed) = (a.strength, a.strength_eff, a.seed);
+    let (block_type, paint, freq, grab_delta) = (a.block_type, a.paint, a.freq, a.grab_delta);
+    let (anchor_x, anchor_y, slope_dx, slope_dy) = (a.anchor_x, a.anchor_y, a.slope_dx, a.slope_dy);
+    let (smear_dx, smear_dy) = (a.smear_dx, a.smear_dy);
+    let (profile, noise_mode, mask, rock) = (a.profile.as_str(), a.noise_mode.as_deref(), a.mask.as_ref(), &a.rock);
     // `carve_ref` describes the world as it was before this stroke's Carve stamps; any other mode
     // may change those heights (a Shift → Smooth mid-stroke shares the group), so drop it. The
     // Carve arm clears `fheight` for the mirror-image reason. See `SculptSession`.
-    if mode != "carve" { session.carve_ref.clear(); }
+    if mode != SculptMode::Carve { session.carve_ref.clear(); }
     // Pre-read all heights and surface blocks while we have a shared ref. Smooth/erode/
     // thermal read the full 8-neighbourhood, so widen the pre-read beyond the footprint.
     let height_map: HashMap<(i32, i32), (i32, u8, u8)> = {
@@ -11929,7 +12305,7 @@ fn sculpt_stamp_body(
         round_dither(raw, softness, x, y)
     };
     match mode {
-        "smooth" => {
+        SculptMode::Smooth => {
             // Iterated 8-connected averaging (cardinals 1, diagonals √½, centre 1). Runs
             // `strength` Jacobi passes over a local working copy seeded from `height_map`: each
             // pass reads the *previous* pass's heights (never values updated within the same
@@ -11965,15 +12341,15 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, final_z, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "raise" | "lower" => {
-            let sign = if mode == "raise" { 1 } else { -1 };
+        SculptMode::Raise | SculptMode::Lower => {
+            let sign = if mode == SculptMode::Raise { 1 } else { -1 };
             for p in points {
                 let Some(&(cur_z, surf_bt, surf_paint)) = height_map.get(&(p.x, p.y)) else { continue };
                 let target = blend(cur_z, cur_z as f64 + sign as f64 * strength_eff, weight(p.x, p.y), p.x, p.y);
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "noise" => {
+        SculptMode::Noise => {
             // Coherent displacement (spatially correlated) instead of white noise.
             // "mountains" uses ridged multifractal (sharp ridgelines, pushes up);
             // "hills" (default) uses fbm (smooth rolling billows, ± around current).
@@ -12000,7 +12376,7 @@ fn sculpt_stamp_body(
                 }
             }
         }
-        "flatten" => {
+        SculptMode::Flatten => {
             // Level to the pointer-down column's height (stroke-start), falling back to
             // the footprint average when no anchor was supplied.
             let target_z = anchor_x.zip(anchor_y)
@@ -12019,7 +12395,7 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "thermal" => {
+        SculptMode::Thermal => {
             // Talus-angle erosion: any column whose drop to its lowest neighbour exceeds
             // the max stable slope (talus) sheds the excess, proportional to how far over
             // it is. `strength` sets the talus threshold (steeper allowed at low strength).
@@ -12041,7 +12417,7 @@ fn sculpt_stamp_body(
                 }
             }
         }
-        "grab" => {
+        SculptMode::Grab => {
             // Drag-controlled displacement: raise (+) or lower (−) every column by the
             // vertical drag distance, shaped by the radial falloff so the pulled region
             // domes up / dishes down smoothly rather than as a flat plateau.
@@ -12053,7 +12429,7 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "hydro" => {
+        SculptMode::Hydro => {
             // Beyer-style droplet hydraulic erosion (the standard SebLague formulation).
             // Droplets flow in *continuous* float position, steered by the bilinear-interpolated
             // height gradient with inertia; they erode downhill — spread over an erosion-radius
@@ -12224,7 +12600,7 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "stamp" => {
+        SculptMode::Stamp => {
             // Retexture the surface block by local steepness (max height diff to an
             // 8-neighbour): flat → grass, moderate → dirt, steep → stone. Purely repaints
             // the top block; never changes heights. Ignores an explicit fill block.
@@ -12236,7 +12612,7 @@ fn sculpt_stamp_body(
                 set_block_abs(world, p.x, p.y, cur_z, classify_by_slope(slope), 0);
             }
         }
-        "terrace" => {
+        SculptMode::Terrace => {
             // Quantize each column's height to N-block steps (Strength doubles as step size).
             let step = strength.max(1);
             for p in points {
@@ -12246,7 +12622,7 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "sharpen" => {
+        SculptMode::Sharpen => {
             // Unsharp mask: push each column away from its 8-neighbour average — the inverse
             // of Smooth. Strength (1..8) scales how much of the deviation from the local
             // average gets amplified back in.
@@ -12270,7 +12646,7 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "slope" => {
+        SculptMode::Slope => {
             // Planar flatten: level toward an angled plane through the anchor column, tilted
             // by slope_dx/slope_dy (rise per block along X/Y). Requires an anchor, same as
             // Flatten — a flat (0-tilt) plane through the anchor is exactly Flatten's result.
@@ -12286,7 +12662,7 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "smear" => {
+        SculptMode::Smear => {
             // Lateral height advection: pull each column's height from a position offset
             // opposite the drag direction, so terrain drags along with the brush like wet
             // paint. Sources are read fresh from the world (pre-mutation) for the whole
@@ -12310,29 +12686,21 @@ fn sculpt_stamp_body(
                 sculpt_column(world, p.x, p.y, cur_z, target, max_z, surf_bt, surf_paint, block_type, paint);
             }
         }
-        "rock" | "carve" => {
+        SculptMode::Rock | SculptMode::Carve => {
             // Volumetric: bypasses points/height_map/weight/blend entirely — a 3D density
             // field stamped once around the dial centre (or the footprint's bbox centre when
             // no dial was supplied). Rock never touches the float workspace; Carve changes the
             // heights `fheight` caches, so it drops that cache and cuts against the stroke's
             // pre-stroke heightmap (`carve_ref`) instead.
-            let (rcx, rcy, rr) = match dial {
-                Some((dcx, dcy, dr)) => (dcx, dcy, dr.max(1)),
-                None => (
-                    (x_min + x_max) / 2,
-                    (y_min + y_max) / 2,
-                    ((x_max - x_min).max(y_max - y_min) / 2).max(1),
-                ),
-            };
+            let (rcx, rcy, rr) = field_dial(dial, (x_min, y_min, x_max, y_max));
             let rp = rock.clone().unwrap_or_default();
-            let carve = mode == "carve";
+            let carve = mode == SculptMode::Carve;
             if carve { session.fheight.clear(); }
             field_stamp(
                 world, rcx, rcy, rr, &rp, seed, cap, clip_rect, mask.map(|m| &**m), block_type, paint, carve,
                 carve.then_some(&mut session.carve_ref),
             );
         }
-        _ => {}
     }
     Ok(())
 }
@@ -12374,38 +12742,12 @@ fn sculpt_terrain_inner(
     strength_f: Option<f64>,
     rock: Option<RockParams>,
 ) -> Result<EditResult, String> {
-    let strength = strength.clamp(1, 8);
-    // A "dial" stamp is one with a single well-defined centre + radius. It drives both the
-    // per-stamp radial falloff and backend disc-footprint generation.
-    let dial: Option<(i32, i32, i32)> = match (stamp_cx, stamp_cy, stamp_radius) {
-        (Some(cx), Some(cy), Some(r)) => Some((cx, cy, r)),
-        _ => None,
+    let req = SculptRequest {
+        points, mode: mode.parse()?, strength, seed, block_type, paint, freq, noise_mode, softness, profile,
+        grab_delta, anchor_x, anchor_y, stamp_cx, stamp_cy, stamp_radius, use_cap, slope_dx, slope_dy,
+        smear_dx, smear_dy, stamp_centers: None, clip_rect, strength_f, rock,
     };
-    // Resolve the footprint. Explicit non-empty points win; otherwise generate a filled disc from
-    // the stamp centre/radius (dial). No points and no dial → the historical "No points" error.
-    let points: Vec<SculptPoint> = match points {
-        Some(p) if !p.is_empty() => p,
-        _ => match dial {
-            Some((cx, cy, r)) => dial_disc_points(cx, cy, r),
-            None => return Err("No points".into()),
-        },
-    };
-    if points.is_empty() { return Err("No points".into()); }
-    let args = SculptArgs {
-        strength,
-        // Fractional strength for additive modes when supplied, else the integer slider value.
-        strength_eff: strength_f.map(|f| f.clamp(0.0, 64.0)).unwrap_or(strength as f64),
-        softness: softness.unwrap_or(0.0).clamp(0.0, 1.0),
-        profile: profile.unwrap_or_else(|| "smooth".into()),
-        // Cutaway: normally sculpt the exposed sub-cap surface; `use_cap: false` (3D pane, which
-        // is not clipped by cutaway) ignores the cap and targets the true surface.
-        cap: if use_cap.unwrap_or(true) { ws.view_cap_z } else { None },
-        mode, seed, block_type, paint, freq, noise_mode, grab_delta, anchor_x, anchor_y,
-        slope_dx, slope_dy, smear_dx, smear_dy, clip_rect, mask: sculpt_mask(ws, clip_rect), rock,
-    };
-    let label = format!("{} ({} pts)", sculpt_mode_label(&args.mode), points.len());
-    let stamps = vec![SculptStamp { points, dial }];
-    run_sculpt_in_guard(ws, &label, group_id, args, stamps)
+    run_sculpt_request(ws, req, group_id)
 }
 
 /// Batched sibling of `sculpt_terrain_inner` (audit M1): applies every centre in `centers` inside a
@@ -12413,7 +12755,7 @@ fn sculpt_terrain_inner(
 /// the float session accumulates residuals across them, exactly as N separate same-group
 /// `sculpt_terrain_inner` calls would, but with one chunk snapshot/diff/render for the whole flush
 /// instead of N. The undo stack also gains one `UndoEntry` per flush instead of N — same observable
-/// undo/redo granularity, since `count_undo_groups`/`undo_edit_inner`/`redo_edit_inner` already
+/// undo/redo granularity, since `count_undo_groups`/`step_history` already
 /// collapse a run of same-`group_id` entries into one logical unit. Byte-for-byte equivalent to N
 /// sequential `sculpt_terrain_inner` calls sharing `group_id`.
 #[cfg(test)]
@@ -12444,21 +12786,19 @@ fn sculpt_terrain_batch_inner(
     strength_f: Option<f64>,
     rock: Option<RockParams>,
 ) -> Result<EditResult, String> {
-    let strength = strength.clamp(1, 8);
-    let args = SculptArgs {
-        strength,
-        strength_eff: strength_f.map(|f| f.clamp(0.0, 64.0)).unwrap_or(strength as f64),
-        softness: softness.unwrap_or(0.0).clamp(0.0, 1.0),
-        profile: profile.unwrap_or_else(|| "smooth".into()),
-        cap: if use_cap.unwrap_or(true) { ws.view_cap_z } else { None },
-        mode, seed, block_type, paint, freq, noise_mode, grab_delta, anchor_x, anchor_y,
-        slope_dx, slope_dy, smear_dx, smear_dy, clip_rect, mask: sculpt_mask(ws, clip_rect), rock,
+    let req = SculptRequest {
+        points: None, mode: mode.parse()?, strength, seed, block_type, paint, freq, noise_mode, softness, profile,
+        grab_delta, anchor_x, anchor_y, stamp_cx: None, stamp_cy: None, stamp_radius: Some(r), use_cap, slope_dx,
+        slope_dy, smear_dx, smear_dy, stamp_centers: Some(centers), clip_rect, strength_f, rock,
     };
-    let label = format!("{} ({} stamps)", sculpt_mode_label(&args.mode), centers.len());
-    let r = r.max(0);
-    let stamps: Vec<SculptStamp> = centers.into_iter()
-        .map(|c| SculptStamp { points: dial_disc_points(c[0], c[1], r), dial: Some((c[0], c[1], r)) })
-        .collect();
+    run_sculpt_request(ws, req, group_id)
+}
+
+/// Resolve `req` against `ws` (its cutaway cap and stored mask) and run it through [`run_sculpt_in_guard`].
+#[cfg(test)]
+fn run_sculpt_request(ws: &mut WorldState, req: SculptRequest, group_id: Option<u64>) -> Result<EditResult, String> {
+    let (cap, mask) = (req.cap_from(ws.view_cap_z), sculpt_mask(ws, req.clip_rect));
+    let (args, stamps, label) = req.resolve(cap, mask)?;
     run_sculpt_in_guard(ws, &label, group_id, args, stamps)
 }
 
@@ -12484,7 +12824,7 @@ fn run_sculpt_in_guard(
     // `None`: shape fills, Live-brush-OFF) has no successor stamp to accumulate into, so its session
     // is discarded and behaves exactly like the old per-call round. A foreign edit or undo/redo will
     // reap a persisted session at one of the invalidation choke points (see `SculptSession`).
-    if sculpt_persists_session(&args.mode, group_id) {
+    if sculpt_persists_session(args.mode, group_id) {
         ws.sculpt_session = Some(session);
     }
     result
@@ -12512,34 +12852,23 @@ fn surface_region_bfs(
     let ww = (world.w_chunks * 16) as i32;
     let wh = (world.h_chunks * 16) as i32;
 
-    let mut visited: HashSet<(i32, i32)> = HashSet::new();
-    let mut queue: VecDeque<(i32, i32)> = VecDeque::new();
-    let mut cells: Vec<(i32, i32, i32)> = Vec::new();
-    queue.push_back((wx, wy));
-    visited.insert((wx, wy));
-
     let matches = |x: i32, y: i32| -> Option<i32> {
         let sz = surface_z_capped(world, x, y, cap)?;
         if read_block_abs(world, x, y, sz) != seed_bt { return None; }
         if match_paint && read_paint_abs(world, x, y, sz) != seed_paint { return None; }
         Some(sz)
     };
-    let mut truncated = false;
-    while let Some((x, y)) = queue.pop_front() {
-        if cells.len() as u32 >= max {
-            truncated = matches(x, y).is_some() || queue.iter().any(|&(qx, qy)| matches(qx, qy).is_some());
-            break;
-        }
-        let Some(sz) = surface_z_capped(world, x, y, cap) else { continue };
-        if read_block_abs(world, x, y, sz) != seed_bt { continue; }
-        if match_paint && read_paint_abs(world, x, y, sz) != seed_paint { continue; }
-        cells.push((x, y, sz));
-        for (dx, dy) in [(-1i32,0i32),(1,0),(0,-1),(0,1)] {
-            let nx = x + dx; let ny = y + dy;
-            if nx < 0 || ny < 0 || nx >= ww || ny >= wh { continue; }
-            if visited.insert((nx, ny)) { queue.push_back((nx, ny)); }
-        }
-    }
+    let (cells, left) = bfs_cells(
+        (wx, wy),
+        max as usize,
+        |(x, y)| matches(x, y).map(|sz| (x, y, sz)),
+        |(x, y), push| for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx >= 0 && ny >= 0 && nx < ww && ny < wh { push((nx, ny)); }
+        },
+    );
+    // Truncated only if the cap stopped the walk with a matching cell still queued (22.2).
+    let truncated = left.iter().any(|&(qx, qy)| matches(qx, qy).is_some());
     Ok((cells, truncated))
 }
 
@@ -12547,18 +12876,26 @@ fn surface_region_bfs(
 #[tauri::command(async)]
 fn fill_surface(
     wx: i32, wy: i32,
-    new_type: u8, new_paint: u8,
+    new_type: BlockId, new_paint: PaintId,
     max_fill: u32,
     state: tauri::State<'_, AppState>,
+) -> Result<EditResult, String> {
+    fill_surface_inner(&state, wx, wy, new_type.get(), new_paint.get(), max_fill)
+}
+
+fn fill_surface_inner(
+    state: &AppState,
+    wx: i32, wy: i32,
+    new_type: u8, new_paint: u8,
+    max_fill: u32,
 ) -> Result<EditResult, String> {
     if new_paint > 54 { return Err("Invalid paint".into()); }
     let max_fill = max_fill.clamp(1, 50_000);
 
-    // Row 18.7: discovery under the read guard, then the write guard re-validates via `dirty.seq`
-    // (redoing the discovery if a writer landed in the gap) — see `flood_fill_3d`.
-    let cap = read_ws(&state).view_cap_z;
-    let plan = |world: &LoadedWorld| -> Result<FloodPlan, String> {
-        let (fill_cells, truncated) = surface_region_bfs(world, wx, wy, true, max_fill, cap)?;
+    // Row 18.7: discovery under the read guard, commit under the write guard (`plan_then_commit`,
+    // 45.2). The cutaway cap is read under the same guard as the BFS, so a re-plan sees a fresh one.
+    let (mut ws, FloodPlan { cells: fill_cells, rect, truncated }) = plan_then_commit(state, "[FLOOD]", |ws, world| {
+        let (fill_cells, truncated) = surface_region_bfs(world, wx, wy, true, max_fill, ws.view_cap_z)?;
         if fill_cells.is_empty() {
             return Err("No fillable surface found".into());
         }
@@ -12567,20 +12904,7 @@ fn fill_surface(
             |(x0,y0,x1,y1), &(x,y,_)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
         );
         Ok(FloodPlan { cells: fill_cells, rect: (x0, y0, x1, y1), truncated })
-    };
-    let (seq_seen, first) = {
-        let ws = read_ws(&state);
-        let world = ws.world.as_ref().ok_or("No world loaded")?;
-        (ws.dirty.seq, plan(world)?)
-    };
-    let mut ws = write_ws(&state);
-    let FloodPlan { cells: fill_cells, rect, truncated } = if ws.dirty.seq == seq_seen {
-        first
-    } else {
-        timing_log!("[FLOOD] world changed during BFS (seq {} -> {}) — redoing under the write guard", seq_seen, ws.dirty.seq);
-        drop(first);
-        plan(ws.world.as_ref().ok_or("No world loaded")?)?
-    };
+    })?;
     let label = format!("Fill {} blocks", fill_cells.len());
     let mut result = with_edit(&mut ws, &label, rect, |world| {
         for &(x, y, z) in &fill_cells {
@@ -12611,14 +12935,21 @@ fn magic_wand_select(
     match_paint: bool,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<SelectRect>, String> {
+    magic_wand_select_inner(&state, wx, wy, match_paint)
+}
+
+fn magic_wand_select_inner(
+    state: &AppState,
+    wx: i32, wy: i32,
+    match_paint: bool,
+) -> Result<Option<SelectRect>, String> {
     // Row 18.7: BFS + mask rasterisation run under the *read* guard; only installing the mask takes
-    // the write guard, which re-checks `dirty.seq` and redoes the discovery if a writer landed in the
-    // gap (see `flood_fill_3d`). Result: `Ok(None)` = nothing matched (existing mask left alone).
+    // the write guard (`plan_then_commit`, 45.2: a swapped world installs no mask). Result:
+    // `Ok(None)` = nothing matched (existing mask left alone).
     const MAX_CELLS: u32 = 50_000;
-    let cap = read_ws(&state).view_cap_z;
-    let plan = |world: &LoadedWorld| -> Result<Option<(SelectRect, Vec<u8>)>, String> {
+    let (mut ws, outcome) = plan_then_commit(state, "[WAND]", |ws, world| -> Result<Option<(SelectRect, Vec<u8>)>, String> {
         // Seed with no surface / air → no selection, same as an empty match.
-        let (matched, truncated) = match surface_region_bfs(world, wx, wy, match_paint, MAX_CELLS, cap) {
+        let (matched, truncated) = match surface_region_bfs(world, wx, wy, match_paint, MAX_CELLS, ws.view_cap_z) {
             Ok(m) => m,
             Err(_) => return Ok(None),
         };
@@ -12645,20 +12976,7 @@ fn magic_wand_select(
             bits[idx >> 3] |= 1u8 << (idx & 7);
         }
         Ok(Some((rect, bits)))
-    };
-    let (seq_seen, first) = {
-        let ws = read_ws(&state);
-        let world = ws.world.as_ref().ok_or("No world loaded")?;
-        (ws.dirty.seq, plan(world)?)
-    };
-    let mut ws = write_ws(&state);
-    let outcome = if ws.dirty.seq == seq_seen {
-        first
-    } else {
-        timing_log!("[FLOOD] world changed during wand BFS (seq {} -> {}) — redoing under the write guard", seq_seen, ws.dirty.seq);
-        drop(first);
-        plan(ws.world.as_ref().ok_or("No world loaded")?)?
-    };
+    })?;
     let Some((rect, bits)) = outcome else { return Ok(None) };
     ws.selection_mask = Some(SelectionMask { x1: rect.x1, y1: rect.y1, x2: rect.x2, y2: rect.y2, bits });
 
@@ -12787,43 +13105,35 @@ fn scatter_paste(
     terrain_above: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
-    let count = count.clamp(1, 100);
     let _clip = clipboard_shared();
-    let mut ws = write_ws(&state);
+    scatter_paste_inner(&mut write_ws(&state), x1, y1, x2, y2, count, seed, elevation_offset, ignore_air, terrain_above)
+}
 
-    // See paste_at's comment (audit H4) — take instead of clone, restore after the edit.
-    let cb = ws.clipboard.take().ok_or("Clipboard is empty")?;
-    let (width, height, depth, z_anchor) = (cb.width, cb.height, cb.depth, cb.z_anchor);
-    let (block_types, paints, mask) = (&cb.block_types, &cb.paints, &cb.mask);
-
-    // Placement range clamps to 1 (all pastes land at x1/y1) when the clipboard is larger than the
-    // scatter box, so the actual paste footprint can extend past x2/y2. Widen the snapshot/patch
-    // rect to the true placement extent — otherwise chunks the paste touches beyond x2/y2 are
-    // never snapshotted (breaks undo) and never included in the returned patch (stale map tiles).
-    let range_x = (x2 - x1 - width + 2).max(1);
-    let range_y = (y2 - y1 - height + 2).max(1);
-    let max_px = x1 + range_x - 1;
-    let max_py = y1 + range_y - 1;
-    let rect = (x1, y1, x2.max(max_px + width - 1), y2.max(max_py + height - 1));
-    let cap = ws.view_cap_z; // cutaway: follow the sub-cap surface, as paste_terrain does
-    let label = format!("Scatter paste ×{count}");
-    let placements = scatter_placements(x1, y1, range_x, range_y, count, seed);
-    let mut clipped = 0u32;
-    let mut result = with_edit(&mut ws, &label, rect, |world| {
-        let max_z = world_max_z(world);
-        for &(px, py) in &placements {
-            clipped += match terrain_above {
-                Some(above) => paste_terrain_at(world, px, py, block_types, paints,
-                    width, height, depth, elevation_offset, ignore_air, max_z, mask.as_deref(), cap, above),
-                None => paste_clipboard_at(world, px, py, block_types, paints,
-                    width, height, depth, z_anchor, elevation_offset, ignore_air, max_z, mask.as_deref()),
-            };
+/// `scatter_paste` minus the tauri `State` (callable from tests, per the `_inner` convention).
+#[allow(clippy::too_many_arguments)]
+fn scatter_paste_inner(
+    ws: &mut WorldState,
+    x1: i32, y1: i32, x2: i32, y2: i32,
+    count: i32, seed: u64,
+    elevation_offset: i32, ignore_air: bool, terrain_above: Option<bool>,
+) -> Result<EditResult, String> {
+    let count = count.clamp(1, 100);
+    let mode = PasteMode { elevation_offset, ignore_air, terrain_above };
+    with_clipboard_edit(ws, mode, |cb| {
+        // Placement range clamps to 1 (all pastes land at x1/y1) when the clipboard is larger than the
+        // scatter box, so the actual paste footprint can extend past x2/y2. Widen the snapshot/patch
+        // rect to the true placement extent — otherwise chunks the paste touches beyond x2/y2 are
+        // never snapshotted (breaks undo) and never included in the returned patch (stale map tiles).
+        let range_x = (x2 - x1 - cb.width + 2).max(1);
+        let range_y = (y2 - y1 - cb.height + 2).max(1);
+        let max_px = x1 + range_x - 1;
+        let max_py = y1 + range_y - 1;
+        PastePlan {
+            label: format!("Scatter paste ×{count}"),
+            rect: (x1, y1, x2.max(max_px + cb.width - 1), y2.max(max_py + cb.height - 1)),
+            placements: scatter_placements(x1, y1, range_x, range_y, count, seed),
         }
-        Ok(())
-    });
-    if let Ok(r) = result.as_mut() { push_clip_warning(&mut r.warnings, clipped); }
-    ws.clipboard = Some(cb);
-    result
+    })
 }
 
 /// Paste clipboard in a cols × rows grid with given spacing.
@@ -12837,44 +13147,36 @@ fn array_paste(
     terrain_above: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditResult, String> {
+    let _clip = clipboard_shared();
+    array_paste_inner(&mut write_ws(&state), origin_x, origin_y, cols, rows, spacing_x, spacing_y, elevation_offset, ignore_air, terrain_above)
+}
+
+/// `array_paste` minus the tauri `State` (callable from tests, per the `_inner` convention).
+#[allow(clippy::too_many_arguments)]
+fn array_paste_inner(
+    ws: &mut WorldState,
+    origin_x: i32, origin_y: i32,
+    cols: i32, rows: i32,
+    spacing_x: i32, spacing_y: i32,
+    elevation_offset: i32, ignore_air: bool, terrain_above: Option<bool>,
+) -> Result<EditResult, String> {
     let cols = cols.clamp(1, 20);
     let rows = rows.clamp(1, 20);
-    let _clip = clipboard_shared();
-    let mut ws = write_ws(&state);
-
-    // See paste_at's comment (audit H4) — take instead of clone, restore after the edit.
-    let cb = ws.clipboard.take().ok_or("Clipboard is empty")?;
-    let (width, height, depth, z_anchor) = (cb.width, cb.height, cb.depth, cb.z_anchor);
-    let (block_types, paints, mask) = (&cb.block_types, &cb.paints, &cb.mask);
-
-    let step_x = if spacing_x > 0 { spacing_x } else { width };
-    let step_y = if spacing_y > 0 { spacing_y } else { height };
-    let x2 = origin_x + (cols - 1) * step_x + width  - 1;
-    let y2 = origin_y + (rows - 1) * step_y + height - 1;
-
-    let rect = (origin_x, origin_y, x2, y2);
-    let cap = ws.view_cap_z;
-    let label = format!("Array paste {cols}×{rows}");
-    // Grid cells only (not the gaps between them), and only the clipboard's z bands (row 18.2).
-    let placements: Vec<(i32, i32)> = (0..rows).flat_map(|row| (0..cols).map(move |col| (col, row)))
-        .map(|(col, row)| (origin_x + col * step_x, origin_y + row * step_y))
-        .collect();
-    let mut clipped = 0u32;
-    let mut result = with_edit(&mut ws, &label, rect, |world| {
-        let max_z = world_max_z(world);
-        for &(px, py) in &placements {
-            clipped += match terrain_above {
-                Some(above) => paste_terrain_at(world, px, py, block_types, paints,
-                    width, height, depth, elevation_offset, ignore_air, max_z, mask.as_deref(), cap, above),
-                None => paste_clipboard_at(world, px, py, block_types, paints,
-                    width, height, depth, z_anchor, elevation_offset, ignore_air, max_z, mask.as_deref()),
-            };
+    let mode = PasteMode { elevation_offset, ignore_air, terrain_above };
+    with_clipboard_edit(ws, mode, |cb| {
+        let step_x = if spacing_x > 0 { spacing_x } else { cb.width };
+        let step_y = if spacing_y > 0 { spacing_y } else { cb.height };
+        let x2 = origin_x + (cols - 1) * step_x + cb.width - 1;
+        let y2 = origin_y + (rows - 1) * step_y + cb.height - 1;
+        PastePlan {
+            label: format!("Array paste {cols}×{rows}"),
+            rect: (origin_x, origin_y, x2, y2),
+            // Grid cells only (not the gaps between them), and only the clipboard's z bands (row 18.2).
+            placements: (0..rows).flat_map(|row| (0..cols).map(move |col| (col, row)))
+                .map(|(col, row)| (origin_x + col * step_x, origin_y + row * step_y))
+                .collect(),
         }
-        Ok(())
-    });
-    if let Ok(r) = result.as_mut() { push_clip_warning(&mut r.warnings, clipped); }
-    ws.clipboard = Some(cb);
-    result
+    })
 }
 
 // ── Field diagnostics (ROADMAP-EDIT Stage 9.1) ──────────────────────────────
@@ -12984,6 +13286,14 @@ fn mem_stats(state: tauri::State<'_, AppState>) -> MemStats {
 /// .txt…" escape hatch. No `AppState`, so plain sync.
 #[tauri::command]
 fn write_text_file(path: String, contents: String) -> Result<(), String> {
+    // Hardening (B-23): only plain-text report extensions, whatever the webview asks for.
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("txt" | "log" | "json")) {
+        return Err("write_text_file only writes .txt, .log or .json files".into());
+    }
     fs::write(&path, contents).map_err(|e| format!("write {path}: {e}"))
 }
 
@@ -12998,10 +13308,10 @@ pub fn run() {
         .manage(QuitGuard::default())
         .manage(ExpandCancel::default())
         .manage(network::NetCancel::default())
-        .manage(MaterializeCancel::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            network::sweep_download_temps_at_startup(app.handle());
             // Windows-only, and only when `VUENCEDIT_TRIM=1` — see `working_set`.
             working_set::spawn_idle_trimmer(app.handle().clone());
             // Windows: let precision-touchpad pinches reach the page as Ctrl+wheel (34.7).
@@ -13084,8 +13394,6 @@ pub fn run() {
             list_worlds,
             fetch_featured_worlds,
             fetch_world_preview,
-            list_legacy_featured_lists,
-            load_legacy_featured_list,
             download_world,
             cancel_net_transfer,
             render_upload_thumbnail,

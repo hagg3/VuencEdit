@@ -15,11 +15,6 @@ interface WorldSearchResult {
   timestamp: number;
 }
 
-interface LegacyFeaturedList {
-  filename: string;
-  date: string;
-}
-
 interface DownloadProgress {
   downloaded: number;
   total: number | null;
@@ -97,7 +92,7 @@ export default function WorldBrowserModal({ onClose, onOpenWorld }: Props) {
   // True once a search/browse/featured fetch has come back — distinguishes "no matches" from
   // "you haven't looked yet".
   const [searched, setSearched] = useState(false);
-  // Featured (server-published popularlist.txt, or one of the bundled historic snapshots) is the
+  // Featured (the server-published popularlist.txt) is the
   // default view; Browse and Search are reachable via their own nav rows.
   const [viewMode, setViewMode] = useState<"featured" | "browse" | "search">("featured");
   const switchServer = (s: "current" | "legacy") => {
@@ -125,10 +120,6 @@ export default function WorldBrowserModal({ onClose, onOpenWorld }: Props) {
   // the server never advertises a total count or page size.
   const [browsing, setBrowsing] = useState(false);
   const [hasMoreToBrowse, setHasMoreToBrowse] = useState(true);
-  // Featured tab: "live" pulls the server's current popularlist.txt; anything else is the
-  // filename of a bundled historic snapshot under eden-leaderboards/ (list from the backend).
-  const [featuredSource, setFeaturedSource] = useState<string>("live");
-  const [legacyLists, setLegacyLists] = useState<LegacyFeaturedList[]>([]);
   const [featuredLoading, setFeaturedLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
@@ -141,6 +132,9 @@ export default function WorldBrowserModal({ onClose, onOpenWorld }: Props) {
   const [hideJunk, setHideJunk] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const unlistenRef = useRef<(() => void) | null>(null);
+  // Bumped by every search/browse/featured request: a reply whose number moved is stale (the user
+  // switched view or server meanwhile) and is dropped. This supersedes the old `if (browsing) return`.
+  const reqRef = useRef(0);
   // Gates onOpenWorld: even with dismissal blocked mid-download, the parent can still unmount us,
   // and a world-switch firing into a dead modal would be a surprise world change for the user.
   const mountedRef = useRef(true);
@@ -176,21 +170,25 @@ export default function WorldBrowserModal({ onClose, onOpenWorld }: Props) {
 
   async function doSearch() {
     if (!query.trim()) return;
+    const req = ++reqRef.current;
     setViewMode("search");
+    setBrowsing(false);
+    setFeaturedLoading(false);
     setSearching(true);
     setError(null);
     setResults([]);
     setSelectedId(null);
     try {
       const res = await invoke<WorldSearchResult[]>("search_worlds", { query: query.trim(), server });
+      if (req !== reqRef.current) return;
       setResults(res);
       setSearched(true);
       // "No results" is an empty state, not an error: routing it through setError painted it red
       // *and* rendered it twice (once in the table's empty slot, once in the sidebar error line).
     } catch (e) {
-      setError(String(e));
+      if (req === reqRef.current) setError(String(e));
     } finally {
-      setSearching(false);
+      if (req === reqRef.current) setSearching(false);
     }
   }
 
@@ -200,53 +198,52 @@ export default function WorldBrowserModal({ onClose, onOpenWorld }: Props) {
   const BROWSE_SORT = 2; // the value the real client sent when captured (Part C2/C6); unconfirmed beyond that
 
   async function doBrowse(reset: boolean) {
-    if (browsing) return;
+    const req = ++reqRef.current;
     setBrowsing(true);
+    setSearching(false);
+    setFeaturedLoading(false);
     setError(null);
     if (reset) setSelectedId(null);
     const startAt = reset ? 0 : results.length;
     try {
       const res = await invoke<WorldSearchResult[]>("list_worlds", { start: startAt, sort: BROWSE_SORT, server });
+      if (req !== reqRef.current) return;
       setResults(prev => reset ? res : [...prev, ...res]);
       setHasMoreToBrowse(res.length > 0);
       setSearched(true);
     } catch (e) {
-      setError(String(e));
+      if (req === reqRef.current) setError(String(e));
     } finally {
-      setBrowsing(false);
+      if (req === reqRef.current) setBrowsing(false);
     }
   }
 
-  // Featured tab: the server's live popularlist.txt (files{,2}.edengame.net/popularlist.txt), or
-  // one of the bundled historic snapshots under eden-leaderboards/ when `featuredSource` names one.
+  // Featured tab: the server's live popularlist.txt (files{,2}.edengame.net/popularlist.txt).
   async function doFeatured() {
+    const req = ++reqRef.current;
     setFeaturedLoading(true);
+    setSearching(false);
+    setBrowsing(false);
     setError(null);
     setSelectedId(null);
     try {
-      const res = featuredSource === "live"
-        ? await invoke<WorldSearchResult[]>("fetch_featured_worlds", { server })
-        : await invoke<WorldSearchResult[]>("load_legacy_featured_list", { filename: featuredSource });
+      const res = await invoke<WorldSearchResult[]>("fetch_featured_worlds", { server });
+      if (req !== reqRef.current) return;
       setResults(res);
       setSearched(true);
     } catch (e) {
-      setError(String(e));
+      if (req === reqRef.current) setError(String(e));
     } finally {
-      setFeaturedLoading(false);
+      if (req === reqRef.current) setFeaturedLoading(false);
     }
   }
 
-  // Load the archive of bundled historic snapshots once, for the Featured nav row's dropdown.
-  useEffect(() => {
-    invoke<LegacyFeaturedList[]>("list_legacy_featured_lists").then(setLegacyLists).catch(() => {});
-  }, []);
-
-  // Fetch whenever the active tab, server, or (for Featured) the chosen snapshot changes.
+  // Fetch whenever the active tab or server changes.
   useEffect(() => {
     if (viewMode === "featured") doFeatured();
     else if (viewMode === "browse") doBrowse(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewMode, server, featuredSource]);
+  }, [viewMode, server]);
 
   async function startDownload(openAfter: boolean) {
     const result = results.find(r => r.id === selectedId);
@@ -313,7 +310,7 @@ export default function WorldBrowserModal({ onClose, onOpenWorld }: Props) {
     // would still fire onOpenWorld when it lands — switching worlds (and raising an unsaved-changes
     // prompt) long after the user thought they'd backed out.
     <Dialog
-      size="lg" icon="world" title="World Browser" onClose={onClose} busy={downloading}
+      size="lg" icon="world" title="Download from Server" onClose={onClose} busy={downloading}
       nav={
         <DialogNav
           items={NAV_ITEMS}
@@ -356,21 +353,6 @@ export default function WorldBrowserModal({ onClose, onOpenWorld }: Props) {
             </DialogButton>
           </div>
         )}
-        {viewMode === "featured" && (
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <span style={fl}>Snapshot</span>
-            <Select<string>
-              ariaLabel="Snapshot" width={170}
-              value={featuredSource}
-              onChange={setFeaturedSource}
-              options={[
-                { id: "live", label: "Live (current)" },
-                ...legacyLists.map(l => ({ id: l.filename, label: l.date })),
-              ]}
-            />
-          </div>
-        )}
-
         {/* Sort + filter controls */}
         <div style={{ borderTop: `1px solid ${RAMP.mbtn1}`, borderBottom: `1px solid ${RAMP.mbtn1}`, padding: "5px 0", display: "flex", flexDirection: "column", gap: 6 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

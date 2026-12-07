@@ -284,6 +284,9 @@ impl Trailer {
     /// The trailer bytes as captured (`bytes[trailer_start..]`). Always keeps them; check
     /// [`parsed`](Self::parsed) — false means opaque.
     pub fn load(bytes: &[u8]) -> Trailer {
+        if bytes.len() > MAX_BYTES {
+            return Trailer::over_cap(bytes.len()); // never copy an uncapped region (A-12)
+        }
         let mut t = Trailer::empty();
         t.original = bytes.to_vec();
         if let Err(why) = t.parse(bytes) {
@@ -299,13 +302,12 @@ impl Trailer {
     }
 
     /// An opaque trailer of `len` bytes (> [`MAX_BYTES`]) that is **not copied**: what [`load`]
-    /// would return for it, minus the original bytes. A world's trailer is bounded only by the
-    /// file, so a caller that holds the bytes itself (the app's mapping) uses this instead of
-    /// copying a region it can never edit. [`encode`](Self::encode) is then empty: such a caller
+    /// returns for any slice over the cap. A world's trailer is bounded only by the file, so the
+    /// app's mapping keeps its own bytes. [`encode`](Self::encode) is then empty: such a caller
     /// writes its own copy, which never changes (an opaque trailer refuses every edit).
     ///
     /// [`load`]: Self::load
-    pub fn over_cap(len: usize) -> Trailer {
+    fn over_cap(len: usize) -> Trailer {
         debug_assert!(len > MAX_BYTES);
         let mut t = Trailer::empty();
         t.parsed = false;
@@ -797,9 +799,11 @@ impl Trailer {
                 return;
             }
             let old = std::mem::take(v);
-            let mut out = Vec::with_capacity(old.len() + add.len());
+            // Loop to a computed total: `with_capacity` only promises "at least" (A-10).
+            let total = old.len() + add.len();
+            let mut out = Vec::with_capacity(total);
             let (mut old, mut add) = (old.into_iter(), add.iter().peekable());
-            while out.len() < out.capacity() {
+            while out.len() < total {
                 match add.next_if(|(i, _)| *i == out.len()) {
                     Some((_, r)) => out.push(r.clone()),
                     None => out.push(old.next().expect("indices validated")),
@@ -1159,7 +1163,6 @@ mod tests {
             p
         });
         let ragged = good[..good.len() - 3].to_vec();
-        let huge = rows(&wrapped(*b"BIG1", 0, &vec![1u8; MAX_BYTES]));
         for (name, b) in [
             ("untagged row", untagged),
             ("count disagrees", bad_count),
@@ -1169,7 +1172,6 @@ mod tests {
             ("no inner header", no_inner),
             ("runs past the end", past_end),
             ("partial row", ragged),
-            ("over 1 MiB", huge),
         ] {
             let mut t = Trailer::load(&b);
             assert!(!t.parsed(), "{name} must be opaque");
@@ -1203,6 +1205,15 @@ mod tests {
         assert_eq!(t.add_sign(Pos::new(1, 2, 3), 3, 2, 0, b"x"), Err(Refusal::Opaque));
         assert_eq!(t.adopt_sidecar(&bare_signs(1, &[])), Err(Refusal::Opaque));
         assert!(!t.is_touched());
+    }
+
+    /// A-12: `load` itself refuses to copy a slice over the cap.
+    #[test]
+    fn load_over_the_cap_is_opaque_and_holds_no_copy() {
+        let t = Trailer::load(&vec![0u8; MAX_BYTES + ROW]);
+        assert!(!t.parsed());
+        assert!(t.why().contains("over the"));
+        assert!(t.encode().is_empty());
     }
 
     /// (iv) fill to the last sign that fits; the next is Full and changes nothing.

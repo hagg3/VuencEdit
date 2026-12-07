@@ -128,7 +128,7 @@ impl<'a> WriteCtx<'a> {
         WriteCtx {
             temp: if ws.temp_shared { ws.temp_path.as_deref() } else { None },
             emod: ws.emod.as_ref(),
-            clean: d.since_disk.is_empty() && !d.header_disk && !d.trailer_disk && !d.trailer_adopt_pending,
+            clean: d[crate::Horizon::Disk].is_clean() && !d.trailer_adopt_pending,
         }
     }
 }

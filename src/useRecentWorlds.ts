@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import type { RecentWorld } from "./types";
 
 const RECENT_WORLDS_KEY = "eden_recent_worlds";
@@ -41,5 +41,11 @@ export function useRecentWorlds() {
     });
   }
 
-  return { recentWorlds, addRecentWorld, removeRecentWorld };
+  /** Open Recent ▸ Clear Menu (53.5). */
+  const clearRecentWorlds = useCallback(() => {
+    setRecentWorlds([]);
+    try { localStorage.removeItem(RECENT_WORLDS_KEY); } catch {}
+  }, []);
+
+  return { recentWorlds, addRecentWorld, removeRecentWorld, clearRecentWorlds };
 }

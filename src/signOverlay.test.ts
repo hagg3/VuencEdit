@@ -222,7 +222,7 @@ describe("geometry", () => {
     expect(frontOf([0, -1, 0])).toEqual([1, -1]);
   });
 
-  it("buildBoardData: posts are x0.7 of the board colour; vertices are in Three axes", () => {
+  it("buildBoardData: posts are x0.7 of the board color; vertices are in Three axes", () => {
     const standing = wallSign({
       kind: "standing", a: 3,
       boxes: [
@@ -244,7 +244,7 @@ describe("geometry", () => {
     expect(reds.has(Math.round(r * 0.7 * 0.75 * 1e4))).toBe(true);
   });
 
-  it("textPlacement hangs the text from the board's top edge (centre + up*(halfH - textH/2))", () => {
+  it("textPlacement hangs the text from the board's top edge (center + up*(halfH - textH/2))", () => {
     const s = wallSign();
     const texH = 64;
     const p = textPlacement(s, texH);

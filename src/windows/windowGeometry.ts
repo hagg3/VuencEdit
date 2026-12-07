@@ -17,8 +17,8 @@
  * reflow idempotent by construction.
  */
 
-export type WinId = "tools" | "view3d" | "hotbar" | "lens";
-export const WIN_IDS: readonly WinId[] = ["tools", "view3d", "hotbar", "lens"];
+export type WinId = "tools" | "view3d" | "hotbar" | "lens" | "prefs";
+export const WIN_IDS: readonly WinId[] = ["tools", "view3d", "hotbar", "lens", "prefs"];
 
 export interface Rect { x: number; y: number; w: number; h: number }
 export interface Size { w: number; h: number }
@@ -138,6 +138,8 @@ export function winLimits(id: WinId, work: Size): WinLimits {
     case "view3d": return { min: { w: 240, h: 150 }, max: work };
     // A preview, not a viewport: capped at ~2x its old 300x196 default (19.8; the default is 340x240 since 20.4).
     case "lens": return { min: { w: 220, h: 150 }, max: { w: 640, h: 420 } };
+    // Preferences (53.6): nav column + a scrolling pane, so it needs room but never the whole work area.
+    case "prefs": return { min: { w: 460, h: 300 }, max: { w: 900, h: 720 } };
   }
 }
 
@@ -147,6 +149,7 @@ export const MIN_SIZE: Record<WinId, Size> = {
   view3d: winLimits("view3d", { w: 0, h: 0 }).min,
   hotbar: winLimits("hotbar", { w: 0, h: 0 }).min,
   lens: winLimits("lens", { w: 0, h: 0 }).min,
+  prefs: winLimits("prefs", { w: 0, h: 0 }).min,
 };
 
 /** Where a caller has only a minimum (tests, pre-16.2 call sites), the max is unbounded. */
@@ -333,6 +336,8 @@ export function defaultWins(work: Size, o: DefaultOpts): Record<WinId, WinState>
     // costs nothing until then. `attached: true` so it snaps straight to the ghost instead of
     // sitting at this placeholder corner.
     lens: { open: true, collapsed: false, w: 340, h: 240, anchor: { h: "l", v: "b" }, dx: WM, dy: WM, attached: true },
+    // Preferences (53.6): a modeless window that follows `showSettings` (a context panel), top-centre.
+    prefs: { open: true, collapsed: false, w: 640, h: 480, anchor: { h: "c", v: "t" }, dx: 0, dy: WM },
   };
 }
 

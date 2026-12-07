@@ -54,10 +54,10 @@ export const TOUR_ANCHORS = {
   fileMenu: ".rbn-brand",
   toolsWindow: '[data-tour="left-toolbar"]',
   hotbarWindow: '[data-tour="hotbar"]',
-  blockGroup: '#ribbon-tabpanel [data-group="block"]',
+  blockGroup: '[data-options-bar] [data-bar-zone="block"]',
   toolsGroup: '#ribbon-tabpanel [data-group="tools"]',
   maskGroup: '#ribbon-tabpanel [data-group="mask"]',
-  selectionGroup: '#ribbon-tabpanel [data-group="selection"]',
+  selectionGroup: '#ribbon-tabpanel [data-group="editing"]',
   navigationGroup: '#ribbon-tabpanel [data-group="navigation"]',
   layoutGroup: '#ribbon-tabpanel [data-group="layout"]',
   sidebar: '[data-tour="sidebar"]',
@@ -102,7 +102,7 @@ export const TOUR_STEPS: TourStep[] = [
     before: (c) => c.setRibbonCollapsed(false),
     body: (
       <>
-        Five main tabs: Home, Draw, Sculpt, Insert and View. The 3D, Selection and Clipboard tabs
+        Five main tabs: Home, Draw, Sculpt, Insert and View. The 3D, Selection and Paste tabs
         appear when needed.
       </>
     ),
@@ -111,7 +111,7 @@ export const TOUR_STEPS: TourStep[] = [
     id: "file-menu",
     title: "The File menu",
     target: TOUR_ANCHORS.fileMenu,
-    body: "New, Open, Download, Save, Upload, Export, Settings and Help all live behind this button.",
+    body: "New, Open, Download, Save, Upload, Export, Preferences and Help all live behind this button.",
   },
   {
     id: "left-toolbar",
@@ -124,9 +124,7 @@ export const TOUR_STEPS: TourStep[] = [
     id: "block",
     title: "Active block",
     target: TOUR_ANCHORS.blockGroup,
-    secondaryTargets: [RIBBON_TABLIST],
-    before: (c) => c.setRibbonTab("home"),
-    body: "The block and paint you're placing. Click it to choose another.",
+    body: "The block and paint you're placing, always at the right end of the options bar. Click it to choose another.",
   },
   {
     id: "hotbar",
@@ -154,7 +152,7 @@ export const TOUR_STEPS: TourStep[] = [
   },
   {
     id: "sculpt-tools",
-    title: "Sculpt tools",
+    title: "Sculpt Tools",
     target: TOUR_ANCHORS.toolsGroup,
     secondaryTargets: [RIBBON_TABLIST],
     before: (c) => c.setRibbonTab("sculpt"),
@@ -234,7 +232,7 @@ export const TOUR_STEPS: TourStep[] = [
     target: null,
     body: (
       <>
-        <Kbd>{MOD}K</Kbd> searches every command, including each Settings page. Enter runs it, Tab
+        <Kbd>{MOD}K</Kbd> searches every command, including each Preferences page. Enter runs it, Tab
         shows where it lives in the ribbon.
       </>
     ),

@@ -246,7 +246,7 @@ fn emod_append_refuses_a_dirty_world() {
         assert_eq!(run(&state, &out, &add, classic_plan()).unwrap_err(), SAVE_FIRST, "{leg:?}");
         assert!(!out.exists() && !savetmp(&out).exists());
         assert!(fs::read(&src).unwrap() == src_bytes);
-        assert!(!read_ws(&state).dirty.since_disk.is_empty(), "the edits stay owed");
+        assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "the edits stay owed");
         // A `.eden` session asking for `.emod` output is refused as before.
         let ws = WorldState::new();
         let w = read_ws(&state);

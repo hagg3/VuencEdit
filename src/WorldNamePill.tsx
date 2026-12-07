@@ -160,7 +160,7 @@ export default function WorldNamePill() {
               <Icon name="properties" size={ICON.xs} /> Properties…
             </button>
             <button className="rbn-btn" type="button" onClick={() => { setOpen(false); onShowWorldInfo(); }}
-              title="Open the World Info dialog"
+              title="Open World Properties"
               style={btnBase({ height: TOPBAR_BTN_H, padding: "0 9px", fontSize: FONT.body, color: TEXT })}>
               Dialog
             </button>

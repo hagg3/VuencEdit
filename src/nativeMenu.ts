@@ -30,6 +30,8 @@ export interface MenuHost {
   /** A menu click or accelerator (App's `runMenuCommand` applies the gates). */
   run(id: CommandId): void;
   openRecent(path: string): void;
+  /** Open Recent ▸ Clear Menu. */
+  clearRecent(): void;
 }
 
 export interface NativeMenu {
@@ -126,7 +128,7 @@ export function createNativeMenu(host: MenuHost): NativeMenu {
         await sub.append(await MenuItem.new({ text: "No Recent Worlds", enabled: false }));
         return;
       }
-      const made: MenuItem[] = [];
+      const made: (MenuItem | PredefinedMenuItem)[] = [];
       for (let i = 0; i < recent.length; i++) {
         const r = recent[i];
         made.push(await MenuItem.new({
@@ -134,6 +136,8 @@ export function createNativeMenu(host: MenuHost): NativeMenu {
           action: () => host.openRecent(r.path),
         }));
       }
+      made.push(await PredefinedMenuItem.new({ item: "Separator" }));
+      made.push(await MenuItem.new({ id: "recent:clear", text: "Clear Menu", action: () => host.clearRecent() }));
       await sub.append(made);
     }).catch(warn);
   }

@@ -9,8 +9,7 @@ import { contentTier } from "../layout";
 import { tabMetrics, specWidth, solveRow } from "../specs";
 import { useRibbon } from "../context";
 import { drawShapeApplies, drawSizeApplies } from "../optionsBar";
-import BlockButton from "../BlockButton";
-import { Cmd, CmdDropdown, CmdMenuItem, CmdSetting, CmdSmall, CmdSplit } from "../Cmd";
+import { Cmd, CmdCheck, CmdDropdown, CmdMenuItem, CmdSetting, CmdSmall, CmdSplit } from "../Cmd";
 import type { CommandId } from "../../commands/meta";
 import {
   Caption, Col, FieldLabel, Group, GroupDivider, Row, Segmented, Select, SliderRow,
@@ -31,6 +30,8 @@ const MASK_PAINT_OPTIONS = [
   { id: "0", label: "none" },
   ...Array.from({ length: 54 }, (_, i) => ({ id: String(i + 1), label: `#${i + 1}` })),
 ];
+
+const MASK_WHY = "Turn on Mask first";
 
 /** The Shape split button's family, face-first order. */
 const SHAPES: { tool: Tool; id: CommandId }[] = [
@@ -86,28 +87,29 @@ export default function DrawTab() {
       {/* ── Brush ─────────────────────────────────────────────────────────── */}
       <Group id="brush" label="Brush" tier={tier.brush} declaredWidth={W("brush")} icon="brush">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          {/* audit H7: `inert` (not just opacity/pointerEvents) keeps a dimmed row out of the tab order. */}
-          <CmdSetting id="draw.brush.size"><div style={{ ...(sizeApplies ? null : { opacity: 0.35, pointerEvents: "none" as const }) }} inert={!sizeApplies || undefined}>
+          <CmdSetting id="draw.brush.size"><div>
             {isSpray ? (
               <SliderRow label="Density" min={5} max={100} step={5} accent={ACCENT.primary}
                 value={Math.round(p.sprayDensity * 100)} onChange={v => p.setSprayDensity(v / 100)}
-                format={v => `${v}%`} labelWidth={44}
+                format={v => `${v}%`} labelWidth={44} disabled={!sizeApplies}
                 title="Fraction of the brush footprint sprayed per stamp (hold to build up)" />
             ) : (
               <Segmented ariaLabel="Brush size" label="Size" accent={ACCENT.primary}
+                disabled={!sizeApplies} why="This tool has no brush size"
                 value={String(p.brushSize)} onChange={v => p.setBrushSize(Number(v))}
                 options={[1, 3, 5, 7, 9].map(n => ({ id: String(n), label: String(n), title: `${n}-block brush` }))} />
             )}
           </div></CmdSetting>
-          <CmdSetting id="draw.brush.shape"><div style={{ ...(shapeApplies ? null : { opacity: 0.35, pointerEvents: "none" as const }) }} inert={!shapeApplies || undefined}>
+          <CmdSetting id="draw.brush.shape"><div>
             <Segmented ariaLabel="Brush shape" label="Shape" accent={ACCENT.primary}
+              disabled={!shapeApplies} why="This tool has no brush shape"
               value={p.brushShape} onChange={p.setBrushShape}
               options={[
                 { id: "sq", label: "", icon: "rect", title: "Square brush" },
                 { id: "circ", label: "", icon: "ellipse", title: "Round brush" },
               ]} />
           </div></CmdSetting>
-          <CmdSmall id="draw.brush.stabilize" full check />
+          <CmdCheck id="draw.brush.stabilize" />
         </Col>
       </Group>
       <GroupDivider />
@@ -132,24 +134,20 @@ export default function DrawTab() {
       </Group>
       <GroupDivider />
 
-      {/* ── Block ─────────────────────────────────────────────────────────── */}
-      <BlockButton cmd="draw.block.pick" tier={tier.block} declaredWidth={W("block")} />
-      <GroupDivider />
-
       {/* ── Mask ──────────────────────────────────────────────────────────── */}
       <Group id="mask" label="Mask" tier={tier.mask} declaredWidth={W("mask")} icon="filter">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="draw.mask.toggle" full check />
-          <Row style={{ opacity: p.maskEnabled ? 1 : 0.35, pointerEvents: p.maskEnabled ? "auto" : "none", height: SMALL_H }} inert={!p.maskEnabled || undefined}>
+          <CmdCheck id="draw.mask.toggle" />
+          <Row style={{ height: SMALL_H }}>
             <FieldLabel width={30}>Type</FieldLabel>
-            <Select<string> ariaLabel="Mask block type" width={104}
+            <Select<string> ariaLabel="Mask block type" width={104} disabled={!p.maskEnabled} title={p.maskEnabled ? undefined : MASK_WHY}
               value={p.maskBlockType == null ? "" : String(p.maskBlockType)}
               onChange={id => p.setMaskBlockType(id === "" ? null : Number(id))}
               options={MASK_BLOCK_OPTIONS} />
           </Row>
-          <Row style={{ opacity: p.maskEnabled ? 1 : 0.35, pointerEvents: p.maskEnabled ? "auto" : "none", height: SMALL_H }} inert={!p.maskEnabled || undefined}>
+          <Row style={{ height: SMALL_H }}>
             <FieldLabel width={30}>Paint</FieldLabel>
-            <Select<string> ariaLabel="Mask paint" width={104}
+            <Select<string> ariaLabel="Mask paint" width={104} disabled={!p.maskEnabled} title={p.maskEnabled ? undefined : MASK_WHY}
               value={p.maskPaint == null ? "" : String(p.maskPaint)}
               onChange={id => p.setMaskPaint(id === "" ? null : Number(id))}
               options={MASK_PAINT_OPTIONS} />

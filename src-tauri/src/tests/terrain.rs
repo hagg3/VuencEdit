@@ -456,7 +456,7 @@ pub(crate) fn test_undo_round_trip_pherbos() {
         Ok(())
     });
     assert!(result.is_ok(), "edit must succeed: {:?}", result.err());
-    let undo_result = undo_edit_inner(&mut ws);
+    let undo_result = step_history(&mut ws, Dir::Undo);
     assert!(undo_result.is_ok(), "undo must succeed: {:?}", undo_result.err());
     let world = ws.world.take().unwrap();
 

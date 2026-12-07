@@ -39,7 +39,7 @@ describe("settings v18 migration", () => {
     const s = await load({ settingsVersion: 17, defaultQuadView: true, default3dPane: false, leftToolbarOpen: true, memoryBudget: "high" });
     expect(s).not.toHaveProperty("workLayout");
     expect(s.pendingQuadRetiredNotice).toBe(false);
-    expect(s.settingsVersion).toBe(25); // now-current version — this test only cares about v18's own effects
+    expect(s.settingsVersion).toBe(26); // now-current version — this test only cares about v18's own effects
     const stored = JSON.parse(mem.getItem("eden_settings")!);
     expect(stored).not.toHaveProperty("defaultQuadView");
     expect(stored).not.toHaveProperty("default3dPane");
@@ -94,7 +94,7 @@ describe("settings v19 migration (UI sounds)", () => {
     expect(s.uiSounds).toBe(true);
     expect(s.uiSoundPack).toBe("classic");
     expect(s.uiSoundVolume).toBe(0.8);
-    expect(s.settingsVersion).toBe(25); // now-current version — this test only cares about v19's own effects
+    expect(s.settingsVersion).toBe(26); // now-current version — this test only cares about v19's own effects
   });
 
   it("a user who already turned sound off before this version keeps that choice", async () => {
@@ -113,37 +113,15 @@ describe("settings v19 migration (UI sounds)", () => {
   it("is a no-op once already at v19 (still bumps to the now-current version)", async () => {
     const s = await load({ settingsVersion: 19, uiSounds: false });
     expect(s.uiSounds).toBe(false);
-    expect(s.settingsVersion).toBe(25); // v19 < v23, so migrate() still runs — just none of *this* block's fields
+    expect(s.settingsVersion).toBe(26); // v19 < v23, so migrate() still runs — just none of *this* block's fields
   });
 });
 
-/**
- * Settings v20 (UI redesign r3, Stage 14.10): the opt-in compact command-bar ribbon. Purely
- * additive — `migrate()` forces no value, and it's the `{...DEFAULTS, ...parsed}` merge supplying
- * `ribbonCompact: false` to an existing install (which lacks the key entirely) that *is* the
- * "never the default" decision.
- */
-describe("settings v20 migration (compact ribbon)", () => {
-  it("an existing install gets ribbonCompact: false, with no explicit migrate() write", async () => {
-    const s = await load({ settingsVersion: 19 });
-    expect(s.ribbonCompact).toBe(false);
-    expect(s.settingsVersion).toBe(25); // now-current version — this test only cares about v20's own effects
-  });
-
-  it("a user who already turned it on before this version keeps that choice", async () => {
-    const s = await load({ settingsVersion: 19, ribbonCompact: true });
-    expect(s.ribbonCompact).toBe(true);
-  });
-
-  it("a fresh install defaults to the labelled ribbon (compact off)", async () => {
-    const s = await load(null);
-    expect(s.ribbonCompact).toBe(false);
-  });
-
-  it("is a no-op once already at v20 (still bumps to the now-current version)", async () => {
-    const s = await load({ settingsVersion: 20, ribbonCompact: true });
-    expect(s.ribbonCompact).toBe(true);
-    expect(s.settingsVersion).toBe(25); // v20 < v23, so migrate() still runs — just none of *this* block's fields
+describe("settings v26 migration (compact ribbon removed)", () => {
+  it("strips the stored ribbonCompact key", async () => {
+    const s = await load({ settingsVersion: 25, ribbonCompact: true });
+    expect("ribbonCompact" in s).toBe(false);
+    expect(s.settingsVersion).toBe(26);
   });
 });
 
@@ -157,7 +135,7 @@ describe("settings v21 migration (motion)", () => {
   it("an existing install gets motion: \"system\", with no explicit migrate() write", async () => {
     const s = await load({ settingsVersion: 20 });
     expect(s.motion).toBe("system");
-    expect(s.settingsVersion).toBe(25); // now-current version — this test only cares about v21's own effects
+    expect(s.settingsVersion).toBe(26); // now-current version — this test only cares about v21's own effects
   });
 
   it("a user who already forced full or reduced motion before this version keeps that choice", async () => {
@@ -173,7 +151,7 @@ describe("settings v21 migration (motion)", () => {
   it("is a no-op once already at v21 (still bumps to the now-current version)", async () => {
     const s = await load({ settingsVersion: 21, motion: "full" });
     expect(s.motion).toBe("full");
-    expect(s.settingsVersion).toBe(25); // v21 < v23, so migrate() still runs — just none of *this* block's fields
+    expect(s.settingsVersion).toBe(26); // v21 < v23, so migrate() still runs — just none of *this* block's fields
   });
 });
 
@@ -186,7 +164,7 @@ describe("settings v22 migration (quick actions bar removed)", () => {
   it("strips a stored showQuickActions key from an existing install", async () => {
     const s = await load({ settingsVersion: 21, showQuickActions: false });
     expect(s).not.toHaveProperty("showQuickActions");
-    expect(s.settingsVersion).toBe(25);
+    expect(s.settingsVersion).toBe(26);
     const stored = JSON.parse(mem.getItem("eden_settings")!);
     expect(stored).not.toHaveProperty("showQuickActions");
   });
@@ -199,7 +177,7 @@ describe("settings v22 migration (quick actions bar removed)", () => {
   it("is a no-op once already at v22", async () => {
     const s = await load({ settingsVersion: 23 });
     expect(s).not.toHaveProperty("showQuickActions");
-    expect(s.settingsVersion).toBe(25);
+    expect(s.settingsVersion).toBe(26);
   });
 });
 
@@ -215,7 +193,7 @@ describe("settings v23 migration (Quad retired)", () => {
     expect(s).not.toHaveProperty("quad3dEnabled");
     expect(s).not.toHaveProperty("pendingLayoutNotice");
     expect(s.pendingQuadRetiredNotice).toBe(true);
-    expect(s.settingsVersion).toBe(25);
+    expect(s.settingsVersion).toBe(26);
     const stored = JSON.parse(mem.getItem("eden_settings")!);
     expect(stored).not.toHaveProperty("workLayout");
     expect(stored.pendingQuadRetiredNotice).toBe(true);
@@ -276,7 +254,7 @@ describe("3D look prefs (Stage 15.8, additive)", () => {
     expect(s.show3dGrid).toBe(true);
   });
 
-  it("a stored custom value survives the merge, including an explicit null fog colour", async () => {
+  it("a stored custom value survives the merge, including an explicit null fog color", async () => {
     const s = await load({ settingsVersion: 23, sky3dZenith: "#112233", fog3dColor: null, show3dHud: false });
     expect(s.sky3dZenith).toBe("#112233");
     expect(s.fog3dColor).toBeNull();
@@ -305,7 +283,7 @@ describe("settings v25 migration (Inspector tab → World)", () => {
   it("remaps a stored inspector tab to world", async () => {
     const s = await load({ settingsVersion: 24, sidebarTab: "inspector" });
     expect(s.sidebarTab).toBe("world");
-    expect(s.settingsVersion).toBe(25);
+    expect(s.settingsVersion).toBe(26);
   });
   it("chains through the v4 elevation remap", async () => {
     const s = await load({ settingsVersion: 3, sidebarTab: "elevation" });

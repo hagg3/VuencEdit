@@ -274,7 +274,7 @@ function buildReport(a: {
   out.push("");
 
   out.push("[Latency histograms]");
-  out.push("(Always sampled. Buckets are cumulative since start or the last Reset counters. Frame/interval buckets show the fps they imply.)");
+  out.push("(Always sampled. Buckets are cumulative since start or the last Reset Counters. Frame/interval buckets show the fps they imply.)");
   out.push(`get_chunk_geometry round-trip: ${formatHistogram(perfCounters.geometryFetchMs)}`);
   const gp50 = approxPercentile(perfCounters.geometryFetchMs, 0.5);
   const gp95 = approxPercentile(perfCounters.geometryFetchMs, 0.95);
@@ -285,7 +285,7 @@ function buildReport(a: {
   out.push(line("  approx p50 / p95", `${tp50 ?? "n/a"} ms / ${tp95 ?? "n/a"} ms`));
   out.push(`3D frame interval (continuous frames only): ${formatHistogram(perfCounters.frameMs, true)}`);
   out.push(`3D renderer.render() CPU cost: ${formatHistogram(perfCounters.renderMs)}`);
-  out.push("(rAF / event-loop samplers run only while the perf HUD is on or this panel is open — Reset counters, then reproduce, then Copy.)");
+  out.push("(rAF / event-loop samplers run only while the perf HUD is on or this panel is open — Reset Counters, then reproduce, then Copy.)");
   out.push(`Page rAF interval: ${formatHistogram(perfCounters.rafMs, true)}`);
   out.push(`Event-loop lag (250 ms timer drift): ${formatHistogram(perfCounters.lagMs)}`);
   out.push(`MapCanvas.draw() tile blit: ${formatHistogram(perfCounters.mapDrawMs)}`);
@@ -382,7 +382,7 @@ export default function DiagnosticsModal(props: Props) {
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <DialogButton onClick={refresh}>Refresh</DialogButton>
-          <DialogButton onClick={doReset}>Reset counters</DialogButton>
+          <DialogButton onClick={doReset}>Reset Counters</DialogButton>
           <DialogButton onClick={doSaveAs}>
             {saveState === "saved" ? "Saved" : saveState === "failed" ? "Save failed" : "Save as .txt…"}
           </DialogButton>

@@ -12,7 +12,7 @@ import { useMemo } from "react";
 import { contentTier } from "../layout";
 import { tabMetrics, specWidth, solveRow } from "../specs";
 import { useRibbon } from "../context";
-import { Cmd, CmdSetting, CmdSmall } from "../Cmd";
+import { Cmd, CmdCheck, CmdSetting, CmdSmall } from "../Cmd";
 import type { CommandId } from "../../commands/meta";
 import {
   Badge, Caption, Col, FieldLabel, Group, GroupDivider, NumField, Row, Segmented, SliderRow, Swatch,
@@ -45,27 +45,21 @@ const TREE_TYPES: CommandId[] = [
 export default function InsertTab() {
   const { p, bodyWidth } = useRibbon();
   const tier = useMemo(() => solveRow(SPECS, bodyWidth), [bodyWidth]);
-  const sel = p.selection;
 
   return (
     <>
       {/* ── Prefab ────────────────────────────────────────────────────────── */}
       <Group id="prefab" label="Prefab" tier={tier.prefab} declaredWidth={W("prefab")} icon="prefab">
         <Cmd id="insert.prefab.load" tier={contentTier(tier.prefab)} />
-        <Cmd id="insert.prefab.library" tier={contentTier(tier.prefab)} />
-        <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
-          <CmdSmall id="insert.prefab.save" full />
-          <CmdSmall id="insert.prefab.saveAs" full />
-        </Col>
+        <CmdCheck id="insert.prefab.library" />
       </Group>
       <GroupDivider />
 
       {/* ── Nature ────────────────────────────────────────────────────────── */}
-      <Group id="nature" label="Nature" tier={tier.nature} declaredWidth={W("nature")} icon="trees"
-        dim={!sel} dimNote="(no selection)">
+      <Group id="nature" label="Nature" tier={tier.nature} declaredWidth={W("nature")} icon="trees">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
           <Row style={{ height: SMALL_H }}>
-            {TREE_TYPES.map(id => <CmdSmall key={id} id={id} />)}
+            {TREE_TYPES.map(id => <CmdCheck key={id} id={id} />)}
           </Row>
           <Row gap={SPACE.sm} style={{ height: SMALL_H }}>
             <FieldLabel width={30}>Leaf</FieldLabel>
@@ -89,7 +83,7 @@ export default function InsertTab() {
                 value={p.treeDensity} onChange={p.setTreeDensity} format={v => `${v}%`}
                 title="How many columns get a tree: 100% plants about one column in five (the curve is squared, so low values stay sparse)" />
             </CmdSetting>
-            <CmdSmall id="insert.nature.grassOnly" check />
+            <CmdCheck id="insert.nature.grassOnly" />
           </Row>
         </Col>
         <Cmd id="insert.nature.plant" tier={contentTier(tier.nature)} />
@@ -97,8 +91,7 @@ export default function InsertTab() {
       <GroupDivider />
 
       {/* ── Fluids ────────────────────────────────────────────────────────── */}
-      <Group id="fluids" label={<>Fluids <Badge /></>} name="Fluids" tier={tier.fluids} declaredWidth={W("fluids")} icon="water"
-        dim={!sel} dimNote="(no selection)">
+      <Group id="fluids" label={<>Fluids <Badge /></>} name="Fluids" tier={tier.fluids} declaredWidth={W("fluids")} icon="water">
         <Col style={{ justifyContent: "center", height: GROUP_CONTENT_H }}>
           <Row style={{ height: SMALL_H }}>
             <CmdSetting id="insert.fluids.fluid"><Segmented ariaLabel="Fluid" value={String(p.fluidBase)} accent={ACCENT.primary}
@@ -107,7 +100,7 @@ export default function InsertTab() {
                 { id: "20", label: "Water", icon: "water", title: "Work with water (block 20)" },
                 { id: "23", label: "Lava", icon: "lava", title: "Work with lava (block 23)" },
               ]} /></CmdSetting>
-            <CmdSmall id="insert.fluids.resume" check />
+            <CmdCheck id="insert.fluids.resume" />
           </Row>
           <Row style={{ height: SMALL_H }}>
             <CmdSmall id="insert.fluids.simulate" />
@@ -117,7 +110,12 @@ export default function InsertTab() {
               onChange={p.setPoolFillTargetZ} ariaLabel="Pool fill target Z" width={40} />
           </Row>
           <Row style={{ height: SMALL_H }}>
-            <CmdSmall id="insert.fluids.wavyMode" />
+            <CmdSetting id="insert.fluids.wavyMode"><Segmented ariaLabel="Wavy fill mode" value={p.wavyMode} accent={ACCENT.primary}
+              onChange={p.setWavyMode}
+              options={[
+                { id: "fill", label: "Fill dry", title: "Also flood dry columns one block above the terrain" },
+                { id: "existing", label: "Existing", title: "Re-skin columns that already have this fluid on top" },
+              ]} /></CmdSetting>
             <SliderRow label="λ" min={2} max={32} accent={ACCENT.primary} labelWidth={10} width={44}
               value={p.wavyWavelength} onChange={p.setWavyWavelength} title="Ripple wavelength, in blocks" />
             <SliderRow label="amp" min={0} max={100} accent={ACCENT.primary} labelWidth={22} width={44}

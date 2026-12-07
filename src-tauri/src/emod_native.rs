@@ -48,7 +48,7 @@ use memmap2::{Mmap, MmapOptions};
 use crate::world_arena::{ArenaLayout, ArenaSource, ColumnArena, VerifyOutcome};
 use crate::{
     is_cancel_err, read_ws, AppState, parse_world_bytes, stage_copy_kind, stage_copy_progress_kind, BaseStatus, CopyKind,
-    FileIdentity, LoadedWorld, LongOpHandle, WorldBytes, LONG_OP_CANCELLED,
+    FileIdentity, Horizon, LoadedWorld, LongOpHandle, WorldBytes, LONG_OP_CANCELLED,
 };
 
 /// What a refused Save As says (37.N4a: ⌘S back into the `.emod` works; Save a Copy as `.eden`
@@ -466,9 +466,10 @@ pub(crate) fn spill(world: &mut LoadedWorld) -> Result<Option<SpillOutcome>, Str
     }
     let header = (orig_header.as_ref() != Some(&header)).then_some(header);
     // The export put the creature block right after the last slot (spec § Export); its length is
-    // the record's, which no editor path changes.
+    // the record's, which no editor path changes. Anchored on the arena's own slots, never on
+    // `chunk_map.len()`: that is the directory reader's count, which may differ (audit A-1).
     let creatures = session_record(&src, RecordType::Creatures, &mut codecs).and_then(|orig| {
-        let at = emod::EDEN_HEADER_LEN + world.chunk_map.len() * stride;
+        let at = emod::EDEN_HEADER_LEN + arena.slot_count() * stride;
         let now = world.bytes.get(at..at + orig.len())?;
         (now != &orig[..]).then(|| now.to_vec())
     });
@@ -592,7 +593,7 @@ pub(crate) fn build_compaction(plan: &CompactPlan) -> Result<(), String> {
         crate::ensure_room_for(&plan.dest, need).map_err(|e| e.to_string())?;
         ro.compact_to(&tmp).map_err(|e| e.to_string())?;
         drop(ro);
-        fs::rename(&tmp, &plan.dest).map_err(|e| e.to_string())
+        crate::rename_logged(&tmp, &plan.dest).map_err(|e| e.to_string())
     })();
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -1202,9 +1203,7 @@ pub(crate) fn save_as_emod(state: &AppState, dest: &Path, op: Option<&LongOpHand
     ws.emod = Some(session);
     // What the file holds is the world as of `seq`; a later edit stays owed to it.
     if ws.dirty.seq == seq {
-        ws.dirty.since_disk.clear();
-        ws.dirty.header_disk = false;
-        ws.dirty.trailer_disk = false;
+        ws.dirty[Horizon::Disk].discharge();
     }
     Ok(seq)
 }
@@ -1233,27 +1232,6 @@ impl SessionDiff {
     }
 }
 
-/// Positioned read of exactly `buf.len()` bytes (the user's file is read, never mapped).
-fn read_at(f: &fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        f.read_exact_at(buf, off)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut done = 0;
-        while done < buf.len() {
-            match f.seek_read(&mut buf[done..], off + done as u64)? {
-                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                n => done += n,
-            }
-        }
-        Ok(())
-    }
-}
-
 /// [`SessionDiff`] of the session file (`source`, as the recovered arena maps it) against the
 /// user's `.emod` at `user` as it is **now**. Records are compared by their index entries first;
 /// only same-shaped ones read the user's payload (one positioned read each, in file order). A
@@ -1279,7 +1257,7 @@ pub(crate) fn payload_diff(source: &ArenaSource, user: &Path) -> Result<SessionD
         let start = sv.off + emod::RECORD_HEADER_LEN;
         let theirs = usize::try_from(start).ok().and_then(|a| sfile.get(a..a + sv.plen as usize));
         buf.resize(sv.plen as usize, 0);
-        let same = theirs.is_some() && read_at(&f, uoff + emod::RECORD_HEADER_LEN, &mut buf).is_ok() && theirs == Some(&buf[..]);
+        let same = theirs.is_some() && eden_format::emod::read_exact_at(&f, uoff + emod::RECORD_HEADER_LEN, &mut buf).is_ok() && theirs == Some(&buf[..]);
         if !same {
             out.columns.push((x, z));
         }

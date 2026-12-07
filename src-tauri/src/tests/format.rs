@@ -68,18 +68,23 @@ pub(crate) fn test_encode_dir_entry_matches_legacy_bytes_for_small_values() {
     assert_eq!(encode_dir_entry(cx, cy, off), legacy);
 }
 
-/// End-to-end for the generator writer: `write_world_file` → `parse_world_inner`, pinning the
+/// A 64z world of two empty chunks side by side at `(start_cx, 4096)`, written through `stream_world`.
+fn write_two_chunks(path: &str, name: &str, start_cx: i32) {
+    use worldgen::writer::{new_world_header, stream_world, Area};
+    let area = Area { x0: start_cx, y0: 4096, w: 2, h: 1 };
+    let hdr = new_world_header(name, 64, None, (4096 * 16, 10, 4096 * 16)).expect("header");
+    stream_world(path, hdr, &area, 64, |_, _, _| {}, &mut |_, _| {}).expect("write failed");
+}
+
+/// End-to-end for the generator writer: `stream_world` → `parse_world_inner`, pinning the
 /// `is_chunk_coord` gate's upper edge (`start_cx = 32766` puts the second chunk at the last
 /// legal X, 32767) and guarding 1c (`off >= 192`): the first chunk must land at exactly 192.
 #[test]
-pub(crate) fn test_write_world_file_round_trips_boundary_chunk_coords() {
+pub(crate) fn test_stream_world_round_trips_boundary_chunk_coords() {
     let chunk_size = 32768usize;
-    let (w, h) = (2u32, 1u32);
-    let chunks: Vec<Vec<u8>> = (0..(w * h)).map(|_| vec![0u8; chunk_size]).collect();
     let path = std::env::temp_dir().join(format!("vuencedit_stage4_{}.eden", std::process::id()));
     let p = path.to_string_lossy().to_string();
-    worldgen::write_world_file(&p, "bnd", w, h, chunk_size, 32766, 4096, 10, &chunks)
-        .expect("write failed");
+    write_two_chunks(&p, "bnd", 32766);
     let bytes = fs::read(&path).expect("read back failed");
     let _ = fs::remove_file(&path);
 
@@ -94,19 +99,15 @@ pub(crate) fn test_write_world_file_round_trips_boundary_chunk_coords() {
 /// The game's own directory reader keys chunks by `twoToOne(x,z) = (x<<15)|z`, which cannot
 /// address a negative X — `parse_world_inner` must reject such an entry rather than load a
 /// chunk the game itself could never find (see `is_chunk_coord`'s doc comment). Superseded
-/// `test_write_world_file_round_trips_negative_chunk_coords`, which asserted the opposite
+/// `test_stream_world_round_trips_negative_chunk_coords`, which asserted the opposite
 /// before the coordinate gate existed: no in-range positive coord can distinguish the widened
 /// i32 encoding from the old i16 one, so re-pointing that test at a positive value would have
 /// tested nothing new.
 #[test]
 pub(crate) fn test_parse_rejects_negative_chunk_coords_the_game_cannot_index() {
-    let chunk_size = 32768usize;
-    let (w, h) = (2u32, 1u32);
-    let chunks: Vec<Vec<u8>> = (0..(w * h)).map(|_| vec![0u8; chunk_size]).collect();
     let path = std::env::temp_dir().join(format!("vuencedit_stage4_neg_{}.eden", std::process::id()));
     let p = path.to_string_lossy().to_string();
-    worldgen::write_world_file(&p, "neg", w, h, chunk_size, -3, 4096, 10, &chunks)
-        .expect("write failed");
+    write_two_chunks(&p, "neg", -3);
     let bytes = fs::read(&path).expect("read back failed");
     let _ = fs::remove_file(&path);
 

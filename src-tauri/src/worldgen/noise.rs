@@ -1,4 +1,4 @@
-//! Noise helpers shared by the old generators and the sculpt tools (`lib.rs`). Moved verbatim from
+//! Noise helpers for the sculpt tools (`lib.rs`; the old generators that shared them are gone, 47.1). Moved verbatim from
 //! `worldgen.rs` in 38.1 (plan `worldgen-rewrite-plan-2026-11-22.md` §3.4): the sculpt brushes'
 //! output is a function of these bits, so `noise_values_pinned` hashes samples taken before the move.
 //! Not the 1.x Classic noise: that is `classic1x.rs` (f32, baked tables).
@@ -131,3 +131,7 @@ mod tests {
         assert_eq!(got, "811a869a2c50cdfddad9288c54e18f4a51dba905b0cf77f70a9661e559fb3e87");
     }
 }
+
+/// Per-seed offset the sculpt's wavy-surface noise samples at (was Natural's; the value is pinned by the brush output).
+#[inline]
+pub(crate) fn natural_sf(seed: u32) -> f64 { (seed as f64) * 0.0013 + 17.0 }

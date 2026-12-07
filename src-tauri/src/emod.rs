@@ -26,7 +26,7 @@
 //!   `WORLD_HEADER` / `CREATURES` when they changed) in one batch + `COMMIT` + fsync: atomic by the
 //!   container's own rules, so there is no WAL and no in-place patch. It refuses when the file is no
 //!   longer the state we opened (another writer appended or compacted). `SIGN_TRAILER` goes in the
-//!   batch when the trailer is owed (`DirtyState::trailer_disk`, 27.0b): `file_image().tail`, and
+//!   batch when the trailer is owed (`dirty[Horizon::Disk].trailer`, 27.0b): `file_image().tail`, and
 //!   an empty one removes the record. Only the session's own `.emod` can be saved this
 //!   way; `save_world` refuses every other `*.emod` destination, and a successful Save As `.eden`
 //!   drops the session.
@@ -45,7 +45,7 @@ use rustc_hash::FxHashMap;
 
 use eden_format::emod::OpenOptions;
 
-use crate::{ensure_room_for, read_ws, write_ws, AppState, BaseStatus, FileIdentity, LongOpHandle, WorldBytes};
+use crate::{ensure_room_for, read_ws, write_ws, AppState, BaseStatus, FileIdentity, Horizon, LongOpHandle, WorldBytes};
 
 /// True for a path whose extension is `.emod` (any case). The two-sided routing rule (plan §2.2)
 /// is keyed on this: `.eden` bytes never go to a `*.emod` name.
@@ -148,7 +148,7 @@ fn stage_emod_at(src: &Path, temp: &Path, len_limit: Option<u64>) -> Result<Emod
         last_commit: store.last_commit(),
         committed_len: store.truncation_point(),
         file_identity: before,
-        damage: store.damage().to_vec(),
+        damage: store.damage().iter().chain(&out.notes).cloned().collect(),
         torn: store.torn(),
         dead_bytes: store.dead_bytes(),
         external_warned: false,
@@ -432,16 +432,21 @@ fn gather_common(
     key_of: impl Fn((i32, i32), (usize, usize)) -> Option<(i32, i32)>,
 ) -> (Option<Vec<u8>>, Option<(u64, Vec<u8>)>, Option<Vec<u8>>, Vec<((i32, i32), (usize, usize))>) {
     let stride = store.column_len();
-    let header = ws.dirty.header_disk.then(|| world.bytes[..emod::EDEN_HEADER_LEN].to_vec());
-    let trailer = ws.dirty.trailer_disk.then(|| (world.trailer_start, world.file_tail().into_owned()));
-    // The export put the creature block right after the last column (spec § Export).
+    let header = ws.dirty[Horizon::Disk].header.then(|| world.bytes[..emod::EDEN_HEADER_LEN].to_vec());
+    let trailer = ws.dirty[Horizon::Disk].trailer.then(|| (world.trailer_start, world.file_tail().into_owned()));
+    // The export put the creature block right after the last column (spec § Export). Anchored on
+    // the layout the export wrote (native: the arena's slots; staged: the export's slot list), never
+    // on `chunk_map.len()`: that is the directory reader's count, which may differ (audit A-1).
+    let slots = match world.bytes.as_arena() {
+        Some(a) => a.slot_count(),
+        None => ws.emod.as_ref().map_or(world.chunk_map.len(), |s| s.ord_of.len()),
+    };
     let creatures = orig_creatures.and_then(|c| {
-        let at = emod::EDEN_HEADER_LEN + world.chunk_map.len() * stride;
+        let at = emod::EDEN_HEADER_LEN + slots * stride;
         world.bytes.get(at..at + c.len()).map(<[u8]>::to_vec)
     });
-    let mut keys: Vec<((i32, i32), (usize, usize))> = ws
-        .dirty
-        .since_disk
+    let mut keys: Vec<((i32, i32), (usize, usize))> = ws.dirty[Horizon::Disk]
+        .chunks
         .keys()
         .filter_map(|&k| world.chunk_range(k.0, k.1).and_then(|r| key_of(k, r).map(|key| (key, r))))
         .collect();
@@ -664,8 +669,9 @@ pub(crate) fn save_in_place_with(
     let due = store.should_compact() || TEST_FORCE_COMPACT.with(|c| c.get());
     #[cfg(not(test))]
     let due = store.should_compact();
-    if !damaged && !store.damaged() && due {
-        step(n_dirty, "Compacting")?;
+    // A cancel here must not fail the save: the commit above already made it durable, and an `Err`
+    // would skip the re-base below (A-8a). A cancelled step just skips this compaction.
+    if !damaged && !store.damaged() && due && step(n_dirty, "Compacting").is_ok() {
         let live = store.file_size() - store.dead_bytes();
         let tmp = PathBuf::from(format!("{}.compact", dest.display()));
         let r = ensure_room_for(&tmp, live).map_err(|e| e.to_string()).and_then(|()| {
@@ -689,9 +695,7 @@ pub(crate) fn save_in_place_with(
     }
     let mut adopted = Vec::new();
     if ws.dirty.seq == seq {
-        ws.dirty.since_disk.clear();
-        ws.dirty.header_disk = false;
-        ws.dirty.trailer_disk = false;
+        ws.dirty[Horizon::Disk].discharge();
         adopted = crate::take_adopted_for(&mut ws, dest);
     }
     drop(ws);
@@ -821,8 +825,8 @@ mod tests {
             assert!(saved.columns > 0 && saved.header && !saved.creatures && saved.appended > 0, "{name}: {saved:?}");
             {
                 let ws = read_ws(&state);
-                assert!(ws.dirty.since_disk.is_empty() && !ws.dirty.header_disk, "{name}: dirty discharged");
-                assert!(!ws.dirty.since_journal.is_empty(), "{name}: only the disk set is discharged");
+                assert!(ws.dirty[Horizon::Disk].chunks.is_empty() && !ws.dirty[Horizon::Disk].header, "{name}: dirty discharged");
+                assert!(!ws.dirty[Horizon::Journal].chunks.is_empty(), "{name}: only the disk set is discharged");
                 let s = ws.emod.as_ref().unwrap();
                 assert_eq!(s.len, std::fs::metadata(&src).unwrap().len());
                 assert_eq!(s.file_identity.check(), BaseStatus::Ok);
@@ -869,7 +873,7 @@ mod tests {
         let e = save_in_place(&state, &src, None).unwrap_err();
         assert!(e.contains("changed by another program"), "{e}");
         assert_eq!(std::fs::read(&src).unwrap(), theirs, "a refused save writes nothing");
-        assert!(!read_ws(&state).dirty.since_disk.is_empty(), "a refused save keeps the edits owed");
+        assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "a refused save keeps the edits owed");
         cleanup(state, &temp, &dir);
 
         // An uncommitted tail someone else is writing: same size check, same refusal.
@@ -910,7 +914,7 @@ mod tests {
                 let r = save_in_place(&state, &src, None);
                 TEST_CRASH.with(|c| c.set(None));
                 assert!(r.is_err(), "kill at {k}");
-                assert!(!read_ws(&state).dirty.since_disk.is_empty(), "kill at {k}: edits still owed");
+                assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "kill at {k}: edits still owed");
                 let d = digest(&src);
                 // A zero-filled kill at the very end can equal the whole batch (its last bytes are
                 // zero anyway): then it is the new state. Never anything else.
@@ -1106,7 +1110,7 @@ mod tests {
                 let ws = read_ws(&fresh);
                 assert!(ws.emod.as_ref().is_some_and(|s| same_file(&s.path, &src)), "{name}: the session is back");
                 assert!(matches!(ws.autosave.as_ref().map(|l| &l.base), Some(crate::AutosaveBase::Emod(_))));
-                assert!(!ws.dirty.since_disk.is_empty() && ws.dirty.header_disk, "{name}: replayed work is owed to the file");
+                assert!(!ws.dirty[Horizon::Disk].chunks.is_empty() && ws.dirty[Horizon::Disk].header, "{name}: replayed work is owed to the file");
             }
             let saved = save_in_place(&fresh, &src, None).expect("⌘S after recovery");
             assert!(saved.appended > 0);
@@ -1119,7 +1123,7 @@ mod tests {
         }
     }
 
-    /// Every in-place save re-bases onto its own commit: the old sidecars go, `since_base` resets,
+    /// Every in-place save re-bases onto its own commit: the old sidecars go, `Horizon::Base` resets,
     /// the next journal holds only later edits, and it recovers onto the new commit. A save that
     /// compacts re-bases the same way.
     #[test]
@@ -1140,7 +1144,7 @@ mod tests {
             assert!(!paths.meta.exists() && !paths.journal.exists(), "the re-base removes the old sidecars");
             {
                 let ws = read_ws(&state);
-                assert!(ws.dirty.since_base.is_empty() && !ws.dirty.header_base, "a seq-clean save resets since_base");
+                assert!(ws.dirty[Horizon::Base].chunks.is_empty() && !ws.dirty[Horizon::Base].header, "a seq-clean save resets Horizon::Base");
                 let Some(crate::AutosaveBase::Emod(b)) = ws.autosave.as_ref().map(|l| l.base.clone()) else { panic!() };
                 assert_ne!((b.commit_offset, b.commit_crc), (before.commit_offset, before.commit_crc), "the new commit is the base");
             }
@@ -1472,7 +1476,7 @@ mod tests {
         assert!(saved.columns > 0);
         // The hook decoded (its `live_bytes` reads every column); measure the save without it.
         assert!(export_of(&src, &dir) == *gathered.borrow(), "the file holds the world as of the gather, not the later edit");
-        assert!(!read_ws(&state).dirty.since_disk.is_empty(), "the edit during the copy is still owed");
+        assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "the edit during the copy is still owed");
         evict_all(&state);
         let (d0, r0) = (arena_stats(&state).decodes, arena_stats(&state).resident);
         assert_eq!((before.decodes > 0, r0), (true, arena_stats(&state).pinned), "only pinned slots stay resident");
@@ -1513,8 +1517,8 @@ mod tests {
                 assert!(saved.columns > 0 && saved.header && !saved.creatures && saved.appended > 0, "{name}/{cap}: {saved:?}");
                 {
                     let ws = read_ws(&state);
-                    assert!(ws.dirty.since_disk.is_empty() && !ws.dirty.header_disk, "{name}: dirty discharged");
-                    assert!(!ws.dirty.since_journal.is_empty(), "{name}: only the disk set is discharged");
+                    assert!(ws.dirty[Horizon::Disk].chunks.is_empty() && !ws.dirty[Horizon::Disk].header, "{name}: dirty discharged");
+                    assert!(!ws.dirty[Horizon::Journal].chunks.is_empty(), "{name}: only the disk set is discharged");
                     let s = ws.emod.as_ref().unwrap();
                     assert_eq!(s.len, std::fs::metadata(&src).unwrap().len());
                     assert_eq!(s.file_identity.check(), BaseStatus::Ok);
@@ -1542,7 +1546,7 @@ mod tests {
                 let e = save_in_place(&state, &src, None).unwrap_err();
                 assert!(e.contains("changed by another program") && !e.contains("Save As"), "{e}");
                 assert_eq!(std::fs::read(&src).unwrap(), theirs, "a refused save writes nothing");
-                assert!(!read_ws(&state).dirty.since_disk.is_empty(), "a refused save keeps the edits owed");
+                assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "a refused save keeps the edits owed");
                 cleanup_native(state, &dir);
             }
         }
@@ -1562,7 +1566,7 @@ mod tests {
         };
         let saved = save_in_place(&state, &src, None).unwrap();
         assert!(saved.trailer && saved.columns == 0, "a trailer-only save appends just SIGN_TRAILER");
-        assert!(!read_ws(&state).dirty.trailer_disk);
+        assert!(!read_ws(&state).dirty[Horizon::Disk].trailer);
         assert_eq!(save_in_place(&state, &src, None).unwrap().appended, 0, "nothing owed: nothing written");
         let t = dir.join("reopen.eden");
         stage_emod(&src, &t).unwrap();
@@ -1655,7 +1659,7 @@ mod tests {
                 let r = save_in_place_with(&state, &src, None, Some(&paths));
                 TEST_CRASH.with(|c| c.set(None));
                 assert!(r.is_err(), "kill at {k}");
-                assert!(!read_ws(&state).dirty.since_disk.is_empty(), "kill at {k}: edits still owed");
+                assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "kill at {k}: edits still owed");
                 let live = live_bytes(&state);
                 assert!(export_of(&session_path(&state), &dir) == live, "kill at {k}: the session file holds the live world");
                 crash(state);
@@ -1765,7 +1769,7 @@ mod tests {
             let e = save_in_place(&state, &src, None).unwrap_err();
             assert!(e.contains("changed by another program"), "{e}");
             assert_eq!(std::fs::read(&src).unwrap(), theirs, "nothing written");
-            assert!(!read_ws(&state).dirty.since_disk.is_empty(), "the edits stay owed");
+            assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "the edits stay owed");
             edit(&state);
             tick(&state, &paths);
             assert_eq!(status(&paths), Some(if compact { BaseStatus::Changed } else { BaseStatus::Copy }));
@@ -1852,7 +1856,7 @@ mod tests {
     }
 
     fn owed_chunks(state: &AppState) -> std::collections::BTreeSet<(i32, i32)> {
-        read_ws(state).dirty.since_disk.keys().copied().collect()
+        read_ws(state).dirty[Horizon::Disk].chunks.keys().copied().collect()
     }
 
     /// An arena tick writes a **format-3** meta naming the session file at exactly its committed
@@ -1880,8 +1884,8 @@ mod tests {
             assert_eq!(arena_stats(&state).pinned, 0, "{cap}: the tick spilled everything");
             {
                 let ws = read_ws(&state);
-                assert!(ws.dirty.since_journal.is_empty() && !ws.dirty.header_journal, "{cap}: the tick discharged");
-                assert!(!ws.dirty.since_disk.is_empty(), "{cap}: still owed to the .emod");
+                assert!(ws.dirty[Horizon::Journal].chunks.is_empty() && !ws.dirty[Horizon::Journal].header, "{cap}: the tick discharged");
+                assert!(!ws.dirty[Horizon::Disk].chunks.is_empty(), "{cap}: still owed to the .emod");
                 assert!(matches!(ws.autosave.as_ref().map(|l| (&l.base, l.journal_written)), Some((crate::AutosaveBase::Session(_), true))));
             }
             assert_eq!(status(&paths), Some(BaseStatus::Ok));
@@ -2030,7 +2034,7 @@ mod tests {
         let (fresh, meta) = recover(&paths, &live);
         assert!(meta.native && meta.container == "emod", "in place");
         assert_eq!(owed_chunks(&fresh), owed, "owes exactly the columns the save was writing");
-        assert!(read_ws(&fresh).dirty.header_disk, "and the renamed header");
+        assert!(read_ws(&fresh).dirty[Horizon::Disk].header, "and the renamed header");
         save_in_place(&fresh, &src, None).unwrap();
         assert!(export_of(&src, &dir) == live, "⌘S after recovery writes the recovered world");
         drop(fresh);
@@ -2038,7 +2042,7 @@ mod tests {
     }
 
     /// After ⌘S (+ its re-base) and more edits, a crash recovers in place owing **exactly** the
-    /// post-save edits: `since_disk` equals the chunks that differ from the saved file, and the
+    /// post-save edits: `Horizon::Disk` equals the chunks that differ from the saved file, and the
     /// header and trailer, unchanged since the save, aren't owed.
     #[test]
     fn arena_recovery_owed_set_is_exact() {
@@ -2063,7 +2067,7 @@ mod tests {
             assert!(meta.native);
             assert_eq!(owed_chunks(&fresh), post, "{cap}: recovery owes exactly the post-save edits");
             let ws = read_ws(&fresh);
-            assert!(!ws.dirty.header_disk && !ws.dirty.trailer_disk, "{cap}: header and trailer were saved");
+            assert!(!ws.dirty[Horizon::Disk].header && !ws.dirty[Horizon::Disk].trailer, "{cap}: header and trailer were saved");
             drop(ws);
             drop(fresh);
             let _ = std::fs::remove_dir_all(&dir);
@@ -2096,7 +2100,7 @@ mod tests {
             {
                 let ws = read_ws(&fresh);
                 assert!(ws.emod.is_none() && ws.disk_image.is_none() && ws.temp_path.is_none());
-                assert!(ws.dirty.since_disk.is_empty(), "nothing is owed to any file");
+                assert!(ws.dirty[Horizon::Disk].chunks.is_empty(), "nothing is owed to any file");
                 assert_eq!(session_path(&fresh), file, "the copy runs on the recovered session file");
                 assert!(matches!(ws.autosave.as_ref().map(|l| &l.base), Some(crate::AutosaveBase::Session(s)) if s.user.is_none()));
             }
@@ -2113,7 +2117,7 @@ mod tests {
             assert!(export_of(&home, &dir) == live, "the new file holds the recovered world");
             assert_eq!(std::fs::read(&src).unwrap(), theirs, "…and the old .emod is never written");
             assert!(read_ws(&fresh).emod.as_ref().is_some_and(|s| same_file(&s.path, &home) && s.native));
-            assert!(read_ws(&fresh).dirty.since_disk.is_empty() && read_ws(&fresh).dirty.seq == seq);
+            assert!(read_ws(&fresh).dirty[Horizon::Disk].chunks.is_empty() && read_ws(&fresh).dirty.seq == seq);
             edit(&fresh);
             save_in_place(&fresh, &home, None).expect("⌘S now appends to the new file");
             assert!(export_of(&home, &dir) == live_bytes(&fresh));
@@ -2126,7 +2130,7 @@ mod tests {
 
     /// **37.N4e**: Save As `.emod` from a native session writes the live world (spilled and evicted
     /// or not) to a new `.emod`, leaves the old one byte-identical, adopts the new file as the
-    /// session's (⌘S appends there, `since_disk` cleared), replaces an existing file at the name,
+    /// session's (⌘S appends there, `Horizon::Disk` cleared), replaces an existing file at the name,
     /// and an edit made after the save stays owed to the new file.
     #[test]
     fn save_as_emod_writes_the_live_world_and_adopts_it() {
@@ -2147,12 +2151,12 @@ mod tests {
                 let ws = read_ws(&state);
                 let s = ws.emod.as_ref().unwrap();
                 assert!(same_file(&s.path, &home) && s.native && s.len == std::fs::metadata(&home).unwrap().len());
-                assert!(ws.dirty.since_disk.is_empty() && !ws.dirty.header_disk && !ws.dirty.trailer_disk && ws.dirty.seq == seq);
+                assert!(ws.dirty[Horizon::Disk].chunks.is_empty() && !ws.dirty[Horizon::Disk].header && !ws.dirty[Horizon::Disk].trailer && ws.dirty.seq == seq);
             }
             // ⌘S into the old name is now refused as "not opened from that file"; into the new one it works.
             assert!(save_in_place(&state, &src, None).is_err());
             edit(&state);
-            assert!(!read_ws(&state).dirty.since_disk.is_empty(), "{cap}: a later edit is owed to the new file");
+            assert!(!read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "{cap}: a later edit is owed to the new file");
             save_in_place(&state, &home, None).expect("⌘S on the adopted file");
             assert!(export_of(&home, &dir) == live_bytes(&state));
             assert_eq!(std::fs::read(&src).unwrap(), original);
@@ -2299,7 +2303,7 @@ mod tests {
         assert!(saved.trailer && saved.columns == 0, "a trailer-only save appends just SIGN_TRAILER");
         {
             let ws = read_ws(&state);
-            assert!(!ws.dirty.trailer_disk);
+            assert!(!ws.dirty[Horizon::Disk].trailer);
             let w = ws.world.as_ref().unwrap();
             assert_eq!(ws.emod.as_ref().unwrap().export_len, w.trailer_start + tail.len() as u64);
         }
@@ -2334,5 +2338,75 @@ mod tests {
         stage_emod(&src, &temp3).unwrap();
         assert!(parse_file(&temp3).trailer_bytes().is_empty(), "an empty SIGN_TRAILER = no trailer");
         cleanup(state, &temp, &dir);
+    }
+
+    // ── 45.4 (audit A-1): a store holding a key Eden can't address ─────────────────────────────
+
+    /// Appends one committed batch to `src` with two columns no Eden or Emod build ever writes:
+    /// `(0, 0)` (`twoToOne` key 0) and `(40000, 2)` (past 15 bits), terrain in band 0. They take
+    /// the two highest ords, so `(40000, 2)` would be the export's **last** directory row.
+    fn add_unaddressable_columns(src: &Path) {
+        let mut s = Store::open_rw(src).unwrap();
+        let mut col = vec![0u8; s.column_len()];
+        col[..emod::BAND / 2].fill(3);
+        s.begin_batch();
+        s.put_column_unaddressable(0, 0, &col).unwrap();
+        s.put_column_unaddressable(40000, 2, &col).unwrap();
+        s.commit().unwrap();
+    }
+
+    /// The store's newest `CREATURES` and `SIGN_TRAILER` (an absent trailer reads as empty).
+    fn creatures_and_trailer(p: &Path) -> (Vec<u8>, Vec<u8>) {
+        let mut s = Store::open(p).unwrap();
+        (s.read_record(RecordType::Creatures).unwrap().1, s.read_record(RecordType::SignTrailer).unwrap().1)
+    }
+
+    /// A-1: the export leaves both columns out and notes each as damage, so the world opens as if
+    /// they weren't there (staged and native), and ⌘S anchors the creature block on the export's
+    /// layout: before 45.4 it read the last slot's terrain as creatures and wrote it as a
+    /// `CREATURES` record, and the native spill also re-read the `(40000, 2)` row as trailer and
+    /// wrote that as `SIGN_TRAILER`. The store keeps both records (`verify` still reports them).
+    #[test]
+    fn unaddressable_columns_are_left_out_and_saves_keep_creatures_and_trailer() {
+        let name = "f256-trailer.none.emod.gz";
+        for native in [false, true] {
+            let tag = if native { "a1-native" } else { "a1-staged" };
+            let (dir, src) = scratch(tag, name);
+            let clean = export_of(&src, &dir);
+            add_unaddressable_columns(&src);
+            let orig = creatures_and_trailer(&src);
+            assert!(!orig.1.is_empty(), "the fixture has a sign trailer");
+            let (state, temp) = if native { (open_native(&src, usize::MAX), None) } else {
+                let (st, t) = open_session(&src);
+                (st, Some(t))
+            };
+            {
+                let ws = read_ws(&state);
+                let damage = &ws.emod.as_ref().unwrap().damage;
+                for k in ["(0,0)", "(40000,2)"] {
+                    assert!(damage.iter().any(|d| d.contains(k)), "{tag}: {k} is reported: {damage:?}");
+                }
+                let w = ws.world.as_ref().unwrap();
+                assert!(w.bytes.to_vec() == clean, "{tag}: the world is the export without those columns");
+                assert!(!w.chunk_map.contains_key(&(0, 0)), "{tag}: (0,0) has no slot");
+            }
+            edit(&state);
+            let saved = save_in_place(&state, &src, None).unwrap();
+            assert!(saved.columns > 0 && !saved.creatures && !saved.trailer, "{tag}: {saved:?}");
+            assert_eq!(creatures_and_trailer(&src), orig, "{tag}: CREATURES and SIGN_TRAILER untouched");
+            if native {
+                // The spill compares the singletons unconditionally and writes the session file.
+                assert_eq!(creatures_and_trailer(&session_path(&state)), orig, "{tag}: and in the session file");
+            }
+            let errs = Store::open(&src).unwrap().verify().unwrap();
+            assert_eq!(errs.len(), 2, "{tag}: only the two keys are invalid: {errs:?}");
+            assert!(errs.iter().all(|e| e.contains("unaddressable")), "{tag}: {errs:?}");
+            assert!(export_of(&src, &dir) == live_bytes(&state), "{tag}: the saved file reopens as the live world");
+            if native {
+                cleanup_native(state, &dir);
+            } else {
+                cleanup(state, &temp.unwrap(), &dir);
+            }
+        }
     }
 }

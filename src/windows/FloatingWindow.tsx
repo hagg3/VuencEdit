@@ -87,7 +87,13 @@ export default function FloatingWindow({
   // window-level guard (pointerup/cancel/lostpointercapture/blur/Esc), so `endGesture` and the
   // unmount cleanup are belt-and-braces.
   const holdRef = useRef<HoldHandle | null>(null);
-  useEffect(() => () => { holdRef.current?.stop(); holdRef.current = null; }, []);
+  // Unmounting mid-gesture must still end it, or `dragging` stays true and the map-swallowing
+  // `.vx-winshield` sticks (endGesture only reads refs + the store snapshot).
+  useEffect(() => () => {
+    if (gestureRef.current) endGesture();
+    holdRef.current?.stop(); holdRef.current = null;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const onMovedRef = useRef(onMoved);
   useEffect(() => { onMovedRef.current = onMoved; }, [onMoved]);
 

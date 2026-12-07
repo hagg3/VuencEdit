@@ -21,34 +21,13 @@ export interface ClassicSpec {
 
 export interface FlatSpec { kind: "flat"; stoneDepth: number; dirtDepth: number }
 
-/** Legacy (VuencEdit-only, whole-world): the old `create_natural_world` parameters, unchanged. */
-export interface NaturalSpec {
-  kind: "natural";
-  seed: number; baseHeight: number; roughnessLevel: number; erosionLevel: number; terrainScaleLevel: number;
-  extreme: boolean; waterMode: "none" | "ponds" | "lakes" | "ocean"; rivers: boolean;
-  biome: "grassland" | "desert" | "snow" | "lava" | "classic"; biomeMode: number; biomeScaleLevel: number;
-  snowCaps: boolean; treeDensity: number; caveDensity: number; caveStyle: number; caverns: boolean;
-  floodCaves: boolean; oreDensity: number; vegetation: number; structures: number; clouds: boolean;
-}
-
-/** Legacy (VuencEdit-only, whole-world, always square): the old `create_tg2_world` parameters, unchanged. */
-export interface Tg2Spec {
-  kind: "tg2";
-  seed: number; terrainType: number; skyIslands: boolean; structFreq: number; clouds: boolean;
-  amplitude: number; seaLevelOff: number; blend: boolean; caves: boolean; tallCaves: boolean;
-  customBiomes: number[] | null;
-}
-
-export type NewWorldSpec = ClassicSpec | FlatSpec | NaturalSpec | Tg2Spec;
+export type NewWorldSpec = ClassicSpec | FlatSpec;
 
 /** The saved area in chunks (Classic/Flat: centred on chunk 4096,4096). */
 export interface Area { w: number; h: number }
 
 /** Hard cap per side (owner, 2026-11-22). Classic and Flat stream, so RAM isn't the limit. */
 export const MAX_AREA_SIDE = 256;
-/** Natural keeps its old whole-world cap; TG2 its own square cap. */
-export const MAX_NATURAL_SIDE = 128;
-export const MAX_TG2_SIDE = 180;
 /** Past this the size readout turns into a warning. */
 export const LARGE_FILE_BYTES = 1 << 30;
 

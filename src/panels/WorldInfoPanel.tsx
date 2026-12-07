@@ -206,7 +206,7 @@ export default function WorldInfoPanel({ refreshKey = 0 }: { refreshKey?: number
         </div>
 
         <div style={section}>
-          <div style={sectionLabel}>Sky colours (16 altitude bands)</div>
+          <div style={sectionLabel}>Sky colors (16 altitude bands)</div>
           <div style={{ display: "flex", gap: 3, flexWrap: "wrap", marginTop: 4 }}>
             {info.sky_colors.map((idx, i) => {
               const color = paintColor(idx);

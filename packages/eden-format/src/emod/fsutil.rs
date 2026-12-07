@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Reads exactly `buf.len()` bytes at `off`, without moving any shared cursor.
-pub(crate) fn read_exact_at(f: &File, off: u64, buf: &mut [u8]) -> io::Result<()> {
+pub fn read_exact_at(f: &File, off: u64, buf: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -66,7 +66,7 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Fsync a directory so a name just created in it is durable. Best-effort, and a no-op on
 /// Windows (a directory can't be opened as a file there; `MoveFileEx` is the durability).
-fn fsync_dir(dir: &Path) {
+pub fn fsync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(f) = File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
         let _ = f.sync_all();
@@ -77,7 +77,7 @@ fn fsync_dir(dir: &Path) {
 
 /// Atomically renames `from` over `to` (`fs::rename` replaces on both POSIX and Windows), then
 /// makes the new name durable. The caller has already fsynced `from`'s contents.
-pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     rename_with_retry(from, to)?;
     if let Some(parent) = to.parent() {
         fsync_dir(parent);

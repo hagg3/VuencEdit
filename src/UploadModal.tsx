@@ -95,10 +95,10 @@ export default function UploadModal({ sourcePath, onClose }: Props) {
   return (
     // Blocked mid-upload — Esc/✕ would only hide the request; "Cancel upload" actually stops it.
     <Dialog
-      size="sm" icon="upload" title="Upload World" onClose={onClose} busy={uploading}
+      size="sm" icon="upload" title="Upload to Server" onClose={onClose} busy={uploading}
       footer={
         <>
-          {uploading && <DialogButton onClick={() => { invoke("cancel_net_transfer"); }}>Cancel upload</DialogButton>}
+          {uploading && <DialogButton onClick={() => { invoke("cancel_net_transfer"); }}>Cancel Upload</DialogButton>}
           <DialogButton variant="primary" onClick={doUpload} disabled={!canUpload}>
             {uploading ? "Uploading…" : "Upload"}
           </DialogButton>
@@ -137,7 +137,7 @@ export default function UploadModal({ sourcePath, onClose }: Props) {
           <span style={{ fontSize: FONT.label, color: MODAL_TEXT.secondary, textTransform: "uppercase", letterSpacing: "0.06em" }}>Preview Image (required)</span>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <DialogButton onClick={choosePng} disabled={uploading}>Choose PNG…</DialogButton>
-            <DialogButton onClick={useSnapshot} disabled={uploading} title="Render the current map as the preview image">Use map snapshot</DialogButton>
+            <DialogButton onClick={useSnapshot} disabled={uploading} title="Render the current map as the preview image">Use Map Snapshot</DialogButton>
             {imageFilename && (
               <span style={{ color: GREEN_TEXT, fontSize: FONT.body }}>✓ {imageFilename}</span>
             )}

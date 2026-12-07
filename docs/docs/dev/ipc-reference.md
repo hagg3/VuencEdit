@@ -248,7 +248,6 @@ See [World Generation](../world-generation/).
 | `list_worlds` **(async)** | `(start, sort, server) → Vec<WorldSearchResult>`. Browse with no search term. Same response shape and parser as `search_worlds`. |
 | `fetch_world_preview` **(async)** | Raw preview image bytes for a world id (shown through a `blob:` URL, which the CSP allows). |
 | `fetch_featured_worlds` **(async)** | The server's live featured/popular list. |
-| `list_legacy_featured_lists` / `load_legacy_featured_list` | Bundled historic featured-world snapshots. The filename is validated so it can't escape the archive directory. |
 | `download_world` **(async)** | Streams to disk, 12 GiB cap. |
 | `upload_world` **(async)** | Multipart upload + PNG thumbnail. |
 | `check_for_update` **(async)** | Looks up the latest release. Failures are swallowed by the caller. |

@@ -13,6 +13,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { DialogLayerContext } from "../ui/Dialog";
+import { tipAttrs, type ScreenTipData } from "./screenTip";
 import NumberField from "../NumberField";
 import { Icon, type IconName, type IconTone } from "./icons";
 import {
@@ -49,19 +50,19 @@ export const RIBBON_CSS = `
 /* Menu rows are rows, not buttons: hover is the faint lift, never a raised face; the current
    option (data-active) is pushed in (Stage 14.2). Higher specificity than the two rules above,
    which would otherwise give every popover row a bevel. */
-.eden-ribbon .rbn-btn[role="menuitem"]:not([data-active="true"]):not([aria-disabled="true"]):hover,
+.eden-ribbon .rbn-btn[role^="menuitem"]:not([data-active="true"]):not([aria-disabled="true"]):hover,
 .eden-ribbon .rbn-btn[role="option"]:not([data-active="true"]):not([aria-disabled="true"]):hover {
   background: var(--vx-lift-bg) !important;
   box-shadow: var(--vx-lift-shadow) !important;
 }
-.eden-ribbon .rbn-btn[role="menuitem"]:not([data-active="true"]):not([aria-disabled="true"]):active,
+.eden-ribbon .rbn-btn[role^="menuitem"]:not([data-active="true"]):not([aria-disabled="true"]):active,
 .eden-ribbon .rbn-btn[role="option"]:not([data-active="true"]):not([aria-disabled="true"]):active {
   background: rgba(255,255,255,.03) !important;
   box-shadow: none !important;
 }
 .eden-ribbon .rbn-btn[data-active="true"]:hover { filter: brightness(1.12); }
 .eden-ribbon .rbn-btn[data-active="true"]:active { filter: brightness(0.9); }
-.eden-ribbon .rbn-btn[role="menuitem"][data-active="true"]:hover,
+.eden-ribbon .rbn-btn[role^="menuitem"][data-active="true"]:hover,
 .eden-ribbon .rbn-btn[role="option"][data-active="true"]:hover { filter: none; }
 /* The brand/File button is deliberately NOT .rbn-btn: it is a filled accent tab (Office 2010's
    File tab), so the neutral hover gradient above would stomp its fill. It gets its own hover. */
@@ -94,7 +95,7 @@ export const RIBBON_CSS = `
   60%  { box-shadow: 0 0 0 6px transparent; }
   100% { box-shadow: 0 0 0 0 transparent; }
 }
-/* ⌘K reveal (14.6): a static outline + glow for 1.3 s — unscoped, because a compact group's popup
+/* ⌘K reveal (14.6): a static outline + glow for 1.3 s — unscoped, because a popup group's popover
    is portaled outside .eden-ribbon. The pulse is motion, so it only runs under data-motion="full"
    (14.13's JS gate); until then, and under reduced motion, the static outline is the whole cue. */
 .cmd-flash { outline: 2px solid ${ACCENT.primary} !important; outline-offset: 1px; box-shadow: 0 0 10px ${rgba(ACCENT.primary, 0.55)} !important; }
@@ -172,10 +173,6 @@ export interface GroupProps {
   tier?: Tier;
   /** Declared full-tier width, used only by the dev-mode drift warning. */
   declaredWidth?: number;
-  /** Dim + inert without unmounting, so neighbours never shift (the existing Home idiom). */
-  dim?: boolean;
-  /** Reason shown on the whole group while dimmed, and appended to the label. */
-  dimNote?: ReactNode;
   children: ReactNode;
   /** Icon on the `popup` button. Defaults to a generic "more". */
   icon?: IconName;
@@ -196,11 +193,11 @@ const PopupGroupCloseCtx = createContext<(() => void) | null>(null);
 export function usePopupGroupClose(): (() => void) | null {
   return useContext(PopupGroupCloseCtx);
 }
-/** For other command-holding popovers that should behave the same (the compact ribbon's overflow »). */
+/** For other command-holding popovers that should behave the same. */
 export const PopupCloseProvider = PopupGroupCloseCtx.Provider;
 
 export function Group({
-  id, label, name, tier = "full", declaredWidth, dim, dimNote, children, icon = "more", selfCollapsing, style,
+  id, label, name, tier = "full", declaredWidth, children, icon = "more", selfCollapsing, style,
 }: GroupProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [popupOpen, setPopupOpen] = useState(false);
@@ -243,21 +240,20 @@ export function Group({
 
   if (popup) {
     const text = name ?? (typeof label === "string" ? label : id);
-    const why = dim && typeof dimNote === "string" ? ` ${dimNote}` : "";
     return (
       <div ref={ref} data-group={id} data-tier={tier} style={{ ...groupShell, justifyContent: "flex-start", ...style }}>
         {/* `data-group-chevron`: ⌘K's reveal clicks it to open the popup a command lives in. */}
         <span data-group-chevron style={{ display: "contents" }}>
           <button
             className="rbn-btn" type="button" aria-label={text}
-            title={dim ? `${text}${why}` : `${text}: show this group's commands`}
+            title={`${text}: show this group's commands`}
             aria-haspopup="dialog" aria-expanded={popupOpen}
-            {...a11y(popupOpen, dim)}
-            onClick={dim ? undefined : () => setPopupOpen(v => !v)}
+            {...a11y(popupOpen)}
+            onClick={() => setPopupOpen(v => !v)}
             style={btnBase({
               width: POPUP_BTN_W, height: GROUP_CONTENT_H + GROUP_LABEL_H, padding: `${SPACE.md}px ${SPACE.xs}px ${SPACE.sm}px`,
               display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-start", gap: SPACE.sm,
-              flexShrink: 0, ...stateStyle(popupOpen, dim),
+              flexShrink: 0, ...stateStyle(popupOpen),
             })}
           >
             {/* MS: a pop-up group icon is the group's most prominent command icon in a 32px container. */}
@@ -294,19 +290,11 @@ export function Group({
       ref={ref}
       data-group={id}
       data-tier={tier}
-      style={{ ...groupShell, ...(dim ? { opacity: 0.4 } : null), ...style }}
-      aria-disabled={dim || undefined}
-      title={dim && selfCollapsing && tier === "popup" && typeof dimNote === "string" ? dimNote : undefined}
+      style={{ ...groupShell, ...style }}
     >
-      {/* `inert` (not just pointerEvents:none) is what keeps a dimmed group's descendants out of
-          the tab order — audit H7: pointerEvents only blocks the mouse, so a keyboard user could
-          Tab into a dimmed group (e.g. Home's Selection/Set Point with nothing selected) and
-          activate a command that has no target. */}
-      <div style={{ ...groupBody, ...(dim ? { pointerEvents: "none" as const } : null) }} inert={dim || undefined}>{children}</div>
+      <div style={groupBody}>{children}</div>
       <GroupLabel>
         {label}
-        {/* A self-collapsed group is narrow on purpose — the note moves to the tooltip above. */}
-        {dim && dimNote && tier !== "popup" ? <span style={{ color: TEXT_DIM, opacity: 0.9, marginLeft: SPACE.sm }}>{dimNote}</span> : null}
       </GroupLabel>
     </div>
   );
@@ -344,11 +332,15 @@ function GroupLabel({ children }: { children: ReactNode }) {
 interface CommonBtn {
   label: string;
   title: string;
+  /** ScreenTip (53.7). When present it replaces the native `title` tag (see `ScreenTipHost`). */
+  tip?: ScreenTipData;
   /** Receives the event so callers can anchor a portal/popover on the clicked element. */
   onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   /** Runs instead of `onClick` while `disabled` (22.5) — `<Cmd>` uses it to show the reason. */
   onDisabledClick?: () => void;
   active?: boolean;
+  /** `aria-pressed` for a toggle/tool button (53.9); leave undefined for an action. */
+  pressed?: boolean;
   disabled?: boolean;
   tone?: Tone;
   /** Accent for the armed state — tool-family colour coding. Defaults to Eden teal. */
@@ -364,9 +356,12 @@ function stateStyle(active?: boolean, disabled?: boolean, accent?: string): CSSP
   };
 }
 
-function a11y(active?: boolean, disabled?: boolean) {
+function a11y(active?: boolean, disabled?: boolean, pressed?: boolean) {
   return {
     "data-active": active ? "true" : undefined,
+    // 53.9: a toggle or tool button states its on/off to assistive tech (`pressed` is undefined for
+    // plain actions, so they get no attribute).
+    "aria-pressed": pressed,
     "aria-disabled": disabled ? true : undefined,
     tabIndex: disabled ? -1 : undefined,
   } as const;
@@ -374,12 +369,12 @@ function a11y(active?: boolean, disabled?: boolean) {
 
 /** Large: 76px tall, icon over label. The mockup's primary commands (Paste, Pan, Delete, Fill…). */
 export function LargeButton({
-  icon, label, title, onClick, onDisabledClick, active, disabled, tone = "default", accent, badge, style, iconNode, keycap,
+  icon, label, title, tip, onClick, onDisabledClick, active, pressed, disabled, tone = "default", accent, badge, style, iconNode, keycap,
 }: CommonBtn & { icon: IconName; iconNode?: ReactNode; keycap?: string }) {
   return (
     <button
-      className="rbn-btn" type="button" title={title} aria-label={label} onClick={disabled ? onDisabledClick : onClick}
-      {...a11y(active, disabled)}
+      className="rbn-btn" type="button" title={tip ? undefined : title} {...tipAttrs(tip)} aria-label={label} onClick={disabled ? onDisabledClick : onClick}
+      {...a11y(active, disabled, pressed)}
       style={btnBase({
         height: LARGE_H, minWidth: 54, padding: `${SPACE.md}px ${SPACE.md}px 5px`,
         display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
@@ -423,12 +418,12 @@ export function Keycap({ text, small }: { text: ReactNode; small?: boolean }) {
  *  `iconOnly` suppresses the visible label span but keeps `aria-label`/`title` at the full
  *  registry label, so the tooltip, ⌘K and Help stay unaffected — placement-only compaction. */
 export function SmallButton({
-  icon, label, title, onClick, onDisabledClick, active, disabled, tone = "default", accent, badge, style, full, iconOnly,
+  icon, label, title, tip, onClick, onDisabledClick, active, pressed, disabled, tone = "default", accent, badge, style, full, iconOnly,
 }: CommonBtn & { icon?: IconName; full?: boolean; iconOnly?: boolean }) {
   return (
     <button
-      className="rbn-btn" type="button" title={title} aria-label={label} onClick={disabled ? onDisabledClick : onClick}
-      {...a11y(active, disabled)}
+      className="rbn-btn" type="button" title={tip ? undefined : title} {...tipAttrs(tip)} aria-label={label} onClick={disabled ? onDisabledClick : onClick}
+      {...a11y(active, disabled, pressed)}
       style={btnBase({
         height: SMALL_H, padding: "0 7px", display: "flex", alignItems: "center", gap: 5,
         justifyContent: full ? "flex-start" : "center", width: full ? "100%" : undefined,
@@ -446,12 +441,12 @@ export function SmallButton({
 
 /** Square icon-only button (segmented sets, tool grids, nudge arrows). Needs both label + title. */
 export function IconButton({
-  icon, label, title, onClick, onDisabledClick, active, disabled, tone = "default", accent, style, size = ICON.sm, iconNode,
+  icon, label, title, tip, onClick, onDisabledClick, active, pressed, disabled, tone = "default", accent, style, size = ICON.sm, iconNode,
 }: CommonBtn & { icon: IconName; size?: number; iconNode?: ReactNode }) {
   return (
     <button
-      className="rbn-btn" type="button" title={title} aria-label={label} onClick={disabled ? onDisabledClick : onClick}
-      {...a11y(active, disabled)}
+      className="rbn-btn" type="button" title={tip ? undefined : title} {...tipAttrs(tip)} aria-label={label} onClick={disabled ? onDisabledClick : onClick}
+      {...a11y(active, disabled, pressed)}
       style={btnBase({
         height: SMALL_H, width: SMALL_H, display: "flex", alignItems: "center", justifyContent: "center",
         padding: 0, color: tone === "danger" ? TEXT_DANGER : TEXT,
@@ -483,15 +478,15 @@ export function CommandButton({
  * buttons. The two halves are separate `<button>`s so the primary action stays one click.
  */
 export function SplitButton({
-  icon, label, title, onClick, active, disabled, tone = "default", accent, menu, menuTitle, iconNode, style,
+  icon, label, title, tip, onClick, active, pressed, disabled, tone = "default", accent, menu, menuTitle, iconNode, style,
 }: CommonBtn & { icon: IconName; menu: () => ReactNode; menuTitle: string; iconNode?: ReactNode }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   return (
     <div ref={wrapRef} style={{ display: "flex", alignItems: "stretch", gap: 1, position: "relative", ...style }}>
       <LargeButton
-        icon={icon} iconNode={iconNode} label={label} title={title} onClick={onClick}
-        active={active} disabled={disabled} tone={tone} accent={accent}
+        icon={icon} iconNode={iconNode} label={label} title={title} tip={tip} onClick={onClick}
+        active={active} pressed={pressed} disabled={disabled} tone={tone} accent={accent}
         style={{ borderRadius: `${BTN_RADIUS}px 0 0 ${BTN_RADIUS}px` }}
       />
       <button
@@ -518,15 +513,15 @@ export function SplitButton({
 /** `SplitButton`'s small-row twin: a `SmallButton` face plus a `SMALL_H` rail that opens `menu`. The
  *  popover is not click-to-close, so it can hold a slider (GPU Shadows' Sun, 27.4b). */
 export function SmallSplitButton({
-  icon, label, title, onClick, onDisabledClick, active, disabled, tone = "default", accent, badge, full, menu, menuTitle,
+  icon, label, title, tip, onClick, onDisabledClick, active, pressed, disabled, tone = "default", accent, badge, full, menu, menuTitle,
 }: CommonBtn & { icon?: IconName; full?: boolean; menu: () => ReactNode; menuTitle: string }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   return (
     <div ref={wrapRef} style={{ display: "flex", alignItems: "stretch", gap: 1, position: "relative", width: full ? "100%" : undefined }}>
       <SmallButton
-        icon={icon} label={label} title={title} onClick={onClick} onDisabledClick={onDisabledClick}
-        active={active} disabled={disabled} tone={tone} accent={accent} badge={badge} full={full}
+        icon={icon} label={label} title={title} tip={tip} onClick={onClick} onDisabledClick={onDisabledClick}
+        active={active} pressed={pressed} disabled={disabled} tone={tone} accent={accent} badge={badge} full={full}
         style={{ borderRadius: `${BTN_RADIUS}px 0 0 ${BTN_RADIUS}px`, minWidth: 0 }}
       />
       <button
@@ -550,16 +545,39 @@ export function SmallSplitButton({
   );
 }
 
+/** A small caret button that opens a popover of controls (53.9: GPU Shadows' "Sun…"). Not a command,
+ *  so it takes no registry id; the popover is not click-to-close, so it can hold a slider. */
+export function PopupButton({ label, title, children }: { label: string; title: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  return (
+    <div ref={ref} data-no-cmd style={{ position: "relative", display: "flex" }}>
+      <button
+        className="rbn-btn" type="button" title={title} aria-haspopup="menu" aria-expanded={open}
+        onClick={() => setOpen(v => !v)} {...a11y(open, false)}
+        style={btnBase({
+          height: SMALL_H, padding: "0 7px", display: "flex", alignItems: "center", gap: 5,
+          ...stateStyle(open, false),
+        })}
+      >
+        <span>{label}</span>
+        <Icon name="split" size={ICON.xs} tone="inherit" />
+      </button>
+      {open && <Popover anchorRef={ref} onClose={() => setOpen(false)}>{children}</Popover>}
+    </div>
+  );
+}
+
 /** A small labelled button that opens a menu — the mockup's "Mode ⌄". */
 export function DropdownButton({
-  icon, label, title, disabled, full, menu, style, active, accent, minWidth = 170,
+  icon, label, title, tip, disabled, full, menu, style, active, accent, minWidth = 170,
 }: CommonBtn & { icon?: IconName; full?: boolean; menu: () => ReactNode; minWidth?: number }) {
   const ref = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   return (
     <div ref={ref} style={{ position: "relative", display: "flex", width: full ? "100%" : undefined, ...style }}>
       <SmallButton
-        icon={icon} label={label} title={title} disabled={disabled} full={full} accent={accent}
+        icon={icon} label={label} title={title} tip={tip} disabled={disabled} full={full} accent={accent}
         active={open || active} onClick={() => setOpen(v => !v)}
         badge={<Icon name="split" size={ICON.xs} tone="inherit" style={{ marginLeft: full ? "auto" : 0 }} />}
       />
@@ -761,9 +779,9 @@ export function Popover({
     // Captured once: the panel node is stable for this effect's lifetime, and reading the ref in
     // the cleanup would read whatever it points at *after* unmount.
     const panel = panelRef.current;
-    const itemRole = role === "menu" ? "menuitem" : "option";
+    const itemSel = role === "menu" ? '[role^="menuitem"]' : '[role="option"]';
     const items = () => Array.from(
-      panel?.querySelectorAll<HTMLElement>(`[role="${itemRole}"]:not([aria-disabled="true"])`) ?? [],
+      panel?.querySelectorAll<HTMLElement>(`${itemSel}:not([aria-disabled="true"])`) ?? [],
     );
     // Defer one frame: the panel is portaled and positioned in a layout effect, so focusing before
     // that lands would scroll the page to the off-screen (-9999) staging position.
@@ -1064,8 +1082,10 @@ export function RangeSlider({
  * group cost five Tab presses to walk past and could not be changed from the keyboard at all.
  */
 export function Segmented<T extends string>({
-  label, value, options, onChange, accent, ariaLabel,
+  label, value, options, onChange, accent, ariaLabel, disabled, why,
 }: {
+  /** `disabled` greys the whole set; `why` is the reason, shown as every button's tooltip. */
+  disabled?: boolean; why?: string;
   label?: string; value: T; ariaLabel: string;
   options: { id: T; label: string; title?: string; icon?: IconName }[];
   onChange: (v: T) => void; accent?: string;
@@ -1095,12 +1115,14 @@ export function Segmented<T extends string>({
           key={o.id} role="radio" aria-checked={value === o.id} className="rbn-btn" type="button"
           tabIndex={idx === checkedIndex ? 0 : -1}
           onKeyDown={e => { if (move(idx, e.key)) { e.preventDefault(); e.stopPropagation(); } }}
-          title={o.title ?? o.label} onClick={() => onChange(o.id)} data-active={value === o.id ? "true" : undefined}
+          title={disabled && why ? why : o.title ?? o.label} onClick={disabled ? undefined : () => onChange(o.id)}
+          data-active={value === o.id ? "true" : undefined} {...(disabled ? { "aria-disabled": true } : null)}
           style={btnBase({
             height: SMALL_H, padding: o.icon && !o.label ? 0 : "0 7px",
             width: o.icon && !o.label ? SMALL_H : undefined,
             display: "flex", alignItems: "center", justifyContent: "center", gap: SPACE.sm,
             ...(value === o.id ? btnActive(accent) : null),
+            ...(disabled ? btnDisabledExplains : null),
           })}
         >
           {o.icon && <Icon name={o.icon} size={ICON.sm} tone={value === o.id ? "inherit" : "default"} />}
@@ -1126,14 +1148,19 @@ export function Caption({ children, tone = TEXT_DIM }: { children: ReactNode; to
 
 /** Plain menu row for popovers and split menus. */
 export function MenuItem({
-  label, onClick, onDisabledClick, icon, active, danger, shortcut, disabled, title,
+  label, onClick, onDisabledClick, icon, active, danger, shortcut, disabled, title, mark,
 }: {
   label: ReactNode; onClick?: () => void; onDisabledClick?: () => void; icon?: IconName; active?: boolean;
   danger?: boolean; shortcut?: string; disabled?: boolean; title?: string;
+  /** 53.9: `check` = an independent option (✓ while on), `dot` = one of a set (● on the chosen one).
+   *  The glyph is decoration; the state is `aria-checked` on a `menuitemcheckbox`/`menuitemradio`. */
+  mark?: "check" | "dot";
 }) {
   return (
     <button
-      type="button" role="menuitem" className="rbn-btn" title={title} onClick={disabled ? onDisabledClick : onClick}
+      type="button" role={mark === "check" ? "menuitemcheckbox" : mark === "dot" ? "menuitemradio" : "menuitem"}
+      aria-checked={mark ? !!active : undefined}
+      className="rbn-btn" title={title} onClick={disabled ? onDisabledClick : onClick}
       {...a11y(active, disabled)}
       style={btnBase({
         display: "flex", alignItems: "center", gap: 7, width: "100%", textAlign: "left",
@@ -1145,6 +1172,11 @@ export function MenuItem({
         ...(disabled ? btnDisabledExplains : null),
       })}
     >
+      {mark && (
+        <span aria-hidden style={{ width: 12, flex: "none", textAlign: "center", color: active ? CUR_ICON : "transparent" }}>
+          {mark === "check" ? "✓" : "●"}
+        </span>
+      )}
       {icon && <Icon name={icon} size={ICON.sm} tone={danger ? "danger" : active ? "inherit" : "default"}
         style={active ? { color: CUR_ICON } : undefined} />}
       <span style={{ flex: 1 }}>{label}</span>
@@ -1368,9 +1400,17 @@ export function Callout({ tone = "info", children, style }: {
  * fixed `SMALL_H` height; without one nothing changes.
  */
 export function Check({
-  checked, onChange, label, title, disabled, hint, indeterminate,
+  checked, onChange, label, title, disabled, hint, indeterminate, ariaLabel, onDisabledClick, tip, hideLabel,
 }: {
   checked: boolean; onChange: (v: boolean) => void; label: ReactNode; title?: string; disabled?: boolean;
+  /** Accessible name when it differs from the visible `label` (never carries a state mark). */
+  ariaLabel?: string;
+  /** A click on a disabled check (the box itself is inert): `<CmdCheck>` shows the reason. */
+  onDisabledClick?: () => void;
+  /** ScreenTip (53.7), replacing the native `title`. */
+  tip?: ScreenTipData;
+  /** Draw the box alone (a compact placement); `ariaLabel`/`title` still name it. */
+  hideLabel?: boolean;
   hint?: ReactNode;
   /** The mixed state (some-but-not-all): drawn as a dash, and a click still reports `!checked`. */
   indeterminate?: boolean;
@@ -1378,15 +1418,17 @@ export function Check({
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => { if (inputRef.current) inputRef.current.indeterminate = !!indeterminate; }, [indeterminate]);
   return (
-    <label title={title} className="vx-chk" style={{
-      display: "flex", alignItems: hint ? "flex-start" : "center", gap: 5, height: hint ? undefined : SMALL_H,
-      cursor: "default", ...(disabled ? btnDisabled : null),
-    }}>
+    <label title={tip ? undefined : title} {...tipAttrs(tip)} className="vx-chk"
+      onClick={disabled && onDisabledClick ? onDisabledClick : undefined}
+      style={{
+        display: "flex", alignItems: hint ? "flex-start" : "center", gap: 5, height: hint ? undefined : SMALL_H,
+        cursor: "default", ...(disabled ? (onDisabledClick ? btnDisabledExplains : btnDisabled) : null),
+      }}>
       {/* The native input stays (visually hidden, `.vx-chk-in`) for keyboard, focus and screen
           readers; the box next to it is what's drawn. Styles: theme/cssVars.ts. */}
       <span className="vx-chk-wrap" style={{ marginTop: hint ? 2 : 0 }}>
         <input ref={inputRef} type="checkbox" className="vx-chk-in" data-no-focus-ring
-          checked={checked} disabled={disabled}
+          checked={checked} disabled={disabled} aria-label={ariaLabel}
           onChange={e => onChange(e.target.checked)} />
         <span className="vx-chk-box" aria-hidden>
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1400,7 +1442,7 @@ export function Check({
           <span style={{ color: TEXT_DIM, fontSize: FONT.label }}>{label}</span>
           <span style={{ display: "block", color: TEXT_META, fontSize: FONT.label, lineHeight: 1.45 }}>{hint}</span>
         </span>
-      ) : (
+      ) : hideLabel ? null : (
         <span style={{ color: TEXT_DIM, fontSize: FONT.label }}>{label}</span>
       )}
     </label>

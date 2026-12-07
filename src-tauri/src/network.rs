@@ -69,6 +69,33 @@ fn parse_world_list_response(text: &str) -> Vec<WorldSearchResult> {
         .collect()
 }
 
+/// Largest plain-text body any listing/update endpoint may legitimately send.
+const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read a response body, refusing to buffer more than `cap` bytes. `Response::text()`/`bytes()`
+/// buffer whatever the server sends, so a hostile or broken host could exhaust memory.
+async fn read_capped(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|n| n > cap as u64) {
+        return Err("Server response exceeds size limit".into());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + chunk.len() > cap {
+            return Err("Server response exceeds size limit".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// `GET url` and return the body as text, capped at `MAX_TEXT_BYTES`.
+async fn get_text_capped(client: &reqwest::Client, url: &str, server: &str) -> Result<String, String> {
+    let response = client.get(url).send().await
+        .map_err(|e| format!("Failed to query {server} server: {e}"))?;
+    let bytes = read_capped(response, MAX_TEXT_BYTES).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Search the Eden world server. Returns worlds ordered as received from server.
 /// Response body is plain text, one filename per line — no file sizes are fetched.
 #[tauri::command]
@@ -79,10 +106,7 @@ pub(crate) async fn search_worlds(query: String, server: String) -> Result<Vec<W
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
-    let text = client.get(&url).send().await
-        .map_err(|e| format!("Failed to query {server} server: {e}"))?
-        .text().await
-        .map_err(|e| e.to_string())?;
+    let text = get_text_capped(&client, &url, &server).await?;
 
     Ok(parse_world_list_response(&text))
 }
@@ -102,10 +126,7 @@ pub(crate) async fn list_worlds(start: u32, sort: u32, server: String) -> Result
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
-    let text = client.get(&url).send().await
-        .map_err(|e| format!("Failed to query {server} server: {e}"))?
-        .text().await
-        .map_err(|e| e.to_string())?;
+    let text = get_text_capped(&client, &url, &server).await?;
 
     Ok(parse_world_list_response(&text))
 }
@@ -136,11 +157,9 @@ pub(crate) async fn fetch_world_preview(id: String, server: String) -> Result<ta
     if response.content_length().is_some_and(|n| n > MAX_PREVIEW_BYTES) {
         return Err("Preview image exceeds size limit".into());
     }
-    let bytes = response.bytes().await.map_err(|e| format!("Preview download failed: {e}"))?;
-    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
-        return Err("Preview image exceeds size limit".into());
-    }
-    Ok(tauri::ipc::Response::new(bytes.to_vec()))
+    let bytes = read_capped(response, MAX_PREVIEW_BYTES as usize).await
+        .map_err(|e| format!("Preview download failed: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Fetch the server's live featured/popular world list — `GET {download_base_url}/popularlist.txt`,
@@ -154,69 +173,8 @@ pub(crate) async fn fetch_featured_worlds(server: String) -> Result<Vec<WorldSea
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
-    let text = client.get(&url).send().await
-        .map_err(|e| format!("Failed to query {server} server: {e}"))?
-        .text().await
-        .map_err(|e| e.to_string())?;
+    let text = get_text_capped(&client, &url, &server).await?;
 
-    Ok(parse_world_list_response(&text))
-}
-
-#[derive(serde::Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct LegacyFeaturedList {
-    /// Bare filename, e.g. `search--leaderboard-20180205.txt` — the only value round-tripped
-    /// back into `load_legacy_featured_list`; never build a path from user input elsewhere.
-    filename: String,
-    /// `YYYY-MM-DD` parsed from the filename, for display; falls back to the filename itself if
-    /// the archive ever gains a differently-named entry.
-    date: String,
-}
-
-/// `search--leaderboard-<8 digits>.txt` — the only filename shape accepted, both when listing the
-/// bundled archive and when validating a filename handed back from the frontend for loading.
-fn parse_leaderboard_filename(filename: &str) -> Option<String> {
-    let stem = filename.strip_prefix("search--leaderboard-")?.strip_suffix(".txt")?;
-    if stem.len() != 8 || !stem.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    Some(format!("{}-{}-{}", &stem[0..4], &stem[4..6], &stem[6..8]))
-}
-
-fn leaderboards_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    use tauri::Manager;
-    app.path().resolve("eden-leaderboards", tauri::path::BaseDirectory::Resource)
-        .map_err(|e| format!("Failed to resolve leaderboard archive directory: {e}"))
-}
-
-/// List the bundled historic featured-world snapshots (`eden-leaderboards/*.txt`), newest first.
-#[tauri::command]
-pub(crate) fn list_legacy_featured_lists(app: tauri::AppHandle) -> Result<Vec<LegacyFeaturedList>, String> {
-    let dir = leaderboards_dir(&app)?;
-    let entries = fs::read_dir(&dir)
-        .map_err(|e| format!("Failed to read leaderboard archive at {}: {e}", dir.display()))?;
-
-    let mut out: Vec<LegacyFeaturedList> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(date) = parse_leaderboard_filename(&name) {
-            out.push(LegacyFeaturedList { filename: name, date });
-        }
-    }
-    out.sort_by(|a, b| b.date.cmp(&a.date));
-    Ok(out)
-}
-
-/// Load one bundled historic featured-world snapshot by filename. `filename` is validated against
-/// the same fixed shape `list_legacy_featured_lists` produces, so it can never escape the archive
-/// directory regardless of what the frontend sends.
-#[tauri::command]
-pub(crate) fn load_legacy_featured_list(app: tauri::AppHandle, filename: String) -> Result<Vec<WorldSearchResult>, String> {
-    if parse_leaderboard_filename(&filename).is_none() {
-        return Err(format!("Invalid leaderboard archive filename: {filename}"));
-    }
-    let path = leaderboards_dir(&app)?.join(&filename);
-    let text = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     Ok(parse_world_list_response(&text))
 }
 
@@ -256,10 +214,10 @@ pub(crate) async fn check_for_update() -> Result<UpdateInfo, String> {
         return Err(format!("Update check returned {}", response.status()));
     }
 
-    let body = response
-        .text()
+    let body = read_capped(response, 1024 * 1024)
         .await
         .map_err(|e| format!("Update check response was malformed: {e}"))?;
+    let body = String::from_utf8_lossy(&body);
     let release: GithubRelease = serde_json::from_str(&body)
         .map_err(|e| format!("Update check response was malformed: {e}"))?;
 
@@ -333,6 +291,57 @@ fn isize_to_estimate(isize_mod: u32, compressed_len: u64) -> u64 {
     est.min(MAX_DOWNLOADED_WORLD_BYTES)
 }
 
+/// Reject a download that is evidently not a world (an HTML error page, an empty body) before it
+/// is renamed over the destination. gzip, zip and `.emod` are recognised by magic; a raw `.eden`
+/// has none (its first bytes are a small little-endian integer), so the test there is negative:
+/// four printable-ASCII bytes mean text, not a world header.
+fn check_download_magic(head: &[u8]) -> Result<(), String> {
+    if head.len() < 4 { return Err("Downloaded file is empty or truncated".into()); }
+    if head.starts_with(&[0x1f, 0x8b]) || head.starts_with(b"PK\x03\x04")
+        || head.starts_with(&eden_format::emod::MAGIC[..4]) {
+        return Ok(());
+    }
+    if head[..4].iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace()) {
+        return Err("The server did not return a world file".into());
+    }
+    Ok(())
+}
+
+/// Download temps (`<dest>.download.tmp`) live beside a user-picked destination, so a crash leaves
+/// them somewhere we can't search. Each is logged here (one path per line) when it is created and
+/// swept at the next startup.
+fn download_temp_log(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+    app.path().app_data_dir().ok().map(|d| d.join("download-temps.txt"))
+}
+
+fn log_download_temp(app: &tauri::AppHandle, tmp: &str) {
+    let Some(log) = download_temp_log(app) else { return };
+    if let Some(dir) = log.parent() { let _ = fs::create_dir_all(dir); }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+        let _ = writeln!(f, "{tmp}");
+    }
+}
+
+/// Delete every logged `*.download.tmp` at least `min_age` old, then clear the log. Only names
+/// ending `.download.tmp` are ever removed, whatever the log says.
+pub(crate) fn sweep_download_temps(log: &std::path::Path, min_age: std::time::Duration) {
+    let Ok(text) = fs::read_to_string(log) else { return };
+    let mut keep = String::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let p = std::path::Path::new(line);
+        if !line.ends_with(".download.tmp") { continue; }
+        let Ok(meta) = fs::metadata(p) else { continue };
+        let age = meta.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or(std::time::Duration::MAX);
+        if age >= min_age { let _ = fs::remove_file(p); } else { keep.push_str(line); keep.push('\n'); }
+    }
+    if keep.is_empty() { let _ = fs::remove_file(log); } else { let _ = fs::write(log, keep); }
+}
+
+pub(crate) fn sweep_download_temps_at_startup(app: &tauri::AppHandle) {
+    if let Some(log) = download_temp_log(app) { sweep_download_temps(&log, std::time::Duration::from_secs(120)); }
+}
+
 fn size_limit_error(stage: &str) -> String {
     format!("Downloaded world {stage} exceeds the {MAX_DOWNLOADED_WORLD_GIB} GiB safety limit")
 }
@@ -346,11 +355,11 @@ fn write_error(stage: &str, error: std::io::Error) -> String {
 /// transfers can't overlap (both dialogs lock the UI), so one flag is enough; each command clears
 /// it on entry.
 #[derive(Default, Clone)]
-pub(crate) struct NetCancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct NetCancel(crate::CancelFlag);
 
-impl NetCancel {
-    fn cancelled(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Relaxed) }
-    fn reset(&self) { self.0.store(false, std::sync::atomic::Ordering::Relaxed) }
+impl std::ops::Deref for NetCancel {
+    type Target = crate::CancelFlag;
+    fn deref(&self) -> &crate::CancelFlag { &self.0 }
 }
 
 /// The error a cancelled transfer returns; the frontend closes quietly on it instead of toasting.
@@ -358,7 +367,7 @@ pub(crate) const NET_CANCELLED: &str = "Cancelled";
 
 #[tauri::command]
 pub(crate) fn cancel_net_transfer(flag: tauri::State<'_, NetCancel>) {
-    flag.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    flag.request();
 }
 
 /// Resolves once the cancel flag is set (polled — the flag is a plain atomic).
@@ -434,9 +443,10 @@ pub(crate) async fn download_world(
     // (reserving the 12 GiB cap here failed every download to a drive with less free than that).
     crate::ensure_room_for(std::path::Path::new(&raw_tmp_path), total.unwrap_or(64 * 1024 * 1024))
         .map_err(|e| e.to_string())?;
+    log_download_temp(&app, &raw_tmp_path);
     let mut raw_file = fs::File::create(&raw_tmp_path)
         .map_err(|e| write_error("create temporary download file", e))?;
-    // First bytes only, to sniff gzip magic after the stream completes.
+    // First bytes only, to sniff the format (gzip / zip / raw) after the stream completes.
     let mut head: Vec<u8> = Vec::new();
 
     while let Some(chunk) = match unless_cancelled(response.chunk(), &cancel).await {
@@ -458,7 +468,7 @@ pub(crate) async fn download_world(
             let _ = fs::remove_file(&raw_tmp_path);
             return Err(size_limit_error("response"));
         }
-        if head.len() < 2 { head.extend(chunk.iter().take(2 - head.len())); }
+        if head.len() < 4 { head.extend(chunk.iter().take(4 - head.len())); }
         if let Err(e) = raw_file.write_all(&chunk) {
             drop(raw_file);
             let _ = fs::remove_file(&raw_tmp_path);
@@ -483,6 +493,11 @@ pub(crate) async fn download_world(
 
     let tmp_path = format!("{}.tmp", dest_path);
     let cleanup = |paths: &[&str]| { for p in paths { let _ = fs::remove_file(p); } };
+
+    if let Err(e) = check_download_magic(&head) {
+        let _ = fs::remove_file(&raw_tmp_path);
+        return Err(e);
+    }
 
     // Server delivers worlds gzip-compressed; decompress to raw .eden before saving
     // so load_world can mmap it directly (it only handles zip-PK or raw).
@@ -529,24 +544,33 @@ pub(crate) async fn download_world(
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_capped, parse_leaderboard_filename, parse_world_list_response};
+    use super::{check_download_magic, copy_capped, parse_world_list_response, sweep_download_temps};
     use std::io::Cursor;
 
     #[test]
-    fn parse_leaderboard_filename_accepts_the_bundled_shape() {
-        assert_eq!(
-            parse_leaderboard_filename("search--leaderboard-20180205.txt"),
-            Some("2018-02-05".to_string())
-        );
+    fn download_magic_accepts_worlds_and_rejects_text() {
+        assert!(check_download_magic(&[0x1f, 0x8b, 8, 0]).is_ok());
+        assert!(check_download_magic(b"PK\x03\x04").is_ok());
+        assert!(check_download_magic(&[5, 0, 0, 0]).is_ok(), "raw eden header");
+        assert!(check_download_magic(b"<!DO").is_err(), "html error page");
+        assert!(check_download_magic(&[1, 2]).is_err(), "truncated");
     }
 
     #[test]
-    fn parse_leaderboard_filename_rejects_anything_else() {
-        assert_eq!(parse_leaderboard_filename("search--leaderboard-2018020.txt"), None);
-        assert_eq!(parse_leaderboard_filename("search--leaderboard-2018020x.txt"), None);
-        assert_eq!(parse_leaderboard_filename("../../etc/passwd"), None);
-        assert_eq!(parse_leaderboard_filename("search--leaderboard-20180205.txt.eden"), None);
-        assert_eq!(parse_leaderboard_filename(""), None);
+    fn sweep_download_temps_removes_only_download_tmp_files() {
+        let dir = std::env::temp_dir().join(format!("vx_sweep_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("w.eden.download.tmp");
+        let other = dir.join("precious.eden");
+        std::fs::write(&tmp, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        let log = dir.join("log.txt");
+        std::fs::write(&log, format!("{}\n{}\n", tmp.display(), other.display())).unwrap();
+        sweep_download_temps(&log, std::time::Duration::ZERO);
+        assert!(!tmp.exists());
+        assert!(other.exists(), "non-.download.tmp paths are never removed");
+        assert!(!log.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -800,7 +824,7 @@ pub(crate) async fn upload_world(
         .map_err(|e| format!("Upload failed: {e}"))?;
 
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&read_capped(response, 64 * 1024).await.unwrap_or_default()).into_owned();
 
     let _ = app.emit("upload-progress", serde_json::json!({ "bytes_sent": total, "total": total }));
 

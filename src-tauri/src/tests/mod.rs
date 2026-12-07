@@ -340,7 +340,7 @@ pub(super) fn test_chunk_past_4gib_parses_edits_and_undoes() {
         .expect("edit");
         assert_eq!(ws.world.as_ref().unwrap().bytes[at], 7, "edit landed at the >4 GiB address");
         assert_eq!(ws.world.as_ref().unwrap().bytes[HEADER + 3 * 256 + 5 * 16 + 1], 0, "near chunk untouched");
-        undo_edit_inner(&mut ws).expect("undo");
+        step_history(&mut ws, Dir::Undo).expect("undo");
         assert_eq!(ws.world.as_ref().unwrap().bytes[at], 0, "undo restored the far byte");
     });
     let _ = fs::remove_file(&path);
@@ -360,6 +360,8 @@ mod column_view;
 mod trim;
 mod writers;
 mod emod_append;
+mod split;
+mod fs_helpers;
 
 pub(crate) use sculpt::{make_bumpy_world_grid, ws_with};
 #[allow(unused_imports)]

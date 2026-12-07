@@ -43,15 +43,39 @@ describe("command registry: paths", () => {
     }
   });
 
+  /** Ids that stayed stable when 53.4 moved their control to another tab (ids never change; only the path). */
+  const MOVED_BY_53_4: readonly string[] = [
+    "home.clipboard.rotate", "home.clipboard.rotateCcw", "home.clipboard.flipX", "home.clipboard.flipY",
+    "home.clipboard.skipAir", "home.clipboard.repeat", "home.clipboard.followTerrain",
+    "home.selection.grow", "home.selection.shrink", "home.selection.clear", "home.selection.delete", "home.selection.fill",
+    "selection.modify.selectAll", "insert.prefab.save", "insert.prefab.saveAs", "view.render.relief",
+    "selection.fill.fade", "selection.fill.axis", "selection.fill.includeAir", "selection.fill.gradient", // group fill → gradient
+  ];
+
   it("ids follow the path they're filed under", () => {
     for (const id of COMMAND_IDS) {
       const p = meta(id).path;
+      if (MOVED_BY_53_4.includes(id)) continue;
       if (isTabPath(p)) {
         const prefix = p.tab === "paste" ? "paste" : p.tab;
         expect(id.startsWith(`${prefix}.${p.group}.`), id).toBe(true);
       } else if (!("bar" in p)) {
         expect(id.startsWith("app."), id).toBe(true);
       }
+    }
+  });
+
+  it("a command is filed on at most one ribbon tab (O-TB-06), bar placements aside", () => {
+    // Sanctioned duplicates (53.P): Delete acts on the Replace filter beside it; Paste re-arms from the
+    // Paste tab's Place group, where the placement lifecycle lives.
+    const ALLOWED: Record<string, string> = {
+      "home.selection.delete": "selection.replace", "home.clipboard.paste": "paste.place",
+    };
+    for (const id of COMMAND_IDS) {
+      const tabs = placements(id).filter(isTabPath);
+      if (tabs.length <= 1) continue;
+      const extra = tabs.slice(1).map(p => `${p.tab}.${p.group}`);
+      expect(extra, `${id} is on several tabs`).toEqual([ALLOWED[id]]);
     }
   });
 
@@ -106,9 +130,9 @@ describe("command registry: tools and text", () => {
     for (const g of GESTURES) expect(HELP_SECTIONS).toContain(g.section);
   });
 
-  it("only ⌘K and ⌘Q are dispatched by the registry (⌘Q through the macOS menu bar)", () => {
+  it("only ⌘K, ⌘Q and the ribbon-collapse chord are dispatched by the registry (⌘Q through the macOS menu bar)", () => {
     const registry = COMMAND_IDS.filter(id => meta(id).handledBy === "registry");
-    expect([...registry].sort()).toEqual(["app.commandSearch", "app.quit"]);
+    expect([...registry].sort()).toEqual(["app.collapseRibbon", "app.commandSearch", "app.quit"]);
     for (const id of COMMAND_IDS) {
       if (meta(id).keys?.length) expect(meta(id).handledBy, `${id} has keys but no handler`).toBeDefined();
     }
@@ -249,7 +273,7 @@ describe("macOS menu bar (34.1)", () => {
     for (const id of COMMAND_IDS) {
       for (const c of meta(id).keys ?? []) {
         const a = chordToAccelerator(c);
-        if (!c.mod) expect(a, `${id} bare/⌥ chord must not be an accelerator`).toBeNull();
+        if (!c.mod || c.code) expect(a, `${id} bare/⌥ chord must not be an accelerator`).toBeNull();
         else expect(a, id).not.toBeNull();
       }
     }
@@ -283,9 +307,19 @@ describe("macOS menu bar (34.1)", () => {
 
   it("toggles become check items except the ones whose label already carries the state", () => {
     expect(isCheckItem("view.mapview.cutaway")).toBe(true);
-    expect(isCheckItem("view.windows.lens")).toBe(true);
+    expect(isCheckItem("view.mapview.followSurface")).toBe(true);
+    expect(isCheckItem("view.render.relief")).toBe(true);
+    // 53.5: presence toggles read Show / Hide, so a check mark beside them would say it twice.
+    for (const id of ["view.windows.lens", "view.windows.view3d", "view.guides.crosshair", "view.guides.blockGrid"] as const) {
+      expect(isCheckItem(id), id).toBe(false);
+    }
     expect(isCheckItem("app.collapseRibbon")).toBe(false);
     expect(isCheckItem("view.zoom.fit")).toBe(false);
+  });
+
+  it("53.5: the menu carries the commands that were options-bar- or context-only", () => {
+    for (const id of ["home.clipboard.discard", "view.mapview.levelUp", "view.mapview.levelDown", "view.mapview.followSurface",
+      "view.layout.centerOn3d", "view.layout.cameraToCenter"] as const) expect(ids, id).toContain(id);
   });
 
   it("the splash-safe set and the text-forwarded Edit items are all in the bar", () => {
@@ -347,7 +381,7 @@ describe("macOS menu bar: routing", () => {
     expect(decideMenuAction("app.save", false, open, undefined)).toEqual({ kind: "drop" });
   });
 
-  it("item state: greyed behind a modal, but the text-capable Edit items and Quit stay live", () => {
+  it("item state: grayed behind a modal, but the text-capable Edit items and Quit stay live", () => {
     const b = (o: Partial<CommandBinding> = {}): CommandBinding => ({ run: () => {}, enabled: true, ...o });
     const modal = { blocked: "modal", hasWorld: true } as const;
     expect(menuItemState("app.save", open, b()).enabled).toBe(true);

@@ -7,7 +7,7 @@ import type { Tool } from "../MapCanvas";
 import { COMMAND_IDS, COMMAND_META, type BarId, type CommandId } from "../commands/meta";
 import {
   BAR_CONTEXTS, BAR_PAD, DRAW_TOOLS, W, barContext, drawFilledApplies, drawHeightApplies, drawShapeApplies,
-  drawSizeApplies, fitBar, leftItems, sculptVariant, zoneShown, zoneWidth, type BarContext, type BarState,
+  drawSizeApplies, fitBar, leftItems, sculptVariant, zoneShown, zoneWidth, blockWidth, type BarContext, type BarState,
 } from "./optionsBar";
 import { SCULPT_ALL, SCULPT_TOOL_IDS } from "./sculptTools";
 import type { MapViewMode } from "./props";
@@ -135,7 +135,7 @@ describe("fitBar (the specs.test.ts analogue — declared widths)", () => {
   }
 
   it("at 900 px with the zone off, nothing folds except the contexts named here", () => {
-    const FOLDS_AT_900 = new Set(["sculpt/noise", "sculpt/slope"]); // 4 sliders + a segmented set: wider than the window by design
+    const FOLDS_AT_900 = new Set(["sculpt/noise", "sculpt/slope", "sculpt/rock"]); // wider than the window by design (53.4: the pinned Block adds rock)
     for (const c of CASES) {
       const fit = fitBar(leftItems(c.ctx, c), "topdown", 255, 900);
       if (!FOLDS_AT_900.has(c.name)) expect(fit.folded.map(i => i.key), c.name).toEqual([]);
@@ -143,7 +143,7 @@ describe("fitBar (the specs.test.ts analogue — declared widths)", () => {
   });
 
   it("at 640 px (default sidebar) with the zone off, nothing folds except the contexts named here", () => {
-    const FOLDS_AT_640 = new Set(["paste", "sculpt/noise", "sculpt/slope", "sculpt/rock"]);
+    const FOLDS_AT_640 = new Set(["paste", "sculpt/noise", "sculpt/slope", "sculpt/rock", "sculpt/raise", "draw/spray"]) // 53.4: the pinned Block (40) tips raise and spray (42.6 Mirror) over;
     for (const c of CASES) {
       const fit = fitBar(leftItems(c.ctx, c), "topdown", 255, 640);
       if (!FOLDS_AT_640.has(c.name)) expect(fit.folded.map(i => i.key), c.name).toEqual([]);
@@ -175,13 +175,38 @@ describe("fitBar (the specs.test.ts analogue — declared widths)", () => {
   });
 });
 
+describe("the pinned Block zone (53.4)", () => {
+  it("declared forms: compact is narrower than full; the compact Cap Z zone dropped its ✕ (112)", () => {
+    expect(blockWidth("compact")).toBeLessThan(blockWidth("full"));
+    expect(zoneWidth("compact", "cutaway", 255)).toBe(112);
+  });
+
+  it("Block is present in every context × zone × width, and the total always fits", () => {
+    for (const c of CASES) for (const mode of MODES) for (const w of [480, 640, 900, 1440]) {
+      const fit = fitBar(leftItems(c.ctx, c), mode, 255, w);
+      expect(["full", "compact"], `${c.name} ${mode} ${w}`).toContain(fit.block);
+      expect(fit.total, `${c.name} ${mode} ${w}`).toBeLessThanOrEqual(w);
+    }
+  });
+
+  it("degrade order: the zone compacts first, then Block, before any item folds", () => {
+    const items = leftItems("sculpt", { tool: "rock", hasClipboard: false });
+    // 900 px, Z-slice on: zone stays full, Block compacts (954 declared → 866).
+    const a = fitBar(items, "zslice", 255, 900);
+    expect(a.zone).toBe("full");
+    expect(a.block).toBe("compact");
+    // Zone off and room: Block keeps its name.
+    expect(fitBar(leftItems("sculpt", { tool: "raise", hasClipboard: false }), "topdown", 255, 1440).block).toBe("full");
+  });
+});
+
 describe("registry", () => {
   const ids = (c: { ctx: BarContext; tool: Tool; hasClipboard: boolean }) => leftItems(c.ctx, c).flatMap(i => [...(i.cmd ? [i.cmd] : []), ...(i.cmds ?? [])]);
   it("every command id an item list names exists in COMMAND_META", () => {
     for (const c of CASES) for (const id of ids(c)) expect(COMMAND_IDS as readonly string[], `${c.name}: ${id}`).toContain(id);
   });
   it("every `{ bar }` path names a real bar id", () => {
-    const real: BarId[] = ["paste", "flood", "sculpt", "draw", "selection", "idle", "zlevel"];
+    const real: BarId[] = ["block", "paste", "flood", "sculpt", "draw", "selection", "idle", "zlevel"];
     for (const id of COMMAND_IDS) {
       const m = COMMAND_META[id as CommandId];
       for (const p of [m.path, ...(("also" in m && m.also) || [])]) if ("bar" in p) expect(real, `${id}`).toContain(p.bar);
@@ -191,7 +216,7 @@ describe("registry", () => {
     const shown = new Set(CASES.flatMap(ids));
     for (const id of COMMAND_IDS) {
       const m = COMMAND_META[id as CommandId];
-      if ("bar" in m.path && m.path.bar !== "zlevel") expect(shown.has(id), id).toBe(true);
+      if ("bar" in m.path && m.path.bar !== "zlevel" && m.path.bar !== "block") expect(shown.has(id), id).toBe(true);
     }
   });
 });

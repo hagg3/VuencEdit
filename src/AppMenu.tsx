@@ -48,12 +48,12 @@ const LIST_W = 260;
  *  in a tooltip; hovering one leaves the last pane showing so the panel never resizes or blanks. */
 const PANE_ROWS: readonly AppMenuRow[] = ["open", "save", "saveas", "export", "properties", "about"];
 const TIPS: Partial<Record<AppMenuRow, string>> = {
-  new: "Create a new world (Flat, Natural, Classic or TG2). Your open world isn't touched until you confirm.",
+  new: "Create a new world (Classic or Flat). Your open world isn't touched until you confirm.",
   download: "Browse and download worlds from the Eden servers (2.0+). Browsing uploads nothing.",
   emod: "List the worlds Eden Community Edition (Eden CE) keeps on this computer and open one.",
   savecopy: "Write this Eden CE world to a .eden (or .zip) file the game can open. You keep editing the .emod.",
   upload: "Publish the last saved version of this world on the Eden server. Uploads can't be deleted.",
-  settings: "Open Settings.",
+  settings: "Open Preferences.",
   help: "Shortcuts and tool guides (Help, Guided tour and Diagnostics are in the Help window).",
   quit: "Quit VuencEdit. You'll be asked first if there are unsaved changes.",
   close: "Close this world and free its memory. You'll be asked first if there are unsaved changes.",
@@ -107,9 +107,9 @@ export default function AppMenu({
       { kind: "row", id: "export", label: "Export PNG…", icon: "export" },
       { kind: "row", id: "upload", label: "Upload to Server…", icon: "upload", disabled: !p.world, onActivate: () => { onClose(); p.setShowUploadModal(true); } },
       { kind: "sep" },
-      { kind: "row", id: "properties", label: "World Properties", icon: "properties" },
+      { kind: "row", id: "properties", label: "World Properties…", icon: "properties" },
       { kind: "sep" },
-      { kind: "row", id: "settings", label: "Settings…", icon: "settings", accel: `${MOD},`, onActivate: () => { onClose(); p.setShowSettings(true); } },
+      { kind: "row", id: "settings", label: "Preferences…", icon: "settings", accel: `${MOD},`, onActivate: () => { onClose(); p.setShowSettings(true); } },
       { kind: "row", id: "help", label: "Help", icon: "help", accel: "?", onActivate: () => { onClose(); p.setShowHelp(true); } },
       { kind: "row", id: "about", label: "About", icon: "about" },
       { kind: "sep" },
@@ -289,7 +289,7 @@ function Pane({ row, onClose, infoKey, bumpInfo }: { row: AppMenuRow; onClose: (
             ))}
           </div>
         )}
-        <Primary icon="open" label="Browse for a file…" onClick={() => { onClose(); p.openFile(); }} />
+        <Primary icon="open" label="Browse for a File…" onClick={() => { onClose(); p.openFile(); }} />
       </>);
 
     // ── Save ─────────────────────────────────────────────────────────────

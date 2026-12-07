@@ -47,12 +47,15 @@ export const MENU_BAR: readonly MenuSpec[] = [
     c("home.clipboard.cut"), c("home.clipboard.copy"), c("home.clipboard.paste"), "sep",
     c("selection.modify.selectAll"), c("home.selection.clear"), "sep",
     c("home.selection.delete"), c("home.selection.fill"), "sep",
+    c("home.clipboard.discard"), "sep",
     c("app.goto"), c("app.commandSearch"),
   ] },
   { title: "View", items: [
     c("view.zoom.fit"), c("view.zoom.selection"), c("view.zoom.in"), c("view.zoom.out"), "sep",
     c("view.mapview.topdown"), c("view.mapview.zslice"), c("view.mapview.cutaway"), c("view.render.relief"), "sep",
+    c("view.mapview.levelUp"), c("view.mapview.levelDown"), c("view.mapview.followSurface"), "sep",
     c("view.guides.blockGrid"), c("view.guides.chunkGrid"), c("view.guides.crosshair"), "sep",
+    c("view.layout.centerOn3d"), c("view.layout.cameraToCenter"), "sep",
     c("view.layout.swap"), c("app.collapseRibbon"), "sep", n("fullscreen"),
   ] },
   { title: "Window", role: "windows", items: [
@@ -70,23 +73,28 @@ export function menuCommandIds(): CommandId[] {
 
 /**
  * `path: APP` commands deliberately left out of the bar. The bar is a map of the app, not of every
- * command (⌘K covers the rest): the Settings sub-tabs are one click inside Settings…, and Sound
+ * command (⌘K covers the rest): the Preferences sub-tabs are one click inside Preferences…, and Sound
  * Settings is a tab of the same dialog.
  */
 export const MENU_BAR_EXCLUDED: Partial<Record<CommandId, string>> = {
-  "app.sounds": "a tab of Settings…",
-  "app.settings.layout": "a tab of Settings…",
-  "app.settings.3d": "a tab of Settings…",
-  "app.settings.editor": "a tab of Settings…",
-  "app.settings.files": "a tab of Settings…",
-  "app.settings.experiments": "a tab of Settings…",
+  "app.sounds": "a tab of Preferences…",
+  "app.settings.layout": "a tab of Preferences…",
+  "app.settings.3d": "a tab of Preferences…",
+  "app.settings.editor": "a tab of Preferences…",
+  "app.settings.files": "a tab of Preferences…",
+  "app.settings.experiments": "a tab of Preferences…",
 };
 
 /**
- * Toggles whose own label already says the state ("Collapse Ribbon" ↔ "Expand Ribbon"): a check mark
+ * Toggles whose own label already says the state ("Collapse Ribbon" ↔ "Expand Ribbon", "Show Crosshair" ↔ "Hide Crosshair"): a check mark
  * beside them would read backwards, so they're plain items and `setText` carries the state.
  */
-const LABEL_STATE: ReadonlySet<CommandId> = new Set(["app.collapseRibbon"]);
+const LABEL_STATE: ReadonlySet<CommandId> = new Set([
+  "app.collapseRibbon",
+  // 53.5: presence toggles read Show / Hide (modes and options keep their check marks).
+  "view.guides.blockGrid", "view.guides.chunkGrid", "view.guides.crosshair",
+  "view.windows.view3d", "view.windows.tools", "view.windows.hotbar", "view.windows.lens", "view.windows.sidebar",
+]);
 
 /** A `CheckMenuItem` (a mark that follows `armed`) rather than a plain item. */
 export function isCheckItem(id: CommandId): boolean {

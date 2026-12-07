@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { minRowWidth, rowWidth, solveLayout, TIER_ORDER, tierIndex, type GroupMetrics, type Tier } from "./layout";
 import {
-  CMD_BAR_H, COMPACT_BODY_HEIGHT, GROUP_CONTENT_H, GROUP_LABEL_H, GROUP_PAD_BOTTOM, GROUP_PAD_TOP,
-  LARGE_H, OPT_BAR_H, RIBBON_BODY_HEIGHT, RIBBON_HEIGHT_COLLAPSED, ROW_GAP, SMALL_H, TAB_H_IDLE, TAB_H_SELECTED, TAB_IDLE_LIFT, TOPBAR_BTN_H, TOP_BAR_HEIGHT,
+  GROUP_CONTENT_H, GROUP_LABEL_H, GROUP_PAD_BOTTOM, GROUP_PAD_TOP,
+  LARGE_H, RIBBON_BODY_HEIGHT, ROW_GAP, SMALL_H, TAB_H_IDLE, TAB_H_SELECTED, TAB_IDLE_LIFT, TOPBAR_BTN_H, TOP_BAR_HEIGHT,
 } from "./tokens";
 
 /** Three equal groups, priority ascending so `c` demotes first, then `b`, then `a`. */
@@ -226,28 +226,7 @@ describe("ribbon geometry invariants", () => {
   });
 });
 
-// Stage 14.10: `ribbonHeight(collapsed, compact)` (`Ribbon.tsx`) is a two-line function over these
-// same constants — reimplemented here (rather than importing the component, which would drag in
-// the whole ribbon shell's dependency tree) so the table it produces is still covered.
-function ribbonHeightTable(collapsed: boolean, compact: boolean): number {
-  if (collapsed) return RIBBON_HEIGHT_COLLAPSED;
-  return TOP_BAR_HEIGHT + (compact ? COMPACT_BODY_HEIGHT : RIBBON_BODY_HEIGHT);
-}
-
-describe("compact ribbon geometry (Stage 14.10)", () => {
-  it("the command bar + options bar rows sum to the compact body height", () => {
-    expect(CMD_BAR_H + OPT_BAR_H).toBe(COMPACT_BODY_HEIGHT);
-  });
-
-  it("ribbonHeight table: collapsed always wins, compact is shorter than labelled, never negative", () => {
-    expect(ribbonHeightTable(true, false)).toBe(RIBBON_HEIGHT_COLLAPSED);
-    expect(ribbonHeightTable(true, true)).toBe(RIBBON_HEIGHT_COLLAPSED);
-    expect(ribbonHeightTable(false, false)).toBe(TOP_BAR_HEIGHT + RIBBON_BODY_HEIGHT);
-    expect(ribbonHeightTable(false, true)).toBe(TOP_BAR_HEIGHT + COMPACT_BODY_HEIGHT);
-    expect(ribbonHeightTable(false, true)).toBeLessThan(ribbonHeightTable(false, false));
-    expect(ribbonHeightTable(false, true)).toBeGreaterThan(RIBBON_HEIGHT_COLLAPSED);
-  });
-
+describe("ribbon geometry", () => {
   it("top bar density guard (Stage 36.1): 28 px, buttons keep 3 px above and below, tabs fit", () => {
     expect(TOP_BAR_HEIGHT).toBeLessThanOrEqual(28);
     expect(TOPBAR_BTN_H + 6).toBeLessThanOrEqual(TOP_BAR_HEIGHT);

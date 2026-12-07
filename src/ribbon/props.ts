@@ -36,6 +36,8 @@ export interface RibbonProps {
   onOpenMaterializeModal: () => void;
   // Undo/Redo
   undoDepth: number; redoDepth: number;
+  /** 53.5: the next Undo / Redo's operation ("" when none) — the menus say "Undo Paste". */
+  undoTop: string; redoTop: string;
   handleUndo: () => void; handleRedo: () => void;
   // Draw
   brushSize: number; setBrushSize: (v: number) => void;
@@ -92,6 +94,9 @@ export interface RibbonProps {
   hotbarWindowOpen: boolean; onToggleHotbarWindow: () => void;
   lensWindowOpen: boolean; onToggleLensWindow: () => void;
   onResetWindows: () => void;
+  /** 53.5: the map's right-click items as commands — recenter the map on the 3D camera / teleport the
+   *  camera to the map view's center. `cam3dAvailable` = 3D live **and** a camera position is known. */
+  cam3dAvailable: boolean; centerMapOnCam3d: () => void; moveCam3dToMapCenter: () => void;
   // View ▸ Zoom — all three already existed on MapCanvas's ref but were keyboard-only.
   onFitMap: () => void;
   onZoomToSelection: () => void;
@@ -244,7 +249,7 @@ export interface RibbonProps {
   setShowHelp: (v: boolean) => void;
   setShowAbout: (v: boolean) => void;
   setShowSettings: (v: boolean) => void;
-  /** Open Settings on a specific tab (⌘K "Sound Settings…"). */
+  /** Open Preferences on a specific tab (⌘K "Sound Preferences…"). */
   openSettingsTab: (tab: SettingsTab) => void;
   /** Info toast — ⌘K explains why a disabled command didn't run. */
   onNotice: (text: string) => void;
@@ -255,10 +260,6 @@ export interface RibbonProps {
   startTour: () => void;
   // Collapse
   collapsed: boolean; onCollapse: (v: boolean) => void;
-  /** Opt-in compact command-bar ribbon (UI redesign r3, Stage 14.10) — an icon-only command row +
-   *  a settings row, replacing the labelled body. Never the default; persisted via
-   *  `AppSettings.ribbonCompact`. */
-  compact: boolean; onToggleCompact: (v: boolean) => void;
   /** The options bar (34.2) renders inside the Ribbon's providers but docks below it: App's
    *  effective ribbon height, and the width the docked sidebar takes on the right. */
   barTop: number; barRightInset: number;

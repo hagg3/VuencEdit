@@ -12,7 +12,7 @@ import type { CommandBinding } from "./types";
 import { SPLASH_SAFE, TEXT_FORWARD, isCheckItem, type NativeEditAction } from "./menuBar";
 
 /** Why the editor isn't taking commands right now. `help` = the Help panel is up; `modal` covers every
- *  dialog, the tour, a confirm and a running long operation; `loading` = a world is being parsed. */
+ *  dialog, the tour, a confirm and a running long operation; `loading` = a world is being loaded or saved. */
 export type MenuBlock = "none" | "modal" | "help" | "loading";
 
 export interface MenuGate {

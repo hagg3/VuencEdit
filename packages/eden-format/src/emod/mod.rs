@@ -21,7 +21,7 @@ mod fsutil;
 pub mod index;
 pub mod store;
 
-pub use fsutil::{rename_with_retry, rename_with_retry_counted};
+pub use fsutil::{fsync_dir, read_exact_at, rename_with_retry, rename_with_retry_counted, replace_file};
 pub use container::{
     addressable, decoded_max, join_bands, resync_budget, split_bands, Codec, Codecs, RecordType, BAND, COMMIT_LEN, CREATURE_LEN,
     EDEN_DIR_ROW, EDEN_HEADER_LEN, FILE_HEADER_LEN, FMT_VERSION, GENERATOR_LEN, SKY_CLOCK_LEN, WEATHER_LEN, MAGIC, MAX_CREATURE_SLOTS,

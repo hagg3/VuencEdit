@@ -29,7 +29,7 @@ function inside(r: Rect, work: Size, collapsed = false) {
 }
 
 describe("snapMove", () => {
-  it("snaps to each edge and the centre line within SNAP px", () => {
+  it("snaps to each edge and the center line within SNAP px", () => {
     expect(snapMove(WM + SNAP, 300, 200, 100, WORK).x).toBe(WM);
     expect(snapMove(WORK.w - WM - 200 - SNAP, 300, 200, 100, WORK).x).toBe(WORK.w - WM - 200);
     expect(snapMove((WORK.w - 200) / 2 + 5, 300, 200, 100, WORK).x).toBe(500);
@@ -90,7 +90,7 @@ describe("anchors", () => {
     expect(small.w - (r.x + r.w)).toBe(WM);
     expect(small.h - (r.y + r.h)).toBe(WM);
   });
-  it("uses the half of the work area when not snapped, and c only from the centre snap", () => {
+  it("uses the half of the work area when not snapped, and c only from the center snap", () => {
     expect(stateFromRect(win(), { x: 100, y: 100, w: 200, h: 200 }, WORK).anchor).toEqual({ h: "l", v: "t" });
     expect(stateFromRect(win(), { x: 800, y: 400, w: 200, h: 200 }, WORK).anchor).toEqual({ h: "r", v: "b" });
     const c = stateFromRect(win(), { x: 450, y: 100, w: 300, h: 200 }, WORK);

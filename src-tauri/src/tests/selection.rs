@@ -70,41 +70,52 @@ pub(crate) fn test_replace_blocks_respects_mask() {
 }
 
 /// A masked move relocates only the shaped cells and clears only those source cells; unmasked
-/// cells inside the bbox (both source and dest) are left exactly as they were.
+/// cells inside the bbox (both source and dest) are left exactly as they were. Runs the real
+/// command (`move_selection_inner`), including the stored mask's bbox shifting with the box.
 #[test]
 pub(crate) fn test_move_selection_respects_mask() {
     let mut ws = ws_with(make_bumpy_world(8, |_, _| 20)); // grass col height 20 everywhere
     // Mark the block just below the surface so we can identify moved material: set (4,4,10)=stone.
     set_block_abs(ws.world.as_mut().unwrap(), 4, 4, 10, 2, 0);
-    let mask = mask_from(4, 4, 5, 5, |x, y| x == 4 && y == 4); // only the single corner column
-    // Move the shaped selection +3 in x (dz=0). Reuse the inner move logic via the closure body:
-    // build buf, clear masked source, write masked dest.
-    let (x1, y1) = (4, 4);
-    let (width, height, depth) = (2i32, 2i32, 11i32); // z 0..=10
-    with_edit(&mut ws, "move", (4, 4, 8, 5), |world| {
-        let n = (width * height * depth) as usize;
-        let mut buf_bt = vec![0u8; n];
-        let mut buf_paint = vec![0u8; n];
-        for lz in 0..depth { for ly in 0..height { for lx in 0..width {
-            let idx = (lz * height * width + ly * width + lx) as usize;
-            buf_bt[idx] = read_block_abs(world, x1 + lx, y1 + ly, lz);
-            buf_paint[idx] = read_paint_abs(world, x1 + lx, y1 + ly, lz);
-        }}}
-        for lz in 0..depth { for ly in 0..height { for lx in 0..width {
-            if !mask.contains(x1 + lx, y1 + ly) { continue; }
-            set_block_abs(world, x1 + lx, y1 + ly, lz, 0, 0);
-        }}}
-        for lz in 0..depth { for ly in 0..height { for lx in 0..width {
-            if !mask.contains(x1 + lx, y1 + ly) { continue; }
-            let idx = (lz * height * width + ly * width + lx) as usize;
-            set_block_abs(world, x1 + 3 + lx, y1 + ly, lz, buf_bt[idx], buf_paint[idx]);
-        }}}
-        Ok(())
-    }).expect("masked move");
+    ws.selection_mask = Some(mask_from(4, 4, 5, 5, |x, y| x == 4 && y == 4)); // only the corner column
+    let r = move_selection_inner(&mut ws, 4, 4, 5, 5, 0, 10, 3, 0, 0).expect("masked move");
+    assert!(r.warnings.is_empty(), "everything landed inside the world");
     let w = ws.world.as_ref().unwrap();
     assert_eq!(read_block_abs(w, 4, 4, 10), 0, "masked source column cleared");
     assert_eq!(read_block_abs(w, 7, 4, 10), 2, "stone moved +3 to the masked dest");
     assert_eq!(read_block_abs(w, 5, 4, 10), 8, "unmasked neighbour inside bbox untouched");
+    let m = ws.selection_mask.as_ref().unwrap();
+    assert_eq!((m.x1, m.y1, m.x2, m.y2), (7, 4, 8, 5), "the stored mask followed the box");
+}
+
+/// A move whose destination runs off the world's east edge, or above `max_z`, clips and warns
+/// (like paste) instead of writing past the chunk; cells that land are exact; one undo restores.
+#[test]
+pub(crate) fn test_move_selection_clips_at_east_edge_and_max_z() {
+    let mut ws = ws_with(make_bumpy_world(8, |_, _| 20)); // one 16×16 chunk, max_z 63
+    let max_z = world_max_z(ws.world.as_ref().unwrap());
+    set_block_abs(ws.world.as_mut().unwrap(), 13, 4, 10, 2, 0);
+    set_block_abs(ws.world.as_mut().unwrap(), 14, 4, 10, 3, 0);
+    for z in 60..=max_z { set_block_abs(ws.world.as_mut().unwrap(), 4, 4, z, 2, 0); }
+    let before = world_bytes(&ws);
+
+    // East edge: x 13..=14 moved +2 → 15..=16; column 16 does not exist.
+    let r = move_selection_inner(&mut ws, 13, 4, 14, 4, 10, 10, 2, 0, 0).expect("east move");
+    assert_eq!(r.warnings.len(), 1, "one clip warning: {:?}", r.warnings);
+    let w = ws.world.as_ref().unwrap();
+    assert_eq!(read_block_abs(w, 15, 4, 10), 2, "the column that fits landed");
+    assert_eq!(read_block_abs(w, 13, 4, 10), 0, "source cleared");
+    assert_eq!(read_block_abs(w, 14, 4, 10), 0, "source cleared");
+    assert_eq!(read_block_abs(w, 0, 4, 10), 8, "nothing wrapped round to the west edge");
+    step_history(&mut ws, Dir::Undo).expect("undo");
+    assert!(world_bytes(&ws) == before, "undo restores the world exactly");
+
+    // Height limit: z 60..=63 moved +3 → 63..=66; only the first layer fits.
+    assert_eq!(max_z, 63);
+    let r = move_selection_inner(&mut ws, 4, 4, 4, 4, 60, max_z, 0, 0, 3).expect("up move");
+    assert_eq!(r.warnings.len(), 1, "z past max_z clips: {:?}", r.warnings);
+    step_history(&mut ws, Dir::Undo).expect("undo");
+    assert!(world_bytes(&ws) == before);
 }
 
 /// A shaped copy stores its footprint, and paste through the shared helper skips unmasked
@@ -426,7 +437,7 @@ pub(crate) fn test_sweep_orphan_save_temps_removes_only_temps() {
     let dir = std::env::temp_dir().join(format!("eden_sweep_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let w = dir.join("w.eden");
-    for n in ["w.eden", "w.eden.savetmp", "w.eden.bak.zip.tmp", "w.eden.bak", "other.eden.savetmp"] {
+    for n in ["w.eden", "w.eden.savetmp", "w.eden.bak.zip.tmp", "w.eden.bak.tmp", "w.eden.bak", "other.eden.savetmp"] {
         fs::write(dir.join(n), b"x").unwrap();
     }
     // 21.14: fresh temps (a live sibling's save) survive the production sweep.
@@ -436,6 +447,7 @@ pub(crate) fn test_sweep_orphan_save_temps_removes_only_temps() {
     sweep_orphan_save_temps_aged(&w, z);
     assert!(w.exists() && dir.join("w.eden.bak").exists() && dir.join("other.eden.savetmp").exists());
     assert!(!dir.join("w.eden.savetmp").exists() && !dir.join("w.eden.bak.zip.tmp").exists());
+    assert!(!dir.join("w.eden.bak.tmp").exists(), "A-3: a half-copied .bak.tmp is swept");
     sweep_orphan_save_temps_aged(&w, z); // idempotent when nothing is there
     let _ = fs::remove_dir_all(&dir);
 }
@@ -756,17 +768,17 @@ pub(crate) fn test_grouped_undo_round_trip() {
 
     // undo → redo → undo → redo, byte-identical every time (exercises the ordering reasoning).
     for _ in 0..2 {
-        let r = undo_edit_inner(&mut ws).expect("undo");
+        let r = step_history(&mut ws, Dir::Undo).expect("undo");
         assert_eq!(world_bytes(&ws), before, "one undo restores the whole stroke");
         assert_eq!(r.undo_depth, 0, "undo drops exactly one group (was 1 → 0)");
-        let r2 = redo_edit_inner(&mut ws).expect("redo");
+        let r2 = step_history(&mut ws, Dir::Redo).expect("redo");
         assert_eq!(world_bytes(&ws), after, "one redo restores the whole stroke");
         assert_eq!(r2.undo_depth, 1, "redo restores the one group");
         assert_eq!(ws.undo_stack.len(), 4, "redo restores all 4 raw entries");
     }
 
     // Regression: a lone ungrouped edit is exactly one entry / one group and round-trips.
-    undo_edit_inner(&mut ws).expect("undo the group");
+    step_history(&mut ws, Dir::Undo).expect("undo the group");
     assert_eq!(world_bytes(&ws), before);
     let base = world_bytes(&ws);
     let r = sculpt(&mut ws, Some(disc_points(3, 3, 1)), "raise", 2, 0.0, None, None);
@@ -774,9 +786,9 @@ pub(crate) fn test_grouped_undo_round_trip() {
     assert_eq!(r.undo_depth, 1, "ungrouped edit = one group");
     let post = world_bytes(&ws);
     assert_ne!(base, post);
-    undo_edit_inner(&mut ws).expect("undo ungrouped");
+    step_history(&mut ws, Dir::Undo).expect("undo ungrouped");
     assert_eq!(world_bytes(&ws), base, "ungrouped undo = single entry");
-    redo_edit_inner(&mut ws).expect("redo ungrouped");
+    step_history(&mut ws, Dir::Redo).expect("redo ungrouped");
     assert_eq!(world_bytes(&ws), post);
     assert_eq!(ws.undo_stack.len(), 1);
 }
@@ -825,7 +837,7 @@ pub(crate) fn test_undo_stack_labels_collapse_groups() {
     assert_eq!(undo_stack_labels(&ws.undo_stack).len(), 2, "group + ungrouped edit = 2 labels");
 
     assert!(undo_stack_labels(&ws.redo_stack).is_empty());
-    undo_edit_inner(&mut ws).expect("undo ungrouped");
+    step_history(&mut ws, Dir::Undo).expect("undo ungrouped");
     assert_eq!(undo_stack_labels(&ws.redo_stack).len(), 1, "the undone edit reappears as one redo label");
 }
 
@@ -1105,3 +1117,175 @@ pub(crate) fn test_hydro_erosion_spreads_across_columns() {
         "erosion-radius brush must change more than one column (changed {changed})");
 }
 
+
+// ── IPC rect gate (Stage 46.3, audit B-3) ────────────────────────────────────────────────────
+
+/// `x2 = i32::MAX` used to wrap the extent negative and pass `validate_volume`, after which Delete
+/// spun ~2³¹ columns under the write guard. An edit selection past the world is now refused outright.
+#[test]
+pub(crate) fn selection_past_world_is_refused() {
+    let lim = WorldLimits { width: 32, height: 32, max_z: 63 };
+    assert!(validate_selection(0, 0, 31, 31, 0, 63, lim).is_ok());
+    for (x2, y2) in [(32, 0), (0, 32), (i32::MAX, 0), (0, i32::MAX), (i32::MAX, i32::MAX)] {
+        let e = validate_selection(0, 0, x2, y2, 0, 63, lim).unwrap_err();
+        assert!(e.contains("past the world"), "({x2},{y2}): {e}");
+    }
+    // The old checks still fire first.
+    assert!(validate_selection(-1, 0, 5, 5, 0, 63, lim).is_err());
+    assert!(validate_selection(9, 0, 5, 5, 0, 63, lim).is_err());
+
+    // The clipping flavour (read/scatter commands): orders, clips, i64 extents, empty → Err.
+    let r = IpcRect::new(20, 15, 10, 5, lim).unwrap();
+    assert_eq!(r, IpcRect { x1: 10, y1: 5, x2: 20, y2: 15 });
+    let r = IpcRect::new(-9, -9, i32::MAX, i32::MAX, lim).unwrap();
+    assert_eq!((r.x1, r.y1, r.x2, r.y2), (0, 0, 31, 31));
+    assert_eq!(r.width() * r.height(), 32 * 32);
+    assert!(IpcRect::new(40, 0, 50, 5, lim).is_err(), "wholly east of the world");
+    assert!(IpcRect::new(-9, 0, -1, 5, lim).is_err(), "wholly west of the world");
+}
+
+// ── paint_blocks count cap (audit F-1) ────────────────────────────────────────
+
+#[test]
+fn paint_blocks_refuses_more_than_the_cap_before_touching_the_world() {
+    let mut ws = WorldState::new();
+    let blocks: Vec<PaintBlock> = (0..=MAX_PAINT_BLOCKS as i32).map(|i| PaintBlock { x: i, y: 0, z: None }).collect();
+    let err = paint_blocks_ws(&mut ws, blocks, 1, 0, None, None, None, None).err().expect("must fail");
+    assert!(err.contains("Too many blocks"), "{err}");
+    // At the cap the guard passes; with no world loaded it fails later, for a different reason.
+    let ok_sized: Vec<PaintBlock> = (0..MAX_PAINT_BLOCKS as i32).map(|i| PaintBlock { x: i, y: 0, z: None }).collect();
+    let err = paint_blocks_ws(&mut ws, ok_sized, 1, 0, None, None, None, None).err().expect("must fail");
+    assert!(!err.contains("Too many blocks"), "{err}");
+}
+
+// ── 48.1: the shared selection / paste prologues ──────────────────────────────
+
+/// `Selection::open` is the one gate: no world, a rect past the world, a z range past the ceiling and
+/// an over-cap volume all refuse; a stored mask is picked up only when its bbox equals the rect.
+#[test]
+pub(crate) fn test_selection_open_gates_and_picks_up_the_mask() {
+    let none = WorldState::new();
+    assert_eq!(Selection::open(&none, [0, 0, 1, 1, 0, 1], VolumeCap::Edit).err().as_deref(), Some("No world loaded"));
+
+    let mut ws = ws_with(make_bumpy_world_grid(2, 3, |_, _| 10)); // 32×32 blocks, max_z 63
+    for bad in [[0, 0, 32, 5, 0, 5], [-1, 0, 5, 5, 0, 5], [5, 0, 4, 5, 0, 5], [0, 0, 5, 5, 0, 64], [0, 0, 5, 5, 6, 5]] {
+        assert!(Selection::open(&ws, bad, VolumeCap::Edit).is_err(), "{bad:?} must be refused");
+    }
+    let s = Selection::open(&ws, [2, 3, 9, 7, 4, 20], VolumeCap::Edit).expect("valid");
+    assert_eq!((s.width(), s.height(), s.depth(), s.max_z), (8, 5, 17, 63));
+    assert_eq!(s.rect(), (2, 3, 9, 7));
+    assert_eq!(s.label("Delete"), "Delete 8×5×17");
+    assert!(s.mask.is_none(), "no stored mask → rect-only");
+
+    ws.selection_mask = Some(mask_from(2, 3, 9, 7, |x, y| (x + y) % 2 == 0));
+    assert!(Selection::open(&ws, [2, 3, 9, 7, 4, 20], VolumeCap::Edit).unwrap().mask.is_some(), "bbox equals the rect");
+    assert!(Selection::open(&ws, [2, 3, 9, 8, 4, 20], VolumeCap::Edit).unwrap().mask.is_none(), "any other rect ignores it");
+
+    // The two caps differ: the clipboard cap follows the preset, the edit cap is the hard 256 M.
+    let old = CLIPBOARD_VOLUME_CAP.swap(1000, std::sync::atomic::Ordering::Relaxed);
+    let tight = [0, 0, 9, 9, 0, 19]; // 2000 voxels
+    let (edit_ok, clip_err) = (
+        Selection::open(&ws, tight, VolumeCap::Edit).is_ok(),
+        Selection::open(&ws, tight, VolumeCap::Clipboard).is_err(),
+    );
+    CLIPBOARD_VOLUME_CAP.store(old, std::sync::atomic::Ordering::Relaxed);
+    assert!(edit_ok, "VolumeCap::Edit ignores the clipboard preset");
+    assert!(clip_err, "VolumeCap::Clipboard follows it");
+}
+
+/// `selection_edit` = open + label + `with_edit` over the selection: it writes what the inner does,
+/// labels the undo entry, honours the shaped mask and undoes exactly.
+#[test]
+pub(crate) fn test_selection_edit_matches_the_inner_and_undoes() {
+    let mut ws = ws_with(make_bumpy_world(3, |_, _| 20));
+    let before = world_bytes(&ws);
+    ws.selection_mask = Some(mask_from(2, 2, 9, 9, |x, y| x < 6 || y < 4));
+    let r = selection_edit(&mut ws, [2, 2, 9, 9, 5, 12], "Delete", |world, s| {
+        delete_blocks_inner(world, s.x1, s.y1, s.x2, s.y2, s.z_min, s.z_max, s.mask.as_ref());
+        Ok(())
+    }).expect("delete");
+    assert_eq!(r.operation, "Delete 8×8×8");
+    let w = ws.world.as_ref().unwrap();
+    assert_eq!(read_block_abs(w, 3, 3, 8), 0, "inside the shape: cleared");
+    assert_eq!(read_block_abs(w, 8, 8, 8), 3, "outside the shape (x≥6, y≥4): untouched");
+    assert_eq!(read_block_abs(w, 3, 3, 13), 3, "above the z range: untouched");
+    step_history(&mut ws, Dir::Undo).expect("undo");
+    assert!(world_bytes(&ws) == before, "undo restores the world exactly");
+
+    // A refused selection leaves the world, the undo stack and the label alone.
+    assert!(selection_edit(&mut ws, [0, 0, 99, 5, 0, 5], "Delete", |_, _| Ok(())).is_err());
+    assert!(ws.undo_stack.is_empty());
+}
+
+/// Scatter and array pastes (now `with_clipboard_edit` bodies) stamp exactly the placements the
+/// reference loop does, flat and terrain-following, widen their patch to the true extent, put the
+/// clipboard back, and undo exactly.
+#[test]
+pub(crate) fn test_scatter_and_array_inner_match_the_reference_stamps() {
+    let heights = |x: i32, y: i32| 6 + ((x * 3 + y * 5) % 9);
+    let cb = || Clipboard { width: 3, height: 2, depth: 2, z_anchor: 30, block_types: vec![13; 12], paints: vec![4; 12],
+        mask: Some(vec![0b0011_1101]), origin: None };
+    for terrain_above in [None, Some(true), Some(false)] {
+        // Scatter: 5 seeded spots in a box a 3×2 clipboard barely fits (the range clamps to 1 on y).
+        let (mut a, mut b) = (ws_with(make_bumpy_world_grid(2, 3, heights)), ws_with(make_bumpy_world_grid(2, 3, heights)));
+        let before = world_bytes(&a);
+        a.clipboard = Some(cb());
+        let r = scatter_paste_inner(&mut a, 4, 5, 20, 6, 5, 42, 1, false, terrain_above).expect("scatter");
+        assert_eq!(r.operation, "Scatter paste ×5");
+        assert!(a.clipboard.is_some(), "the clipboard is put back");
+        let c = cb();
+        let spots = scatter_placements(4, 5, (20 - 4 - 3 + 2).max(1), (6 - 5 - 2 + 2).max(1), 5, 42);
+        with_edit(&mut b, "ref", (0, 0, 31, 31), |w| {
+            let mz = world_max_z(w);
+            for &(px, py) in &spots {
+                match terrain_above {
+                    Some(up) => { paste_terrain_at(w, px, py, &c.block_types, &c.paints, 3, 2, 2, 1, false, mz, c.mask.as_deref(), None, up); }
+                    None => { paste_clipboard_at(w, px, py, &c.block_types, &c.paints, 3, 2, 2, 30, 1, false, mz, c.mask.as_deref()); }
+                }
+            }
+            Ok(())
+        }).unwrap();
+        assert!(world_bytes(&a) == world_bytes(&b), "scatter == reference stamps (terrain_above {terrain_above:?})");
+        step_history(&mut a, Dir::Undo).expect("undo");
+        assert!(world_bytes(&a) == before, "scatter undoes exactly");
+
+        // Array: 3×2 grid, spacing 0 → the clipboard's own size; the label names the grid.
+        let (mut a, mut b) = (ws_with(make_bumpy_world_grid(2, 3, heights)), ws_with(make_bumpy_world_grid(2, 3, heights)));
+        let before = world_bytes(&a);
+        a.clipboard = Some(cb());
+        let r = array_paste_inner(&mut a, 2, 3, 3, 2, 0, 4, -1, true, terrain_above).expect("array");
+        assert_eq!(r.operation, "Array paste 3×2");
+        with_edit(&mut b, "ref", (0, 0, 31, 31), |w| {
+            let mz = world_max_z(w);
+            for row in 0..2 { for col in 0..3 {
+                let (px, py) = (2 + col * 3, 3 + row * 4);
+                match terrain_above {
+                    Some(up) => { paste_terrain_at(w, px, py, &c.block_types, &c.paints, 3, 2, 2, -1, true, mz, c.mask.as_deref(), None, up); }
+                    None => { paste_clipboard_at(w, px, py, &c.block_types, &c.paints, 3, 2, 2, 30, -1, true, mz, c.mask.as_deref()); }
+                }
+            }}
+            Ok(())
+        }).unwrap();
+        assert!(world_bytes(&a) == world_bytes(&b), "array == reference stamps (terrain_above {terrain_above:?})");
+        step_history(&mut a, Dir::Undo).expect("undo");
+        assert!(world_bytes(&a) == before, "array undoes exactly");
+    }
+}
+
+/// An empty clipboard is refused by every paste variant without touching the world, and a paste
+/// that runs puts the clipboard back (the take/restore is `with_clipboard_edit`'s alone).
+#[test]
+pub(crate) fn test_paste_family_needs_a_clipboard_and_restores_it() {
+    let mut ws = ws_with(make_bumpy_world(3, |_, _| 10));
+    assert_eq!(paste_at_inner(&mut ws, 0, 0, 0, false).err().as_deref(), Some("Clipboard is empty"));
+    assert_eq!(paste_terrain_inner(&mut ws, 0, 0, 0, false, true).err().as_deref(), Some("Clipboard is empty"));
+    assert_eq!(scatter_paste_inner(&mut ws, 0, 0, 5, 5, 3, 1, 0, false, None).err().as_deref(), Some("Clipboard is empty"));
+    assert_eq!(array_paste_inner(&mut ws, 0, 0, 2, 2, 0, 0, 0, false, None).err().as_deref(), Some("Clipboard is empty"));
+    assert!(ws.undo_stack.is_empty());
+
+    ws.clipboard = Some(Clipboard { width: 2, height: 2, depth: 1, z_anchor: 12, block_types: vec![13; 4], paints: vec![0; 4], mask: None, origin: None });
+    // A paste past the east/south edge clips; the warning rides the result and the clipboard survives.
+    let r = paste_at_inner(&mut ws, 15, 15, 0, false).expect("paste");
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert_eq!(ws.clipboard.as_ref().map(|c| (c.width, c.height)), Some((2, 2)));
+}

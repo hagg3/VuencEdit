@@ -19,7 +19,7 @@ describe("symmetryPoints", () => {
     expect(keys(symmetryPoints([{ x: 12, y: 5 }], cfg({ cx2: 20 }), W, H))).toEqual(["12,5", "7,5"]);
   });
 
-  it("mirror X on an odd axis (cx2 odd): axis through a cell centre", () => {
+  it("mirror X on an odd axis (cx2 odd): axis through a cell center", () => {
     expect(keys(symmetryPoints([{ x: 12, y: 5 }], cfg({ cx2: 21 }), W, H))).toEqual(["12,5", "8,5"]);
     expect(keys(symmetryPoints([{ x: 10, y: 5 }], cfg({ cx2: 21 }), W, H))).toEqual(["10,5"]);
   });
@@ -28,7 +28,7 @@ describe("symmetryPoints", () => {
     expect(keys(symmetryPoints([{ x: 5, y: 12 }], cfg({ mirrorX: false, mirrorY: true }), W, H))).toEqual(["5,12", "5,7"]);
   });
 
-  it("X+Y: 4 copies off-axis, 1 on the centre cell (odd axis)", () => {
+  it("X+Y: 4 copies off-axis, 1 on the center cell (odd axis)", () => {
     const c = cfg({ mirrorY: true, cx2: 21, cy2: 21 });
     expect(symmetryPoints([{ x: 12, y: 13 }], c, W, H)).toHaveLength(4);
     expect(symmetryPoints([{ x: 10, y: 10 }], c, W, H)).toHaveLength(1);

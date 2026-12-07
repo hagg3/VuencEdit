@@ -5,7 +5,7 @@ use super::*;
 /// A session wired like a non-zip `load_world`: the world file on disk at `<dir>/world.eden`,
 /// recorded as the `DiskImage`, plus a staged temp for the Clone fallback. The temp is written
 /// once and never follows edits (the world is an anonymous mapping), i.e. the MAP_PRIVATE shape —
-/// so any Clone fallback in these tests only recovers correctly if it journals `since_load`.
+/// so any Clone fallback in these tests only recovers correctly if it journals `Horizon::Load`.
 pub(crate) fn rebase_session(name: &str, chunks_side: i32) -> (AppState, std::path::PathBuf, AutosavePaths, std::path::PathBuf) {
     let dir = stage4_dir(&format!("rebase_{name}"));
     let bytes = make_bumpy_world_grid(chunks_side, 8, |_, _| 20);
@@ -83,7 +83,7 @@ pub(crate) fn test_discharge_ignores_a_stale_lineage_generation() {
     discharge_autosave_journal(&state, gen, lineage, seq);
     let ws = read_ws(&state);
     assert!(ws.autosave.is_none(), "a discharge from before the discard must not restore its lineage");
-    assert!(ws.dirty.since_journal.contains_key(&(0, 0)), "nor clear what it journalled into deleted files");
+    assert!(ws.dirty[Horizon::Journal].chunks.contains_key(&(0, 0)), "nor clear what it journalled into deleted files");
     drop(ws);
     rebase_cleanup(None, &dir);
 }
@@ -105,8 +105,8 @@ pub(crate) fn test_autosave_source_lineage_needs_no_clone() {
     {
         let ws = read_ws(&fresh);
         assert!(matches!(ws.autosave.as_ref().map(|l| &l.base), Some(AutosaveBase::Source(_))));
-        let disk: std::collections::HashSet<_> = ws.dirty.since_disk.keys().copied().collect();
-        assert_eq!(disk, std::collections::HashSet::from([(1, 0)]), "since_disk = exactly the replayed chunks");
+        let disk: std::collections::HashSet<_> = ws.dirty[Horizon::Disk].chunks.keys().copied().collect();
+        assert_eq!(disk, std::collections::HashSet::from([(1, 0)]), "Horizon::Disk = exactly the replayed chunks");
     }
     assert!(try_incremental_save(&fresh, source.to_str().unwrap(), false).expect("save after recovery"),
         "a recovered Source session saves incrementally");
@@ -124,8 +124,8 @@ pub(crate) fn test_autosave_rebases_on_full_save_and_compaction_is_bounded() {
     autosave_world_inner(&state, &paths, None, None).expect("tick 1");
     rebase_full_save(&state, &paths, &source, false);
     assert!(!paths.meta.exists() && !paths.journal.exists(), "the re-base removes the old sidecars");
-    assert!(read_ws(&state).dirty.since_base.is_empty(), "a seq-clean save resets since_base");
-    assert!(read_ws(&state).dirty.since_load.contains_key(&(0, 0)), "since_load is never reset by a save");
+    assert!(read_ws(&state).dirty[Horizon::Base].chunks.is_empty(), "a seq-clean save resets Horizon::Base");
+    assert!(read_ws(&state).dirty[Horizon::Load].chunks.contains_key(&(0, 0)), "Horizon::Load is never reset by a save");
 
     rebase_edit(&state, 1);
     autosave_world_inner(&state, &paths, None, None).expect("tick after save");
@@ -159,7 +159,7 @@ pub(crate) fn test_autosave_rebases_on_incremental_save() {
     rebase_cleanup(Some(fresh), &dir);
 }
 
-/// Test 5: an edit landing between the save's capture and its re-base keeps `since_base`.
+/// Test 5: an edit landing between the save's capture and its re-base keeps `Horizon::Base`.
 #[test]
 pub(crate) fn test_rebase_keeps_since_base_when_seq_moved() {
     let (state, source, paths, dir) = rebase_session("seq_moved", 2);
@@ -174,8 +174,8 @@ pub(crate) fn test_rebase_keeps_since_base_when_seq_moved() {
     rebase_after_save_inner(&state, &paths, &source, false, seq);
     {
         let ws = read_ws(&state);
-        assert!(ws.dirty.since_base.contains_key(&(0, 0)) && ws.dirty.since_base.contains_key(&(1, 0)),
-            "a moved seq leaves since_base over-approximate");
+        assert!(ws.dirty[Horizon::Base].chunks.contains_key(&(0, 0)) && ws.dirty[Horizon::Base].chunks.contains_key(&(1, 0)),
+            "a moved seq leaves Horizon::Base over-approximate");
         assert!(matches!(ws.autosave.as_ref().map(|l| &l.base), Some(AutosaveBase::Source(_))),
             "the lineage is re-based regardless");
     }
@@ -263,7 +263,7 @@ pub(crate) fn test_autosave_source_with_wal() {
 
 /// Tests 10 + 11 (+ 12): no disk image (zip load) → Clone; an uncompressed Save As → Source; a
 /// compressed save → no lineage → the next tick clones again, from a stale (MAP_PRIVATE-shaped)
-/// temp, which only recovers because a Clone journals `since_load`.
+/// temp, which only recovers because a Clone journals `Horizon::Load`.
 #[test]
 pub(crate) fn test_autosave_clone_and_source_transitions() {
     let (state, _source, paths, dir) = rebase_session("transitions", 2);
@@ -370,7 +370,7 @@ pub(crate) fn test_incremental_save_matches_full_save() {
             Ok(())
         }).expect("edit");
     }
-    assert_eq!(read_ws(&state).dirty.since_disk.len(), 1, "the edit must dirty exactly chunk (0,0)");
+    assert_eq!(read_ws(&state).dirty[Horizon::Disk].chunks.len(), 1, "the edit must dirty exactly chunk (0,0)");
 
     let took_fast_path = try_incremental_save(&state, dest.to_str().unwrap(), false).expect("incremental save");
     assert!(took_fast_path, "a one-chunk edit on a known-good disk image must be eligible");
@@ -394,8 +394,8 @@ pub(crate) fn test_incremental_save_matches_full_save() {
     assert!(!wal_path(&dest).exists(), "the redo log must be removed once the save completed");
     {
         let ws = read_ws(&state);
-        assert!(ws.dirty.since_disk.is_empty(), "a completed save discharges since_disk");
-        assert!(!ws.dirty.header_disk);
+        assert!(ws.dirty[Horizon::Disk].chunks.is_empty(), "a completed save discharges Horizon::Disk");
+        assert!(!ws.dirty[Horizon::Disk].header);
         let di = ws.disk_image.as_ref().expect("disk image must be re-recorded");
         let md = fs::metadata(&dest).unwrap();
         assert_eq!(di.len, md.len());
@@ -444,7 +444,7 @@ pub(crate) fn test_incremental_save_declines_on_external_modification() {
         "a destination whose mtime no longer matches our record must decline");
     assert_eq!(fs::read(&dest).unwrap(), original, "a declined save must not touch the destination");
     assert!(!wal_path(&dest).exists(), "a declined save must not leave a redo log");
-    assert_eq!(read_ws(&state).dirty.since_disk.len(), 1, "a declined save must not discharge dirty state");
+    assert_eq!(read_ws(&state).dirty[Horizon::Disk].chunks.len(), 1, "a declined save must not discharge dirty state");
 
     // (b) length moved (an external truncation or extension).
     {
@@ -529,7 +529,7 @@ pub(crate) fn test_incremental_save_unwritable_destination_leaves_no_wal() {
     assert!(!result.expect("decline, not error"), "an unwritable destination must decline");
     assert!(!wal_path(&dest).exists(), "a declined save must not leave a redo log");
     assert_eq!(fs::read(&dest).unwrap(), original, "a declined save must not touch the destination");
-    assert_eq!(read_ws(&state).dirty.since_disk.len(), 1, "a declined save must not discharge dirty state");
+    assert_eq!(read_ws(&state).dirty[Horizon::Disk].chunks.len(), 1, "a declined save must not discharge dirty state");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -549,7 +549,7 @@ pub(crate) fn test_incremental_save_writes_header_only_change() {
         write_spawn(ws.world.as_mut().unwrap(), 5.0, 7.0);
         ws.dirty.mark_header();
     }
-    assert!(read_ws(&state).dirty.since_disk.is_empty(), "a header write dirties no chunk");
+    assert!(read_ws(&state).dirty[Horizon::Disk].chunks.is_empty(), "a header write dirties no chunk");
 
     assert!(try_incremental_save(&state, dest.to_str().unwrap(), false).expect("incremental save"),
         "a header-only change must still take the fast path");
@@ -559,7 +559,7 @@ pub(crate) fn test_incremental_save_writes_header_only_change() {
     assert_eq!(saved, expected, "the header change must have landed");
     assert_ne!(saved[0..192], original[0..192], "sanity: the header really did change");
     assert_eq!(saved[192..], original[192..], "nothing outside the header may be rewritten");
-    assert!(!read_ws(&state).dirty.header_disk, "a completed save discharges header_disk");
+    assert!(!read_ws(&state).dirty[Horizon::Disk].header, "a completed save discharges the Disk header flag");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -583,7 +583,7 @@ pub(crate) fn test_incremental_save_declines_when_dirty_set_too_large() {
             Ok(())
         }).expect("delete everything");
     }
-    assert_eq!(read_ws(&state).dirty.since_disk.len(), 4, "all four chunks must be dirty");
+    assert_eq!(read_ws(&state).dirty[Horizon::Disk].chunks.len(), 4, "all four chunks must be dirty");
 
     assert!(!try_incremental_save(&state, dest.to_str().unwrap(), false).expect("decline, not error"),
         "4 chunks × 4 bands of a ~132 KB world is past the half-world threshold");
@@ -593,7 +593,7 @@ pub(crate) fn test_incremental_save_declines_when_dirty_set_too_large() {
 }
 
 /// Save, undo, save again: the second save must put the *reverted* bytes on disk. Undo bypasses
-/// `with_edit_inner` entirely, so this is the regression guard for `undo_edit_inner`'s own
+/// `with_edit_inner` entirely, so this is the regression guard for `step_history`'s own
 /// `mark_chunks` hook still feeding the save path (Stage 1's second hook row).
 #[test]
 pub(crate) fn test_incremental_save_after_undo_writes_reverted_bytes() {
@@ -612,8 +612,8 @@ pub(crate) fn test_incremental_save_after_undo_writes_reverted_bytes() {
     assert!(try_incremental_save(&state, dest.to_str().unwrap(), false).expect("save 1"));
     assert_ne!(fs::read(&dest).unwrap(), original, "sanity: the edit is on disk");
 
-    undo_edit_inner(&mut write_ws(&state)).expect("undo");
-    assert_eq!(read_ws(&state).dirty.since_disk.len(), 1, "undo must re-dirty the chunk it reverted");
+    step_history(&mut write_ws(&state), Dir::Undo).expect("undo");
+    assert_eq!(read_ws(&state).dirty[Horizon::Disk].chunks.len(), 1, "undo must re-dirty the chunk it reverted");
 
     assert!(try_incremental_save(&state, dest.to_str().unwrap(), false).expect("save 2"));
     assert_eq!(fs::read(&dest).unwrap(), original,
@@ -937,7 +937,7 @@ pub(crate) fn test_full_write_establishes_disk_image_for_next_incremental() {
     record_full_write(&state, &dest, false, seq).expect("record full write");
     {
         let ws = read_ws(&state);
-        assert!(ws.dirty.since_disk.is_empty(), "a full write discharges the whole dirty set");
+        assert!(ws.dirty[Horizon::Disk].chunks.is_empty(), "a full write discharges the whole dirty set");
         assert_eq!(ws.disk_image.as_ref().unwrap().path, dest);
     }
 
@@ -998,7 +998,7 @@ pub(crate) fn test_record_full_write_ignores_a_stale_capture() {
 
     record_full_write(&state, &dest, false, stale).expect("must not error");
     let ws = read_ws(&state);
-    assert_eq!(ws.dirty.since_disk.len(), 1,
+    assert_eq!(ws.dirty[Horizon::Disk].chunks.len(), 1,
         "an edit that landed after the capture must stay dirty — clearing it would drop it from the file");
     // The pre-existing image is left as it was rather than being advanced to describe a file that
     // doesn't hold that edit, so the next save re-checks it and falls back if it no longer fits.
@@ -1307,267 +1307,26 @@ pub(crate) fn test_backup_status_matches_backup_rule() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Exercise the whole-world procedural generator: it must run without
-/// panicking (cross-chunk feature writes stay in-bounds), produce a sane
-/// centre surface, and actually fill terrain blocks in every chunk.
+/// A-3: a plain backup is staged as `.bak.tmp` and published, so a stale temp from a crashed copy
+/// neither counts as a backup nor survives a good one; a failed copy leaves no `.bak` behind.
 #[test]
-pub(crate) fn natural_generator_fills_terrain() {
-    let (wc, hc) = (3usize, 3usize);
-    let t_height = 64usize;
-    let chunk_size = 32_768usize;
-    let cfg = NaturalConfig {
-        seed: 12345, base_height: 28, roughness: 0.8, erosion: 0.0, terrain_scale: 120.0, extreme: false,
-        water_z: 24, rivers: true, biome: 0, biome_mode: 0, biome_scale: 200.0, snow_caps: true,
-        tree_density_denom: 40, cave_density: 2, cave_style: 0, caverns: true, flood_caves: false,
-        ore_density: 2, vegetation: 2, structures: 2, clouds: true,
-    };
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; chunk_size]).collect();
-    let center = generate_natural_world(&mut chunks, wc, hc, &cfg, t_height, &mut |_, _| {});
-
-    assert!(center >= 2 && center < t_height, "centre surface z out of range: {center}");
-
-    // Every chunk has bedrock at z=0 across its whole footprint, and a
-    // non-trivial number of solid blocks above it.
-    for data in &chunks {
-        let mut solid = 0usize;
-        for lx in 0..16 {
-            for ly in 0..16 {
-                assert_eq!(chunk_get(data, lx, ly, 0), 1, "missing bedrock");
-                for z in 1..t_height {
-                    if chunk_get(data, lx, ly, z) != 0 { solid += 1; }
-                }
-            }
-        }
-        assert!(solid > 16 * 16, "chunk looks empty: only {solid} solid blocks");
-    }
+pub(crate) fn test_plain_backup_is_staged_and_published() {
+    let dir = std::env::temp_dir().join(format!("eden_test_bakstage_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("w.eden");
+    fs::write(&src, vec![7u8; 500]).unwrap();
+    fs::write(dir.join("w.eden.bak.tmp"), b"half").unwrap(); // a crashed earlier copy
+    assert!(existing_backup(&src, false).is_none(), "a temp is not a backup");
+    make_backup_if_absent(&src, false).unwrap();
+    assert_eq!(fs::read(dir.join("w.eden.bak")).unwrap(), vec![7u8; 500]);
+    assert!(!dir.join("w.eden.bak.tmp").exists(), "published, not left behind");
+    let _ = fs::remove_dir_all(&dir);
 }
 
-/// A flat-roughness desert with no water/features should still be valid and
-/// produce a sand surface (regression guard for biome surface selection).
+/// The Classic preview renders a non-blank, correctly-sized RGBA image with the saved area and spawn marked.
 #[test]
-pub(crate) fn natural_generator_desert_plains() {
-    let (wc, hc) = (2usize, 2usize);
-    let t_height = 64usize;
-    let cfg = NaturalConfig {
-        seed: 7, base_height: 20, roughness: 0.0, erosion: 0.0, terrain_scale: 120.0, extreme: false,
-        water_z: -1, rivers: false, biome: 1, biome_mode: 0, biome_scale: 200.0, snow_caps: false,
-        tree_density_denom: 0, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 0, structures: 0, clouds: false,
-    };
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    let center = generate_natural_world(&mut chunks, wc, hc, &cfg, t_height, &mut |_, _| {});
-    // Flat terrain → centre surface should equal base height.
-    assert_eq!(center, 20);
-    assert_eq!(chunk_get(&chunks[0], 8, 8, center as usize), 4, "desert surface must be sand");
-}
-
-/// The Classic Hills biome must produce a grass-capped surface (so natural
-/// decoration works) over a classic stone body, and its classic 3D-noise caves
-/// must carve open air underground when enabled.
-#[test]
-pub(crate) fn natural_classic_biome_grass_cap_and_caves() {
-    let (wc, hc) = (3usize, 3usize);
-    let t_height = 64usize;
-    let base = NaturalConfig {
-        seed: 4242, base_height: 30, roughness: 0.6, erosion: 0.0, terrain_scale: 120.0, extreme: false,
-        water_z: -1, rivers: false, biome: BIOME_CLASSIC, biome_mode: 0, biome_scale: 200.0, snow_caps: false,
-        tree_density_denom: 0, cave_density: 0, cave_style: 1, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 0, structures: 0, clouds: false,
-    };
-
-    // Every column's surface is either a grass cap (soil) or a stone cap (rock
-    // outcrop), and always rests on a solid body. Both kinds must appear.
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    let cn = ClassicNoise::new(base.seed);
-    let ccfg = classic_cfg_for_natural(&base);
-    generate_natural_world(&mut chunks, wc, hc, &base, t_height, &mut |_, _| {});
-    let (mut grass_caps, mut stone_caps) = (0u32, 0u32);
-    for cy in 0..hc { for cx in 0..wc {
-        for lx in 0..16usize { for ly in 0..16usize {
-            let wx = cx * 16 + lx; let wy = cy * 16 + ly;
-            let h = classic_height(&cn, wx as f64, wy as f64, &ccfg, t_height);
-            let top = chunk_get(&chunks[cy * wc + cx], lx, ly, h);
-            assert!(top == 8 || top == 2, "classic-biome cap must be grass or stone, got {top}");
-            assert_ne!(chunk_get(&chunks[cy * wc + cx], lx, ly, h - 1), 0, "cap must rest on a solid body");
-            if top == 8 { grass_caps += 1; } else { stone_caps += 1; }
-        }}
-    }}
-    assert!(grass_caps > 0, "classic biome should have grassy soil columns");
-    assert!(stone_caps > 0, "classic biome should expose stone outcrops top-down");
-
-    // Classic+ supports standing water (unlike the legacy Classic tab): a low
-    // water level must place water blocks.
-    let mut wet = base; wet.water_z = (base.base_height as i32 + 6).max(1);
-    let mut wch: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_natural_world(&mut wch, wc, hc, &wet, t_height, &mut |_, _| {});
-    assert!(count_blocks(&wch, t_height, 20) > 0, "Classic+ with water should place water blocks");
-
-    // Caves on vs off: enabling caves must remove some stone (carve air).
-    let mut caves_off = base; caves_off.cave_density = 0;
-    let mut on = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect::<Vec<_>>();
-    let mut off = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect::<Vec<_>>();
-    let mut on_cfg = base; on_cfg.cave_density = 2;
-    generate_natural_world(&mut on,  wc, hc, &on_cfg,    t_height, &mut |_, _| {});
-    generate_natural_world(&mut off, wc, hc, &caves_off, t_height, &mut |_, _| {});
-    let stone_on  = count_blocks(&on,  t_height, 2);
-    let stone_off = count_blocks(&off, t_height, 2);
-    assert!(stone_on < stone_off, "classic caves should carve stone: on={stone_on} off={stone_off}");
-}
-
-/// Snow biome foliage must use the cold palette: white-painted weeds, frosted
-/// (white / light-gray) tree leaves, and white/blue flowers — never the default
-/// green / warm paints.
-#[test]
-pub(crate) fn natural_snow_foliage_is_cold() {
-    let (wc, hc) = (6usize, 6usize);
-    let t_height = 64usize;
-    let cfg = NaturalConfig {
-        seed: 808, base_height: 28, roughness: 0.5, erosion: 0.0, terrain_scale: 120.0, extreme: false,
-        water_z: -1, rivers: false, biome: 2, biome_mode: 0, biome_scale: 200.0, snow_caps: false,
-        tree_density_denom: 6, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 2, structures: 0, clouds: false,
-    };
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_natural_world(&mut chunks, wc, hc, &cfg, t_height, &mut |_, _| {});
-
-    let (mut weeds, mut leaves, mut flowers) = (0u32, 0u32, 0u32);
-    for cy in 0..hc { for cx in 0..wc {
-        let data = &chunks[cy * wc + cx];
-        for lx in 0..16 { for ly in 0..16 { for z in 0..t_height {
-            let bt = chunk_get(data, lx, ly, z);
-            let p = chunk_get_paint(data, lx, ly, z);
-            match bt {
-                11 => { weeds += 1; assert_eq!(p, 9, "snow weeds must be white"); }
-                5  => { leaves += 1; assert!(SNOW_LEAF_PAINTS.contains(&p), "snow leaves must be frosted, got paint {p}"); }
-                73 => { flowers += 1; assert!(SNOW_FLOWER_PAINTS.contains(&p), "snow flowers must be cold, got paint {p}"); }
-                _ => {}
-            }
-        }}}
-    }}
-    assert!(weeds > 0 && leaves > 0 && flowers > 0,
-        "expected snow weeds ({weeds}), leaves ({leaves}) and flowers ({flowers})");
-}
-
-/// Mixed-biome mode must vary the per-column biome across space (and stay
-/// constant in single mode), and a generated mixed world must contain more
-/// than one biome's surface material.
-#[test]
-pub(crate) fn natural_mixed_biomes_vary() {
-    let cfg = NaturalConfig {
-        seed: 2026, base_height: 30, roughness: 0.6, erosion: 0.0, terrain_scale: 120.0, extreme: false,
-        water_z: -1, rivers: false, biome: 0, biome_mode: 1, biome_scale: 30.0, snow_caps: false,
-        tree_density_denom: 0, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 0, structures: 0, clouds: false,
-    };
-    // biome_at returns several distinct biomes over a wide area (altitude held
-    // constant so this isolates the temperature/moisture blend).
-    let mut seen = HashSet::new();
-    for wy in 0..256i32 {
-        for wx in 0..256i32 {
-            seen.insert(biome_at(wx, wy, cfg.base_height, &cfg, 64));
-        }
-    }
-    assert!(seen.len() >= 2, "mixed mode should yield multiple biomes, got {seen:?}");
-
-    // Single mode is constant regardless of position.
-    let mut single = cfg; single.biome_mode = 0; single.biome = 1;
-    for wy in 0..40i32 {
-        for wx in 0..40i32 {
-            assert_eq!(biome_at(wx, wy, 30, &single, 64), 1, "single mode must be constant");
-        }
-    }
-
-    // A generated mixed world contains both desert sand and grassland grass.
-    let (wc, hc) = (8usize, 8usize);
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_natural_world(&mut chunks, wc, hc, &cfg, 64, &mut |_, _| {});
-    assert!(count_blocks(&chunks, 64, 4) > 0, "mixed world should have desert sand");
-    assert!(count_blocks(&chunks, 64, 8) > 0, "mixed world should have grassland grass");
-}
-
-/// Erosion is a relief multiplier that only ever *reduces* amplitude (it can
-/// never add relief), so a strong-erosion world must read flatter than the
-/// same seed with erosion off — the std-dev of the heightmap drops.
-#[test]
-pub(crate) fn natural_erosion_flattens() {
-    let base = NaturalConfig {
-        seed: 31337, base_height: 30, roughness: 1.0, erosion: 0.0, terrain_scale: 90.0, extreme: false,
-        water_z: -1, rivers: false, biome: 0, biome_mode: 0, biome_scale: 200.0, snow_caps: false,
-        tree_density_denom: 0, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 0, structures: 0, clouds: false,
-    };
-    // Standard deviation of terrain_height sampled over a wide region.
-    let relief_std = |cfg: &NaturalConfig| -> f64 {
-        let mut hs = Vec::new();
-        for wy in 0..256i32 { for wx in 0..256i32 {
-            hs.push(terrain_height(wx as f64, wy as f64, cfg, 64) as f64);
-        }}
-        let mean = hs.iter().sum::<f64>() / hs.len() as f64;
-        (hs.iter().map(|h| (h - mean).powi(2)).sum::<f64>() / hs.len() as f64).sqrt()
-    };
-
-    let flat = base; // erosion 0.0
-    let mut rugged = base; rugged.erosion = 1.0; // strong erosion → flatter
-    let s_none = relief_std(&flat);
-    let s_strong = relief_std(&rugged);
-    assert!(s_strong < s_none,
-        "strong erosion should flatten relief: std {s_strong} !< {s_none}");
-}
-
-/// The biome-edge dither perturbs each column's climate by a small per-cell
-/// jitter, so a mixed-mode biome map has *more* short-range boundary flips
-/// (speckled edges) than the same climate fields evaluated without jitter.
-#[test]
-pub(crate) fn natural_biome_band_dithers() {
-    let cfg = NaturalConfig {
-        seed: 5150, base_height: 30, roughness: 0.0, erosion: 0.0, terrain_scale: 120.0, extreme: false,
-        water_z: -1, rivers: false, biome: 0, biome_mode: 1, biome_scale: 24.0, snow_caps: false,
-        tree_density_denom: 0, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 0, structures: 0, clouds: false,
-    };
-    // Surface held at base_height so altitude lapse is zero and this isolates
-    // the temperature/moisture dither. Baseline replicates biome_at's threshold
-    // decision *without* the per-column jitter.
-    let baseline = |wx: i32, wy: i32| -> u8 {
-        let (temp, moist) = biome_climate(wx, wy, &cfg);
-        if temp < -0.28 { 2 } else if temp > 0.18 && moist < -0.05 { 1 } else { 0 }
-    };
-    let count_flips = |f: &dyn Fn(i32, i32) -> u8| -> u32 {
-        let mut flips = 0u32;
-        for wy in 0..256i32 {
-            for wx in 0..255i32 {
-                if f(wx, wy) != f(wx + 1, wy) { flips += 1; }
-            }
-        }
-        flips
-    };
-    let real = count_flips(&|wx, wy| biome_at(wx, wy, cfg.base_height, &cfg, 64));
-    let plain = count_flips(&baseline);
-    assert!(real > plain,
-        "dither should add boundary speckle: {real} !> {plain}");
-}
-
-/// The preview command returns a correctly-sized, non-blank RGB image and
-/// honours the `max_px` cap.
-#[test]
-pub(crate) fn natural_preview_renders() {
-    let img = preview_natural_world(
-        16, 16, false,
-        7, 30, 2, 1, 1, false,
-        "lakes".into(), true,
-        "grassland".into(), 1, 1, true,
-        2, 1, 0, true, false, 1, 1, 1, true,
-        64,
-    ).expect("preview failed");
-    assert!(img.width <= 64 && img.height <= 64, "preview must respect max_px");
-    assert_eq!(img.pixels.len(), (img.width * img.height * 4) as usize, "RGBA buffer size");
-    assert!(img.pixels.iter().any(|&c| c != 0), "preview should not be blank");
-}
-
-/// Classic and Tg2 previews render non-blank, correctly-sized RGBA images; the Tg2 shade is
-/// no longer a constant (a mountainous biome must vary in brightness).
-#[test]
-pub(crate) fn classic_and_tg2_previews_render() {
+pub(crate) fn classic_preview_renders() {
     let spec = classic_spec(7);
     let p = preview_world(spec, 64, AreaArg { w: 16, h: 16 }).expect("classic preview");
     let (img, marks) = (p.image, p.marks.expect("classic marks"));
@@ -1578,10 +1337,6 @@ pub(crate) fn classic_and_tg2_previews_render() {
     // 16 chunks × 16 blocks / 4 per pixel = 64 px, centred on the image (chunk 4096's middle = px 64).
     assert_eq!(marks.area, [30.0, 30.0, 64.0, 64.0]);
     assert!(marks.spawn.iter().all(|&v| (30.0..94.0).contains(&v)), "spawn inside the saved area: {:?}", marks.spawn);
-    let t = preview_tg2_world(16, 7, 3, 64, None, None, None, None).expect("tg2 preview");
-    assert_eq!(t.pixels.len(), (t.width * t.height * 4) as usize);
-    let lum: std::collections::HashSet<u8> = t.pixels.chunks(4).map(|p| p[0]).collect();
-    assert!(lum.len() > 8, "tg2 preview should be shaded, got {} distinct reds", lum.len());
 }
 
 /// A create is atomic: the file only appears complete (no `.tmp` left), and a cancel leaves
@@ -1601,130 +1356,6 @@ pub(crate) fn world_create_is_atomic_and_cancellable() {
     let r = create_world_inner(&classic_spec(7), &ps, "Atomic", 64, AreaArg { w: 4, h: 4 }, &mut |_, _| cancel_world_gen());
     assert_eq!(r.unwrap_err(), GEN_CANCELLED);
     assert!(!p.exists() && !std::path::Path::new(&tmp).exists(), "cancel leaves no file");
-}
-
-/// Steep terrain must expose bare rock at the surface (cliff faces), while
-/// perfectly flat terrain keeps its soil surface.
-#[test]
-pub(crate) fn natural_cliffs_expose_rock() {
-    let t_height = 64usize;
-    // Surface block = first non-air scanning down from the top of a column.
-    let surface_of = |data: &Vec<u8>, lx: usize, ly: usize| -> u8 {
-        for z in (0..t_height).rev() {
-            let b = chunk_get(data, lx, ly, z);
-            if b != 0 { return b; }
-        }
-        0
-    };
-
-    // Jagged, dry grassland → some columns are steep enough to show stone.
-    let jagged = NaturalConfig {
-        seed: 555, base_height: 30, roughness: 1.05, erosion: 0.0, terrain_scale: 60.0, extreme: false,
-        water_z: -1, rivers: false, biome: 0, biome_mode: 0, biome_scale: 200.0, snow_caps: false,
-        tree_density_denom: 0, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 0, structures: 0, clouds: false,
-    };
-    let (wc, hc) = (4usize, 4usize);
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_natural_world(&mut chunks, wc, hc, &jagged, t_height, &mut |_, _| {});
-    let mut rock = 0;
-    for cy in 0..hc { for cx in 0..wc {
-        let data = &chunks[cy * wc + cx];
-        for lx in 0..16 { for ly in 0..16 {
-            if surface_of(data, lx, ly) == 2 { rock += 1; }
-        }}
-    }}
-    assert!(rock > 0, "jagged terrain should expose surface rock on cliffs");
-
-    // Flat terrain → centre column surface stays grass, never stone.
-    let mut flat = jagged; flat.roughness = 0.0;
-    let mut fc: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    let center = generate_natural_world(&mut fc, wc, hc, &flat, t_height, &mut |_, _| {});
-    assert_eq!(chunk_get(&fc[0], 8, 8, center), 8, "flat terrain centre must stay grass");
-}
-
-/// Weeds (block 11) are a solid grass variant and must replace the surface
-/// block, never stack on top of grass — regression guard for the bug where
-/// they floated one cell above the grass surface.
-#[test]
-pub(crate) fn natural_weeds_flush_with_surface() {
-    let (wc, hc) = (4usize, 4usize);
-    let t_height = 64usize;
-    let cfg = NaturalConfig {
-        seed: 123, base_height: 30, roughness: 0.5, erosion: 0.0, terrain_scale: 110.0, extreme: false,
-        water_z: -1, rivers: false, biome: 0, biome_mode: 0, biome_scale: 200.0, snow_caps: false,
-        tree_density_denom: 0, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 2, structures: 0, clouds: false,
-    };
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_natural_world(&mut chunks, wc, hc, &cfg, t_height, &mut |_, _| {});
-
-    let mut weeds = 0usize;
-    for cy in 0..hc {
-        for cx in 0..wc {
-            let data = &chunks[cy * wc + cx];
-            for lx in 0..16 { for ly in 0..16 { for z in 1..t_height {
-                if chunk_get(data, lx, ly, z) == 11 {
-                    weeds += 1;
-                    // The old bug placed weeds one cell above the grass, so a
-                    // weed sat directly on a grass/weeds block. A flush weed
-                    // replaces the surface and rests on dirt/stone instead.
-                    let below = chunk_get(data, lx, ly, z - 1);
-                    assert!(below != 8 && below != 11,
-                        "weed at local ({lx},{ly},{z}) stacks on grass/weeds ({below}) — should be flush");
-                }
-            }}}
-        }
-    }
-    assert!(weeds > 0, "expected some weeds to be generated");
-}
-
-/// No foliage may share a column with standing water — guards the fix for
-/// vegetation/tree canopy appearing on or overhanging water.
-#[test]
-pub(crate) fn natural_generator_no_foliage_on_water() {
-    let (wc, hc) = (4usize, 4usize);
-    let t_height = 64usize;
-    let cfg = NaturalConfig {
-        seed: 99, base_height: 30, roughness: 0.9, erosion: 0.0, terrain_scale: 90.0, extreme: false,
-        water_z: 26, rivers: true, biome: 0, biome_mode: 0, biome_scale: 200.0, snow_caps: false,
-        tree_density_denom: 8, cave_density: 0, cave_style: 0, caverns: false, flood_caves: false,
-        ore_density: 0, vegetation: 2, structures: 0, clouds: false,
-    };
-    let mut chunks: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_natural_world(&mut chunks, wc, hc, &cfg, t_height, &mut |_, _| {});
-
-    let is_foliage = |b: u8| matches!(b, 5 | 6 | 11 | 16 | 73);
-    for cy in 0..hc {
-        for cx in 0..wc {
-            let data = &chunks[cy * wc + cx];
-            for lx in 0..16 {
-                for ly in 0..16 {
-                    let mut has_water = false;
-                    let mut has_foliage = false;
-                    for z in 0..t_height {
-                        match chunk_get(data, lx, ly, z) {
-                            20 | 15 => has_water = true,
-                            b if is_foliage(b) => has_foliage = true,
-                            _ => {}
-                        }
-                    }
-                    assert!(!(has_water && has_foliage),
-                        "foliage shares a column with water at chunk ({cx},{cy}) local ({lx},{ly})");
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn count_blocks(chunks: &[Vec<u8>], t_height: usize, bt: u8) -> usize {
-    let mut n = 0;
-    for data in chunks {
-        for lx in 0..16 { for ly in 0..16 { for z in 0..t_height {
-            if chunk_get(data, lx, ly, z) == bt { n += 1; }
-        }}}
-    }
-    n
 }
 
 /// The header `version` field selects the column format the game expects:
@@ -1756,121 +1387,6 @@ pub(crate) fn world_file_version_matches_format() {
 
         let _ = fs::remove_file(&p);
     }
-}
-
-pub(crate) fn tg2_cfg(seed: u32, terrain_type: u8) -> Tg2Config {
-    Tg2Config {
-        seed, terrain_type, sky_islands: false, struct_freq: 1, clouds: false,
-        amplitude: 1.0, sea_level_off: 0, blend: false,
-        caves: false, tall_caves: false, custom_biomes: [0,6,4,2],
-    }
-}
-
-/// A 256z (New Dawn) TG2 world must proportionally fill the taller space —
-/// its surface should track ~t_height/2 (≈128), not stay pinned near the
-/// legacy 64z baseline (~32). 64z generation must be unaffected (vs=1.0).
-#[test]
-pub(crate) fn tg2_scales_to_extended_height() {
-    let (wc, hc) = (4usize, 4usize);
-    let cfg = tg2_cfg(4242, 0); // Plains: baseline = t_height/2
-
-    let mut c64: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    let surf64 = generate_tg2_world(&cfg, wc, hc, 64, &mut c64, &mut |_, _| {});
-
-    let mut c256: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 131_072]).collect();
-    let surf256 = generate_tg2_world(&cfg, wc, hc, 256, &mut c256, &mut |_, _| {});
-
-    assert!((20..45).contains(&surf64), "64z plains surface off baseline: {surf64}");
-    assert!((100..160).contains(&surf256), "256z plains surface did not fill height: {surf256}");
-
-    // The tall world must carry solid terrain well above the legacy 64-block
-    // ceiling (surf64 ≈ baseline already proves the 64z path is unchanged).
-    let mut solid_high = false;
-    'o: for data in &c256 {
-        for lx in 0..16 { for ly in 0..16 {
-            for z in 100..130 { if chunk_get(data, lx, ly, z) != 0 { solid_high = true; break 'o; } }
-        }}
-    }
-    assert!(solid_high, "256z world has no terrain near z=128");
-}
-
-/// The biome-blend pass smooths surface seams in *both* directions (it may
-/// raise low columns and carve high ones), so the average step between
-/// neighbouring surface heights must drop after blending.
-#[test]
-pub(crate) fn tg2_blend_smooths_both_directions() {
-    let (wc, hc) = (6usize, 6usize);
-    let bw = wc * 16;
-    // Build a top-down surface-height map from chunk storage.
-    let surface_map = |chunks: &[Vec<u8>]| -> Vec<i32> {
-        let mut m = vec![0i32; bw * bw];
-        for cy in 0..hc { for cx in 0..wc {
-            let data = &chunks[cy * wc + cx];
-            for ly in 0..16 { for lx in 0..16 {
-                let mut h = 0i32;
-                for z in (0..64).rev() { if chunk_get(data, lx, ly, z) != 0 { h = z as i32 + 1; break; } }
-                let (wx, wyy) = (cx * 16 + lx, cy * 16 + ly);
-                m[wyy * bw + wx] = h;
-            }}
-        }}
-        m
-    };
-    // Mean absolute height difference to the east/south neighbour.
-    let roughness = |m: &[i32]| -> f64 {
-        let (mut sum, mut cnt) = (0i64, 0i64);
-        for y in 0..bw { for x in 0..bw {
-            let h = m[y * bw + x];
-            if x + 1 < bw { sum += (h - m[y * bw + x + 1]).unsigned_abs() as i64; cnt += 1; }
-            if y + 1 < bw { sum += (h - m[(y + 1) * bw + x]).unsigned_abs() as i64; cnt += 1; }
-        }}
-        sum as f64 / cnt.max(1) as f64
-    };
-
-    let mut plain: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_tg2_world(&tg2_cfg(99, 7), wc, hc, 64, &mut plain, &mut |_, _| {});
-
-    let mut blended_cfg = tg2_cfg(99, 7);
-    blended_cfg.blend = true;
-    let mut blended: Vec<Vec<u8>> = (0..wc * hc).map(|_| vec![0u8; 32_768]).collect();
-    generate_tg2_world(&blended_cfg, wc, hc, 64, &mut blended, &mut |_, _| {});
-
-    let r_plain = roughness(&surface_map(&plain));
-    let r_blended = roughness(&surface_map(&blended));
-    assert!(r_blended < r_plain,
-        "blend did not smooth seams: {r_blended} !< {r_plain}");
-}
-
-/// The reworked `tg2_make_transition` warps the seam with low-frequency noise,
-/// so the material boundary between two biomes wanders across rows instead of
-/// tracing a single straight axis-aligned column.
-#[test]
-pub(crate) fn tg2_warped_borders_not_axis_aligned() {
-    let (gsize, th) = (128usize, 64usize);
-    let mut g = Tg2Grid::new(gsize, th, 1.0, 1.0, 0);
-    // Left half: sand (4) at height 20; right half: stone (2) at height 30.
-    for x in 0..64i32 { for z in 0..gsize as i32 {
-        for y in 1..20 { g.put(x, z, y, 4, 0); }
-    }}
-    for x in 64..gsize as i32 { for z in 0..gsize as i32 {
-        for y in 1..30 { g.put(x, z, y, 2, 0); }
-    }}
-    let noise = ClassicNoise::new(777);
-    let (sx, ex) = (48i32, 80i32);
-    tg2_make_transition(&mut g, &noise, 777.0, sx, 0, ex, gsize as i32);
-
-    // For each row, find the first x inside the band whose surface is stone (2).
-    let surface_switch = |g: &Tg2Grid, z: i32| -> i32 {
-        for x in sx..ex {
-            let mut top = 0u8;
-            for y in (1..th as i32).rev() { let b = g.get(x, z, y); if b != 0 { top = b; break; } }
-            if top == 2 { return x; }
-        }
-        ex
-    };
-    let mut switches = std::collections::HashSet::new();
-    for z in 0..gsize as i32 { switches.insert(surface_switch(&g, z)); }
-    assert!(switches.len() >= 3,
-        "transition seam is too straight (axis-aligned): only {} distinct switch columns", switches.len());
 }
 
 /// Full-file identity: parsing a fixture and saving it back without any edits
@@ -2218,7 +1734,7 @@ pub(crate) fn app_state_readers_do_not_block_each_other() {
 }
 
 /// Mutate `world.bytes` at `writes` and replay the resulting undo delta into `ws.lamp_index`,
-/// exactly as `with_edit_inner`/`undo_edit_inner` do. `z_range` picks the snapshot scope, which
+/// exactly as `with_edit_inner`/`step_history` do. `z_range` picks the snapshot scope, which
 /// is what decides `Sparse` vs `Full` in `diff_chunk`.
 pub(crate) fn edit_and_replay_delta(ws: &mut WorldState, z_range: Option<(i32, i32)>, writes: &[(usize, u8)]) {
     let pre = snapshot_chunks_full(ws.world.as_ref().unwrap(), &[(0, 0)], z_range);
@@ -2300,7 +1816,7 @@ pub(crate) fn lamp_delta_dropped_for_unscanned_chunk_then_scan_sees_the_edit() {
 
 /// Once a chunk *has* been scanned (via a real region query), the delta path must track a
 /// place → undo → redo cycle exactly, agreeing with a from-scratch rescan at every step. Pins
-/// both delta directions (`with_edit_inner` and `undo_edit_inner`/`redo_edit_inner`) against
+/// both delta directions (`with_edit_inner` and `step_history`) against
 /// the write-then-apply ordering `apply_delta` relies on.
 #[test]
 pub(crate) fn lamp_delta_applied_for_scanned_chunk_matches_rescan() {
@@ -2323,11 +1839,11 @@ pub(crate) fn lamp_delta_applied_for_scanned_chunk_matches_rescan() {
     }).expect("place lamp");
     check(&ws, "after place");
 
-    undo_edit_inner(&mut ws).expect("undo");
+    step_history(&mut ws, Dir::Undo).expect("undo");
     check(&ws, "after undo");
     assert!(ws.lamp_index.snapshot().get(&(0, 0)).is_none(), "lamp gone after undo");
 
-    redo_edit_inner(&mut ws).expect("redo");
+    step_history(&mut ws, Dir::Redo).expect("redo");
     check(&ws, "after redo");
     assert_eq!(ws.lamp_index.snapshot().get(&(0, 0)).map(sorted_lamps), Some(vec![[4, 6, 5]]), "lamp back after redo");
 }
@@ -2606,7 +2122,7 @@ fn install_world_resets_every_per_world_field() {
     rebase_edit(&state, 1);
     autosave_world_inner(&state, &paths, None, None).expect("tick"); // a lineage
     let mut ws = write_ws(&state);
-    undo_edit_inner(&mut ws).expect("undo"); // one undo entry left, one redo entry
+    step_history(&mut ws, Dir::Undo).expect("undo"); // one undo entry left, one redo entry
     let zip_file = dir.join("some.eden.zip");
     fs::write(&zip_file, b"PK\x03\x04").unwrap();
     let zid = FileIdentity::of(&zip_file, &fs::metadata(&zip_file).unwrap());
@@ -2644,9 +2160,7 @@ fn install_world_resets_every_per_world_field() {
     assert!(ws.sculpt_session.is_none() && ws.selection_mask.is_none());
     assert!(ws.fill_plan.get_mut().unwrap().is_none() && ws.ghost.pick().is_none() && ws.ghost.cell_count() == 0);
     let d = &ws.dirty;
-    assert!(d.since_journal.is_empty() && d.since_disk.is_empty() && d.since_base.is_empty() && d.since_load.is_empty());
-    assert!(!(d.header_journal || d.header_disk || d.header_base || d.header_load));
-    assert!(!(d.trailer_journal || d.trailer_disk || d.trailer_base || d.trailer_load || d.trailer_adopt_pending));
+    assert!(Horizon::ALL.iter().all(|&h| d[h].is_clean()) && !d.trailer_adopt_pending);
     assert_ne!(d.seq, seq, "a swap moves `seq`, like any dirty change");
     assert!(ws.autosave.is_none() && ws.adopted.is_none() && ws.disk_image.is_none());
     assert!(ws.zip_identity.is_none() && ws.emod.is_none() && ws.temp_path.is_none() && !ws.temp_shared);
@@ -2667,6 +2181,58 @@ fn install_world_resets_every_per_world_field() {
 /// LV2: `lineage_gen` moves on every ⌘S and discard, so it can't say "same world". `world_epoch`
 /// doesn't move across an edit, an autosave tick, undo, redo, a save's re-base or a discard — and
 /// every `EditResult` carries it.
+/// 48.4 (A-15): each `mark_*` reaches exactly its horizon set, and `discharge` clears one horizon
+/// without touching the others. Pins `mark_adopted` skipping `Load` (`Horizon::ADOPTED`): the
+/// world isn't "unsaved" for adoption alone, and a Clone compaction uses `tail_rewritten` instead.
+#[test]
+fn dirty_horizons_mark_and_discharge() {
+    let owed = |d: &DirtyState| Horizon::ALL.map(|h| (!d[h].chunks.is_empty(), d[h].header, d[h].trailer));
+
+    let mut d = DirtyState::default();
+    assert!(Horizon::ALL.iter().all(|&h| d[h].is_clean()));
+    let seq = d.seq;
+    d.mark_adopted();
+    assert_eq!(owed(&d).map(|o| o.2), [true, true, true, false], "adoption skips Load");
+    assert!(d.trailer_adopt_pending && d.seq != seq);
+    assert!(!d[Horizon::Load].trailer && d.records_seq == 0, "adoption isn't a record edit");
+
+    for (name, mark) in [
+        ("bands", (|d: &mut DirtyState| d.mark_bands([(2, 3, BandMask::ALL)])) as fn(&mut DirtyState)),
+        ("header", |d| d.mark_header()),
+        ("trailer", |d| d.mark_trailer()),
+    ] {
+        let mut d = DirtyState::default();
+        let seq = d.seq;
+        mark(&mut d);
+        let want = match name { "bands" => (true, false, false), "header" => (false, true, false), _ => (false, false, true) };
+        assert_eq!(owed(&d), [want; 4], "{name} marks every horizon, and only its own kind");
+        assert_ne!(d.seq, seq, "{name} moves seq");
+        assert_eq!(d.records_seq, u64::from(name == "trailer"), "{name}: only a trailer change moves records_seq");
+
+        for h in Horizon::ALL {
+            let mut e = DirtyState::default();
+            mark(&mut e);
+            e[h].discharge();
+            for other in Horizon::ALL {
+                assert_eq!(e[other].is_clean(), other == h, "{name}: discharging {h:?} leaves {other:?} owed");
+            }
+        }
+    }
+
+    // The merge ORs band masks per horizon.
+    let mut d = DirtyState::default();
+    d.mark_bands([(0, 0, BandMask::band(1))]);
+    d.mark_bands([(0, 0, BandMask::band(4))]);
+    for h in Horizon::ALL { assert_eq!(d[h].chunks[&(0, 0)], BandMask::band(1) | BandMask::band(4)); }
+
+    let seq = d.seq;
+    d.mark_header();
+    d.mark_adopted();
+    d.clear_all();
+    assert!(Horizon::ALL.iter().all(|&h| d[h].is_clean()) && !d.trailer_adopt_pending);
+    assert!(d.seq > seq, "clear_all moves seq too");
+}
+
 #[test]
 fn world_epoch_survives_save_rebase_and_discard() {
     let (state, src, paths, dir) = rebase_session("epoch_survives", 2);
@@ -2680,8 +2246,8 @@ fn world_epoch_survives_save_rebase_and_discard() {
     assert_eq!(now(), (epoch, g0), "an edit moves neither");
     autosave_world_inner(&state, &paths, None, None).expect("tick");
     assert_eq!(now(), (epoch, g0), "a tick's own discharge moves neither");
-    let u = undo_edit_inner(&mut write_ws(&state)).expect("undo");
-    let r2 = redo_edit_inner(&mut write_ws(&state)).expect("redo");
+    let u = step_history(&mut write_ws(&state), Dir::Undo).expect("undo");
+    let r2 = step_history(&mut write_ws(&state), Dir::Redo).expect("redo");
     assert_eq!((u.world_epoch, r2.world_epoch), (epoch, epoch));
     assert_eq!(now(), (epoch, g0), "undo and redo move neither");
     rebase_full_save(&state, &paths, &src, false);
@@ -2713,4 +2279,16 @@ fn world_meta_carries_the_installed_epoch() {
     assert!(mr.world_epoch > m2.world_epoch);
     rebase_cleanup(None, &rdir);
     rebase_cleanup(Some(state), &dir);
+}
+
+#[test]
+fn write_text_file_only_writes_report_extensions() {
+    let dir = std::env::temp_dir().join(format!("wtf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = dir.join("a.TXT");
+    assert!(crate::write_text_file(ok.to_string_lossy().into(), "hi".into()).is_ok());
+    let bad = dir.join("a.eden");
+    assert!(crate::write_text_file(bad.to_string_lossy().into(), "x".into()).is_err());
+    assert!(!bad.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

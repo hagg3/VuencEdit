@@ -1,8 +1,7 @@
 //! World generation: the chunk helpers and `VoxelSink` the sculpt tools share, the progress /
 //! cancel plumbing and the preview image type; `spec` holds the two New World commands. The rewrite's
 //! tree (plan `worldgen-rewrite-plan-2026-11-22.md` §3.1) sits in `classic1x`/`layout`/`noise`/
-//! `resolve`/`writer`/`rebuild`/`landcheck`; the old whole-world generators (Natural, TG2, the retired Classic tab)
-//! live in `legacy/`.
+//! `resolve`/`writer`/`rebuild`/`landcheck`. (Natural and TG2, the old whole-world generators, were removed in 47.1.)
 use crate::set_block_abs;
 #[cfg(test)]
 use crate::LoadedWorld;
@@ -21,7 +20,6 @@ mod flat;
 pub(crate) mod ghost;
 pub(crate) mod landcheck;
 pub(crate) mod layout;
-pub(crate) mod legacy;
 mod preview;
 pub(crate) mod spec;
 pub(crate) mod rebuild;
@@ -31,22 +29,14 @@ pub(crate) mod write;
 pub(crate) mod writer;
 
 pub(crate) use flat::*;
-pub(crate) use legacy::*;
 pub(crate) use spec::{create_world, preview_world};
 #[cfg(test)]
 pub(crate) use spec::{create_world_inner, AreaArg, NewWorldSpec};
 
-pub(crate) fn chunk_set(data: &mut [u8], lx: usize, ly: usize, z: usize, bt: u8) {
-    let bi = (z / 16) * 8192 + lx * 256 + ly * 16 + (z % 16);
-    if bi < data.len() { data[bi] = bt; }
-}
+#[cfg(test)]
 pub(crate) fn chunk_get(data: &[u8], lx: usize, ly: usize, z: usize) -> u8 {
     let bi = (z / 16) * 8192 + lx * 256 + ly * 16 + (z % 16);
     if bi < data.len() { data[bi] } else { 0 }
-}
-pub(crate) fn chunk_set_paint(data: &mut [u8], lx: usize, ly: usize, z: usize, paint: u8) {
-    let bi = (z / 16) * 8192 + lx * 256 + ly * 16 + (z % 16) + 4096;
-    if bi < data.len() { data[bi] = paint; }
 }
 #[cfg(test)]
 pub(crate) fn chunk_get_paint(data: &[u8], lx: usize, ly: usize, z: usize) -> u8 {
@@ -55,8 +45,7 @@ pub(crate) fn chunk_get_paint(data: &[u8], lx: usize, ly: usize, z: usize) -> u8
 }
 
 /// A voxel target that procedural feature builders (trees, etc.) can write into.
-/// Implemented by `LoadedWorld` (live editor tools) and `WorldGen` (world creation),
-/// so the same canopy/structure code serves both.
+/// Implemented by `LoadedWorld` (live editor tools).
 pub(crate) trait VoxelSink {
     fn put(&mut self, wx: i32, wy: i32, wz: i32, bt: u8, paint: u8);
 }
@@ -90,7 +79,7 @@ pub(crate) fn gen_progress_reporter(app: tauri::AppHandle) -> impl FnMut(&str, f
 
 /// Set by `cancel_world_gen`, polled by every create path between row batches / phases / chunk
 /// writes. Only one world is generated at a time (the New World dialog is modal and locks while
-/// busy), so a process-wide flag is enough; `create_scaffold` clears it on entry.
+/// busy), so a process-wide flag is enough; `stream_world` clears it on entry.
 #[cfg(not(test))]
 static GEN_CANCEL: AtomicBool = AtomicBool::new(false);
 // Tests run in parallel and several generate worlds, so under `cfg(test)` the flag is per-thread

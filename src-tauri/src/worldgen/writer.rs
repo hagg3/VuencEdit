@@ -147,6 +147,8 @@ pub(crate) fn stream_world(
     let rows_per_batch = (BATCH_BYTES / (area.w as usize * clen)).max(1);
 
     let tmp = format!("{path}.tmp");
+    // A full disk should refuse up front rather than fail halfway through a multi-GiB write.
+    crate::ensure_room_for(std::path::Path::new(&tmp), dir_off + n as u64 * 16).map_err(|e| e.to_string())?;
     let write = |progress: &mut dyn FnMut(&str, f32)| -> Result<(), String> {
         let file = std::fs::File::create(&tmp).map_err(|e| format!("Failed to create file: {e}"))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
@@ -319,28 +321,6 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(&b[0..4], &[0; 4], "Flat: seed 0");
         assert!(b[152..192].iter().all(|&v| v == 0), "Flat: no mirror");
-
-        // The legacy generators (Natural, TG2) write through `write_world_file`, which never sets a
-        // seed or a mirror.
-        let p = tmp_path("old");
-        let ps = p.to_str().unwrap().to_string();
-        crate::worldgen::write_world_file(&ps, "Old", 1, 1, 32768, 4096, 4096, 5, &[vec![0u8; 32768]]).unwrap();
-        let b = std::fs::read(&p).unwrap();
-        assert_eq!(&b[0..4], &[0; 4], "write_world_file: seed 0");
-        assert!(b[152..192].iter().all(|&v| v == 0), "write_world_file: no mirror");
-        let _ = std::fs::remove_file(&p);
-        let natural = crate::worldgen::NewWorldSpec::Natural {
-            seed: 7, base_height: 28, roughness_level: 2, erosion_level: 1, terrain_scale_level: 1, extreme: false,
-            water_mode: "lakes".into(), rivers: true, biome: "grassland".into(), biome_mode: 0, biome_scale_level: 1,
-            snow_caps: true, tree_density: 2, cave_density: 1, cave_style: 0, caverns: true, flood_caves: false,
-            ore_density: 1, vegetation: 1, structures: 1, clouds: true,
-        };
-        crate::worldgen::create_world_inner(&natural, &ps, "Old", 64, crate::worldgen::AreaArg { w: 1, h: 1 }, &mut |_, _| {})
-            .unwrap();
-        let b = std::fs::read(&p).unwrap();
-        let _ = std::fs::remove_file(&p);
-        assert_eq!(&b[0..4], &[0; 4], "Natural: seed 0");
-        assert!(b[152..192].iter().all(|&v| v == 0), "Natural: no mirror");
     }
 
     #[test]

@@ -109,13 +109,13 @@ function SignsBody({ signs, viewCenter, worldCentre, onGoTo }: {
         onKeyDown={(e) => { if (e.key === "Escape") { setQuery(""); e.currentTarget.blur(); e.stopPropagation(); } }}
       />
       <div style={{ display: "flex", gap: SPACE.sm, alignItems: "center" }}>
-        <SmallButton label="Nearest" title="Closest to the map's centre first"
+        <SmallButton label="Nearest" title="Closest to the map's center first"
           active={sort === "nearest"} onClick={() => { setSort("nearest"); bump(); }} />
         <SmallButton label="A–Z" title="Alphabetical by sign text"
           active={sort === "text"} onClick={() => setSort("text")} />
         <span style={{ flex: 1 }} />
         {sort === "nearest" && (
-          <SmallButton label="Re-sort" title="Re-measure from the map's current centre" onClick={bump} />
+          <SmallButton label="Re-sort" title="Re-measure from the map's current center" onClick={bump} />
         )}
       </div>
       {query.trim() && (
@@ -216,13 +216,13 @@ function CmdsBody({ records, viewCenter, worldCentre, onGoTo }: {
             onKeyDown={(e) => { if (e.key === "Escape") { setQuery(""); e.currentTarget.blur(); e.stopPropagation(); } }}
           />
           <div style={{ display: "flex", gap: SPACE.sm, alignItems: "center" }}>
-            <SmallButton label="Nearest" title="Closest to the map's centre first"
+            <SmallButton label="Nearest" title="Closest to the map's center first"
               active={sort === "nearest"} onClick={() => { setSort("nearest"); bump(); }} />
             <SmallButton label="A–Z" title="Alphabetical by script"
               active={sort === "text"} onClick={() => setSort("text")} />
             <span style={{ flex: 1 }} />
             {sort === "nearest" && (
-              <SmallButton label="Re-sort" title="Re-measure from the map's current centre" onClick={bump} />
+              <SmallButton label="Re-sort" title="Re-measure from the map's current center" onClick={bump} />
             )}
           </div>
           {query.trim() && (
@@ -302,12 +302,12 @@ function BookmarksBody({ worldKey, viewCenter, onGoTo }: {
           <span style={{ color: TEXT_META, fontFamily: PROP_MONO, fontSize: FONT.micro }}>({b.x}, {b.y})</span>
           {editing === b.id
             ? <SmallButton label="OK" title="Save the new name" onClick={() => finishRename(b.id)} />
-            : <SmallButton label="Go to" title="Centre the map (and the 3D view) here" onClick={() => onGoTo(b.x, b.y)} />}
+            : <SmallButton label="Go to" title="Center the map (and the 3D view) here" onClick={() => onGoTo(b.x, b.y)} />}
           <SmallButton label="✕" title="Delete this bookmark" onClick={() => commit(deleteBookmark(list, b.id))} />
         </div>
       ))}
       <SmallButton label="+ Add current view"
-        title={list.length >= MAX_BOOKMARKS ? `Limit of ${MAX_BOOKMARKS} bookmarks` : "Bookmark the map's current centre"}
+        title={list.length >= MAX_BOOKMARKS ? `Limit of ${MAX_BOOKMARKS} bookmarks` : "Bookmark the map's current center"}
         disabled={!centre || list.length >= MAX_BOOKMARKS}
         onClick={() => { const c = viewCenter(); if (c) commit(addBookmark(list, c.x, c.y)); }} />
     </>
@@ -356,14 +356,14 @@ export default function WorldTab({
       {/* Live spawnPos/playerPos props, not info.home/pos: those only refresh on the debounce. No z
           is passed, so App looks the surface up. */}
       <Section id="places" title="Places">
-        <PlaceRow label="Home" pos={spawnPos} title="Centre the map (and the 3D view) on Home"
+        <PlaceRow label="Home" pos={spawnPos} title="Center the map (and the 3D view) on Home"
           onGo={() => spawnPos && onGoTo(spawnPos.px, spawnPos.py)} />
-        <PlaceRow label="Start" pos={playerPos} title="Centre the map (and the 3D view) on the Start position"
+        <PlaceRow label="Start" pos={playerPos} title="Center the map (and the 3D view) on the Start position"
           onGo={() => playerPos && onGoTo(playerPos.px, playerPos.py)} />
         {cam3dAvailable && (
           <div style={{ display: "flex", alignItems: "center", gap: SPACE.sm, minHeight: 24 }}>
             <span style={{ color: TEXT_LABEL, flex: 1 }}>3D camera</span>
-            <SmallButton label="Centre map" title="Centre the 2D map on the 3D camera" onClick={onCentreOnCam3d} />
+            <SmallButton label="Center Map" title="Center the 2D map on the 3D camera" onClick={onCentreOnCam3d} />
           </div>
         )}
         <BookmarksBody worldKey={worldKey} viewCenter={viewCenter} onGoTo={onGoTo} />
